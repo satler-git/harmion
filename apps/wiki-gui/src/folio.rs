@@ -16567,10 +16567,14 @@ mod tests {
     }
 
     fn mount(state: FolioState) -> Ui {
+        mount_at_scale(state, Scale(100))
+    }
+
+    fn mount_at_scale(state: FolioState, scale: Scale) -> Ui {
         let mut ui = Ui::new(move || layout(&state));
         ui.handle_event(WindowEvent::Resized {
             size: SizeI::new(1280, 900),
-            scale: Scale(100),
+            scale,
         });
         ui.handle_event(WindowEvent::Focused(true));
         ui.update();
@@ -16743,6 +16747,15 @@ mod tests {
 
     fn buffer_of(state: &FolioState, id: &str) -> Rc<DocumentBuffer> {
         state.buffer(id).expect("buffer")
+    }
+
+    fn focused_buffer_cell(buffer: &DocumentBuffer) -> Option<usize> {
+        let focused = focused_node()?;
+        buffer
+            .cells
+            .borrow()
+            .iter()
+            .position(|reference| reference.get() == Some(focused))
     }
 
     /// Replaces the external-editor launcher with a probe that records calls
@@ -32091,6 +32104,11 @@ mod tests {
         ui.update();
         shortcut(&mut ui, "f");
         ui.update();
+        assert_eq!(
+            focused_node(),
+            state.find.query_input.get(),
+            "the body is unfocused while the find field drives scrolling"
+        );
         state.set_find_query("target".to_owned());
         ui.update();
         ui.update();
@@ -33569,6 +33587,56 @@ mod tests {
     }
 
     #[test]
+    fn body_arrows_do_not_enter_a_table_in_source_mode() {
+        let body = "before\n| A | B |\n| --- | --- |\n| 1 | 2 |\nafter\n";
+        let source = FakeSource::new(&[("p1", "One", body)]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let cell = buffer.cells.borrow()[0].get().expect("table cell");
+        click_node(&mut ui, cell);
+        click_table_control(&mut ui, icons::SOURCE.ch);
+        ui.update();
+        assert!(
+            buffer
+                .cells
+                .borrow()
+                .iter()
+                .all(|reference| reference.get().is_none()),
+            "source mode replaces the table cells"
+        );
+
+        let after = buffer
+            .text
+            .get_untracked()
+            .find("after")
+            .expect("line below");
+        buffer.host.focus();
+        buffer.editor.select(after, after);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "Up from below a source-mode table stays in the body"
+        );
+
+        let before_end = "before".len();
+        buffer.host.focus();
+        buffer.editor.select(before_end, before_end);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "Down from above a source-mode table stays in the body"
+        );
+        assert_eq!(buffer.text.get_untracked(), body);
+    }
+
+    #[test]
     fn link_completion_embed_ctrl_n_p_tab_and_click_create() {
         let source = FakeSource::new(&[
             ("p1", "One", "start"),
@@ -35000,5 +35068,970 @@ mod tests {
         assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
         assert_eq!(state.tabs.get_untracked().len(), 1);
         assert!(state.link_menu.get_untracked().is_none());
+    }
+
+    #[test]
+    fn folio_body_arrows_enter_adjacent_tables_and_header_up_escapes() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let entry = |source: &str, offset: usize, key: NamedKey, expected: usize, label: &str| {
+            let source_object = FakeSource::new(&[("p1", "One", source)]);
+            let state = FolioState::new(source_object, true);
+            let mut ui = mount(state.clone());
+            let buffer = buffer_of(&state, "p1");
+            buffer.host.focus();
+            buffer.editor.select(offset, offset);
+            ui.update();
+            press_named(&mut ui, key, Modifiers::default());
+            assert_eq!(focused_buffer_cell(&buffer), Some(expected), "{label}");
+            let cell = buffer.cells.borrow()[expected].get().expect("cell");
+            with_doc(|document| match &document.nodes[cell].kind {
+                NodeKind::Edit(edit) => assert_eq!((edit.anchor, edit.focus), (0, 0), "{label}"),
+                _ => panic!("cell is an edit"),
+            });
+            assert_eq!(buffer.text.get_untracked(), source, "source stays intact");
+        };
+
+        let above = format!("前の行\n{table}");
+        entry(&above, "前の行".len(), NamedKey::ArrowDown, 0, "text above");
+        let above_empty = format!("前の行\n\n{table}");
+        entry(
+            &above_empty,
+            "前の行\n".len(),
+            NamedKey::ArrowDown,
+            0,
+            "empty line above",
+        );
+        let below = format!("{table}次の行\n");
+        entry(&below, table.len(), NamedKey::ArrowUp, 2, "text below");
+        let below_empty = format!("{table}\n次の行\n");
+        entry(
+            &below_empty,
+            table.len(),
+            NamedKey::ArrowUp,
+            2,
+            "empty line below",
+        );
+        entry(table, table.len(), NamedKey::ArrowUp, 2, "trailing newline");
+
+        let header_up = |source: &str, expected_offset: usize, label: &str| {
+            let source_object = FakeSource::new(&[("p1", "One", source)]);
+            let state = FolioState::new(source_object, true);
+            let mut ui = mount(state.clone());
+            let buffer = buffer_of(&state, "p1");
+            let cell = buffer.cells.borrow()[0].get().expect("header cell");
+            click_node(&mut ui, cell);
+            press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+            assert_eq!(focused_node(), buffer.host.get(), "{label}");
+            assert_eq!(
+                buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+                Some((expected_offset, expected_offset)),
+                "{label}"
+            );
+            assert_eq!(buffer.text.get_untracked(), source, "{label}");
+        };
+        header_up(&above, "前の行".len(), "header up to text");
+        header_up(&above_empty, "前の行\n".len(), "header up to an empty line");
+    }
+
+    #[test]
+    fn folio_body_arrows_enter_adjacent_tables_all_neighbor_kinds() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let table2 = "| C | D |\n| --- | --- |\n| c | d |\n";
+        let long = "長い行のテキスト".repeat(40);
+
+        let check = |label: &str,
+                     source: &str,
+                     offset: usize,
+                     key: NamedKey,
+                     expect_enter: bool,
+                     expect_text: &str| {
+            let source_object = FakeSource::new(&[("p1", "One", source)]);
+            let state = FolioState::new(source_object, true);
+            let mut ui = mount_at_scale(state.clone(), Scale(120));
+            let buffer = buffer_of(&state, "p1");
+            buffer.host.focus();
+            buffer.editor.select(offset, offset);
+            ui.update();
+            press_named(&mut ui, key, Modifiers::default());
+            let entered = focused_node() != buffer.host.get();
+            assert_eq!(entered, expect_enter, "{label}: entered={entered}");
+            if expect_enter {
+                let text = focused_node().and_then(|id| {
+                    with_doc(|document| match &document.nodes[id].kind {
+                        NodeKind::Edit(edit) => Some(edit.text.clone()),
+                        _ => None,
+                    })
+                });
+                assert_eq!(text.as_deref(), Some(expect_text), "{label}");
+            }
+            assert_eq!(buffer.text.get_untracked(), source, "{label}");
+        };
+
+        let above = format!("前の行\n{table}");
+        check(
+            "normal above",
+            &above,
+            "前の行".len(),
+            NamedKey::ArrowDown,
+            true,
+            "A",
+        );
+        let above_empty = format!("前の行\n\n{table}");
+        check(
+            "empty above",
+            &above_empty,
+            "前の行\n".len(),
+            NamedKey::ArrowDown,
+            true,
+            "A",
+        );
+        let above_two_empty = format!("前の行\n\n\n{table}");
+        check(
+            "two empty above",
+            &above_two_empty,
+            "前の行\n\n".len(),
+            NamedKey::ArrowDown,
+            true,
+            "A",
+        );
+        let above_wrapped = format!("{long}\n{table}");
+        check(
+            "wrapped above end",
+            &above_wrapped,
+            long.len(),
+            NamedKey::ArrowDown,
+            true,
+            "A",
+        );
+        check(
+            "wrapped above start",
+            &above_wrapped,
+            0,
+            NamedKey::ArrowDown,
+            false,
+            "",
+        );
+        let above_heading = format!("# 見出し\n{table}");
+        check(
+            "heading above",
+            &above_heading,
+            "# 見出し".len(),
+            NamedKey::ArrowDown,
+            true,
+            "A",
+        );
+        let above_bullet = format!("- 項目\n{table}");
+        check(
+            "bullet above",
+            &above_bullet,
+            "- 項目".len(),
+            NamedKey::ArrowDown,
+            true,
+            "A",
+        );
+        let above_task = format!("- [ ] タスク\n{table}");
+        check(
+            "task above",
+            &above_task,
+            "- [ ] タスク".len(),
+            NamedKey::ArrowDown,
+            true,
+            "A",
+        );
+        let above_link = format!("[[Folio]]\n{table}");
+        check(
+            "link above",
+            &above_link,
+            "[[Folio]]".len(),
+            NamedKey::ArrowDown,
+            true,
+            "A",
+        );
+        let above_decor = format!("**太字** `コード` {long}\n{table}");
+        check(
+            "decorated wrapped above end",
+            &above_decor,
+            "**太字** `コード` ".len() + long.len(),
+            NamedKey::ArrowDown,
+            true,
+            "A",
+        );
+
+        let below = format!("{table}次の行\n");
+        check(
+            "normal below",
+            &below,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        let below_empty = format!("{table}\n次の行\n");
+        check(
+            "empty below",
+            &below_empty,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        let below_wrapped = format!("{table}{long}\n");
+        check(
+            "wrapped below start",
+            &below_wrapped,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        check(
+            "wrapped below first line middle",
+            &below_wrapped,
+            table.len() + 5,
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        check(
+            "wrapped below last line",
+            &below_wrapped,
+            below_wrapped.len() - 1,
+            NamedKey::ArrowUp,
+            false,
+            "",
+        );
+        let below_heading = format!("{table}# 見出し\n");
+        check(
+            "heading below",
+            &below_heading,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        let below_bullet = format!("{table}- 項目\n");
+        check(
+            "bullet below",
+            &below_bullet,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        let below_task = format!("{table}- [ ] タスク\n");
+        check(
+            "task below",
+            &below_task,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        let below_link = format!("{table}[[Folio]]\n");
+        check(
+            "link below",
+            &below_link,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        let below_decor = format!("{table}**太字** `コード` {long}\n");
+        check(
+            "decorated wrapped below start",
+            &below_decor,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+
+        let between = format!("{table}\n{table2}");
+        check(
+            "blank between tables down",
+            &between,
+            table.len(),
+            NamedKey::ArrowDown,
+            true,
+            "C",
+        );
+        check(
+            "blank between tables up",
+            &between,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        let between_two = format!("{table}\n\n{table2}");
+        check(
+            "two blanks between tables down",
+            &between_two,
+            table.len() + 1,
+            NamedKey::ArrowDown,
+            true,
+            "C",
+        );
+
+        // A saved trailing newline after the table is an empty line right
+        // below it; the line after that blank is no longer adjacent.
+        let trailing_blank = format!("{table}\n");
+        check(
+            "saved trailing blank line",
+            &trailing_blank,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        check(
+            "after the saved trailing blank line",
+            &trailing_blank,
+            trailing_blank.len(),
+            NamedKey::ArrowUp,
+            false,
+            "",
+        );
+        let no_final_newline_below = format!("{table}次の行");
+        check(
+            "below line without trailing newline",
+            &no_final_newline_below,
+            table.len(),
+            NamedKey::ArrowUp,
+            true,
+            "a",
+        );
+        let no_final_newline_above = format!("前の行\n{}", table.trim_end_matches('\n'));
+        check(
+            "above line into a table without final newline",
+            &no_final_newline_above,
+            "前の行".len(),
+            NamedKey::ArrowDown,
+            true,
+            "A",
+        );
+    }
+
+    #[test]
+    fn folio_body_arrow_table_entry_survives_interactions_and_folds() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let table2 = "| C | D |\n| --- | --- |\n| c | d |\n";
+        let filler = (0..60)
+            .map(|i| format!("段落{i}の本文"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        // Off-screen table below the caret line.
+        let above = format!("{filler}\n\n前の行\n{table}");
+        let source_object = FakeSource::new(&[("p1", "One", above.as_str())]);
+        let state = FolioState::new(source_object, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        let offset = above.find("前の行").expect("line") + "前の行".len();
+        buffer.editor.select(offset, offset);
+        ui.update();
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        let focused = focused_node();
+        assert_ne!(
+            focused,
+            buffer.host.get(),
+            "down from a line above an off-screen table enters it"
+        );
+
+        // Off-screen table above the caret line.
+        let below = format!("{table}次の行\n\n{filler}");
+        let source_object = FakeSource::new(&[("p1", "One", below.as_str())]);
+        let state = FolioState::new(source_object, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        let end = below.len();
+        buffer.editor.select(end, end);
+        ui.update();
+        ui.update();
+        let offset = below.find("次の行").expect("line");
+        buffer.editor.select(offset, offset);
+        ui.update();
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        let focused = focused_node();
+        assert_ne!(
+            focused,
+            buffer.host.get(),
+            "up from a line below an off-screen table enters it"
+        );
+
+        // Leaving one table into the line between two tables, then entering
+        // the other.
+        let between = format!("{table}あいだ\n{table2}");
+        let source_object = FakeSource::new(&[("p1", "One", between.as_str())]);
+        let state = FolioState::new(source_object, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        let offset = between.find("あいだ").expect("line between tables");
+        buffer.editor.select(offset, offset);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_ne!(
+            focused_node(),
+            buffer.host.get(),
+            "up from the line between tables enters the first table"
+        );
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "down from the last table row leaves to the body line"
+        );
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_ne!(
+            focused_node(),
+            buffer.host.get(),
+            "down from the line between tables enters the second table"
+        );
+
+        // Clicking the line above a table and pressing down.
+        let above_click = format!("前の行\n{table}");
+        let source_object = FakeSource::new(&[("p1", "One", above_click.as_str())]);
+        let state = FolioState::new(source_object, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        let host = buffer.host.get().expect("host");
+        let row = with_doc(|document| {
+            document
+                .window_rect(document.nodes[host].children[0])
+                .expect("body row")
+        });
+        click_point(
+            &mut ui,
+            PointF::new(row.x as f32 + 30.0, row.y as f32 + row.height as f32 * 0.5),
+        );
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_ne!(
+            focused_node(),
+            Some(host),
+            "down right after clicking the line above enters the table"
+        );
+
+        // Switching to a background tab that has a table, then entering it
+        // from the line above immediately.
+        let body = format!("前の行\n{table}");
+        let source = FakeSource::new(&[("p2", "Two", "two body"), ("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, false);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        state.open("p1", "One", "page", true);
+        ui.update();
+        for _ in 0..3 {
+            ui.update();
+        }
+        state.switch_tab(1);
+        ui.update();
+        let buffer = buffer_of(&state, "p1");
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "switching to a page focuses its editor"
+        );
+        let offset = body.find("前の行").expect("line") + "前の行".len();
+        buffer.editor.select(offset, offset);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_ne!(
+            focused_node(),
+            buffer.host.get(),
+            "down right after switching to the table's tab enters the table"
+        );
+
+        // A folded list directly above the table (its children are hidden).
+        let folded_above = format!("- 親\n  - 子1\n  - 子2\n{table}");
+        let source_object = FakeSource::new(&[("p1", "One", folded_above.as_str())]);
+        let state = FolioState::new(source_object, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let folded = state.tabs.get_untracked()[0].folded;
+        folded.set(vec![0]);
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        let offset = "- 親".len();
+        buffer.editor.select(offset, offset);
+        ui.update();
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_ne!(
+            focused_node(),
+            buffer.host.get(),
+            "down from a folded list directly above the table enters the table"
+        );
+    }
+
+    #[test]
+    fn folio_body_arrow_table_entry_follows_visual_line_edges() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let long = "長い行のテキスト".repeat(12);
+        let decorated = format!("**太字** `コード` [[Folio]] {long}");
+        let boundaries = |text: &str| -> Vec<usize> {
+            text.char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(text.len()))
+                .collect()
+        };
+
+        // Wrapped line above: entry is a suffix of the offsets on the line.
+        for (label, line) in [
+            ("plain above", long.as_str()),
+            ("decorated above", decorated.as_str()),
+        ] {
+            let source = format!("{line}\n{table}");
+            let source_object = FakeSource::new(&[("p1", "One", source.as_str())]);
+            let state = FolioState::new(source_object, true);
+            let mut ui = mount_at_scale(state.clone(), Scale(120));
+            let buffer = buffer_of(&state, "p1");
+            buffer.host.focus();
+            let mut entered = Vec::new();
+            for offset in boundaries(line) {
+                buffer.editor.select(offset, offset);
+                ui.update();
+                press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+                let did = focused_node() != buffer.host.get();
+                if did {
+                    // Leave the cell again so the next iteration starts in the body.
+                    press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+                }
+                entered.push((offset, did));
+            }
+            let first = entered
+                .iter()
+                .position(|(_, did)| *did)
+                .unwrap_or(entered.len());
+            for (offset, did) in &entered[first..] {
+                assert!(
+                    *did,
+                    "{label}: offset {offset} on the last visual line must enter (first={first})"
+                );
+            }
+            assert!(
+                entered.last().is_some_and(|(_, did)| *did),
+                "{label}: the line end enters the table"
+            );
+        }
+
+        // Wrapped line below: entry is a prefix of the offsets on the line.
+        for (label, line) in [
+            ("plain below", long.as_str()),
+            ("decorated below", decorated.as_str()),
+        ] {
+            let source = format!("{table}{line}\n");
+            let source_object = FakeSource::new(&[("p1", "One", source.as_str())]);
+            let state = FolioState::new(source_object, true);
+            let mut ui = mount_at_scale(state.clone(), Scale(120));
+            let buffer = buffer_of(&state, "p1");
+            buffer.host.focus();
+            let mut entered = Vec::new();
+            for offset in boundaries(line) {
+                let at = table.len() + offset;
+                buffer.editor.select(at, at);
+                ui.update();
+                press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+                let did = focused_node() != buffer.host.get();
+                if did {
+                    press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+                }
+                entered.push((offset, did));
+            }
+            let first_false = entered
+                .iter()
+                .position(|(_, did)| !*did)
+                .unwrap_or(entered.len());
+            for (offset, did) in &entered[..first_false] {
+                assert!(
+                    *did,
+                    "{label}: offset {offset} on the first visual line must enter"
+                );
+            }
+            assert!(
+                entered.first().is_some_and(|(_, did)| *did),
+                "{label}: the line start enters the table"
+            );
+        }
+
+        // Multi-line paragraph boundary.
+        let para_above = format!("一行目\n二行目\n{table}");
+        let source_object = FakeSource::new(&[("p1", "One", para_above.as_str())]);
+        let state = FolioState::new(source_object, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        let second = "一行目\n".len() + "二行目".len();
+        buffer.editor.select(second, second);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_ne!(
+            focused_node(),
+            buffer.host.get(),
+            "paragraph last line enters"
+        );
+
+        let para_below = format!("{table}一行目\n二行目\n");
+        let source_object = FakeSource::new(&[("p1", "One", para_below.as_str())]);
+        let state = FolioState::new(source_object, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        buffer.editor.select(table.len(), table.len());
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_ne!(
+            focused_node(),
+            buffer.host.get(),
+            "paragraph first line enters"
+        );
+
+        // Blockquote and indented bullet adjacency.
+        for (label, above, below) in [
+            (
+                "quote",
+                format!("> 引用\n{table}").as_str(),
+                format!("{table}> 引用\n"),
+            ),
+            (
+                "indented bullet",
+                format!("  - 項目\n{table}").as_str(),
+                format!("{table}  - 項目\n"),
+            ),
+        ] {
+            let above_source = above.to_owned();
+            let source_object = FakeSource::new(&[("p1", "One", above_source.as_str())]);
+            let state = FolioState::new(source_object, true);
+            let mut ui = mount_at_scale(state.clone(), Scale(120));
+            let buffer = buffer_of(&state, "p1");
+            buffer.host.focus();
+            let end = above_source.find('\n').expect("line end");
+            buffer.editor.select(end, end);
+            ui.update();
+            press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+            assert_ne!(focused_node(), buffer.host.get(), "{label} above enters");
+
+            let below_source = below.to_owned();
+            let source_object = FakeSource::new(&[("p1", "One", below_source.as_str())]);
+            let state = FolioState::new(source_object, true);
+            let mut ui = mount_at_scale(state.clone(), Scale(120));
+            let buffer = buffer_of(&state, "p1");
+            buffer.host.focus();
+            buffer.editor.select(table.len(), table.len());
+            ui.update();
+            press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+            assert_ne!(focused_node(), buffer.host.get(), "{label} below enters");
+        }
+    }
+
+    #[test]
+    fn folio_body_arrow_table_entry_reveals_offscreen_table() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let filler = (0..80)
+            .map(|i| format!("段落{i}の本文"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let source = format!("前の行\n{table}{filler}");
+        let source_object = FakeSource::new(&[("p1", "One", source.as_str())]);
+        let state = FolioState::new(source_object, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        let offset = "前の行".len();
+        buffer.editor.select(offset, offset);
+        ui.update();
+        ui.update();
+        let table_live_before: Vec<bool> = buffer
+            .cells
+            .borrow()
+            .iter()
+            .map(|reference| reference.get().is_some())
+            .collect();
+        // Scroll the page far enough that both the caret line and the table
+        // are out of view.
+        let page_scroll = with_doc(|document| {
+            let host = buffer.host.get().expect("host");
+            let mut current = document.nodes[host].parent;
+            while let Some(id) = current {
+                if document.nodes[id].computed.overflow_y == Overflow::Scroll {
+                    return Some(id);
+                }
+                current = document.nodes[id].parent;
+            }
+            None
+        })
+        .expect("page scroll");
+        with_doc(|document| {
+            let node = &document.nodes[page_scroll];
+            let max = node.content_size.height - node.padding_abs().height;
+            document.nodes[page_scroll].scroll.y = max;
+        });
+        ui.update();
+        ui.update();
+        let table_live_after: Vec<bool> = buffer
+            .cells
+            .borrow()
+            .iter()
+            .map(|reference| reference.get().is_some())
+            .collect();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        ui.update();
+        let focused = focused_node();
+        assert_ne!(
+            focused,
+            buffer.host.get(),
+            "down from the line above the table enters it even after the page moved away (live before={table_live_before:?} after={table_live_after:?})"
+        );
+        assert!(
+            with_doc(|document| {
+                focused.is_some_and(|id| {
+                    document
+                        .get(id)
+                        .is_some_and(|node| matches!(node.kind, NodeKind::Edit(_)))
+                })
+            }),
+            "the entered cell is a live edit node, not a stale reference (live before={table_live_before:?} after={table_live_after:?})"
+        );
+        let live = buffer
+            .cells
+            .borrow()
+            .iter()
+            .filter_map(|reference| reference.get())
+            .filter(|&id| with_doc(|document| document.get(id).is_some()))
+            .count();
+        assert!(live > 0, "the table cells were rebuilt into view");
+
+        // The same from below a tall table whose last row is the target.
+        let tall = format!(
+            "| A | B |\n| --- | --- |\n{}",
+            (0..30)
+                .map(|i| format!("| row{i} | value{i} |"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        );
+        let below = format!("{tall}次の行\n\n{filler}");
+        let source_object = FakeSource::new(&[("p1", "One", below.as_str())]);
+        let state = FolioState::new(source_object, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        let end = below.len();
+        buffer.editor.select(end, end);
+        ui.update();
+        ui.update();
+        let offset = below.find("次の行").expect("line below the table");
+        buffer.editor.select(offset, offset);
+        ui.update();
+        ui.update();
+        let page_scroll = with_doc(|document| {
+            let host = buffer.host.get().expect("host");
+            let mut current = document.nodes[host].parent;
+            while let Some(id) = current {
+                if document.nodes[id].computed.overflow_y == Overflow::Scroll {
+                    return Some(id);
+                }
+                current = document.nodes[id].parent;
+            }
+            None
+        })
+        .expect("page scroll");
+        with_doc(|document| {
+            let node = &document.nodes[page_scroll];
+            let max = node.content_size.height - node.padding_abs().height;
+            document.nodes[page_scroll].scroll.y = max;
+        });
+        ui.update();
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        for _ in 0..3 {
+            ui.update();
+        }
+        let focused = focused_node().expect("entered cell");
+        assert_ne!(
+            Some(focused),
+            buffer.host.get(),
+            "up from the line below a tall table enters its last row"
+        );
+        let (text, visible) = with_doc(|document| {
+            let text = match &document.nodes[focused].kind {
+                NodeKind::Edit(edit) => edit.text.clone(),
+                _ => panic!("the focused node is a table cell edit"),
+            };
+            let rect = document.window_rect(focused).expect("cell laid out");
+            let window = RectI::new(0, 0, 1280, 900);
+            (text, !rect.intersect(&window).is_empty())
+        });
+        assert_eq!(text, "row29", "the last row's first cell is focused");
+        assert!(visible, "focusing the off-screen cell scrolls it into view");
+    }
+
+    #[test]
+    fn folio_clicking_a_body_line_after_a_cell_draft_commit_keeps_arrow_entry() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let cases = [
+            (
+                "text above",
+                format!("前の行\n{table}"),
+                0usize,
+                NamedKey::ArrowDown,
+                0usize,
+            ),
+            (
+                "empty above",
+                format!("前の行\n\n{table}"),
+                1,
+                NamedKey::ArrowDown,
+                0,
+            ),
+            (
+                "text below",
+                format!("{table}後の行\n"),
+                1,
+                NamedKey::ArrowUp,
+                2,
+            ),
+            (
+                "empty below",
+                format!("{table}\n後の行\n"),
+                1,
+                NamedKey::ArrowUp,
+                2,
+            ),
+        ];
+        for (label, source, body_row, key, expected) in cases {
+            let source_object = FakeSource::new(&[("p1", "One", source.as_str())]);
+            let state = FolioState::new(source_object, true);
+            let mut ui = mount(state.clone());
+            let buffer = buffer_of(&state, "p1");
+            let cell = buffer.cells.borrow()[2].get().expect("body cell");
+            click_node(&mut ui, cell);
+            type_text(&mut ui, "!");
+            let host = buffer.host.get().expect("editor host");
+            let row = with_doc(|document| {
+                document
+                    .window_rect(document.nodes[host].children[body_row])
+                    .expect("body row")
+            });
+            click_point(
+                &mut ui,
+                PointF::new(row.x as f32 + 40.0, row.y as f32 + row.height as f32 * 0.5),
+            );
+            press_named(&mut ui, key, Modifiers::default());
+            assert_eq!(
+                focused_buffer_cell(&buffer),
+                Some(expected),
+                "{label}: clicking the adjacent line keeps the caret on that line"
+            );
+            assert!(
+                buffer.text.get_untracked().contains("| a! | b |"),
+                "{label}: cell draft was committed"
+            );
+        }
+    }
+
+    #[test]
+    fn folio_table_entry_and_header_escape_respect_ime_preedit() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let above = format!("前の行\n{table}");
+        let source = FakeSource::new(&[("p1", "One", above.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+
+        buffer.host.focus();
+        buffer.editor.select("前の行".len(), "前の行".len());
+        ui.update();
+        ime_preedit(&mut ui, Some("にほ"));
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(focused_node(), buffer.host.get());
+        assert_eq!(focused_buffer_cell(&buffer), None);
+        assert_eq!(buffer.text.get_untracked(), above);
+        ime_preedit(&mut ui, None);
+
+        let cell = buffer.cells.borrow()[0].get().expect("header cell");
+        click_node(&mut ui, cell);
+        ime_preedit(&mut ui, Some("にほ"));
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(focused_buffer_cell(&buffer), Some(0));
+        assert_eq!(buffer.text.get_untracked(), above);
+        ime_preedit(&mut ui, None);
+    }
+
+    #[test]
+    fn folio_leading_table_margin_commits_draft_hides_toolbar_and_autosaves() {
+        let body = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let source = FakeSource::new(&[("p1", "One", body)]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        assert_eq!(buffer.text.get_untracked(), body);
+        assert!(!buffer.dirty.get());
+
+        let cell = buffer.cells.borrow()[2].get().expect("body cell");
+        click_node(&mut ui, cell);
+        type_text(&mut ui, "!");
+        let host = buffer.host.get().expect("editor host");
+        let rect = with_doc(|document| {
+            document
+                .window_rect(document.nodes[host].children[0])
+                .expect("table row")
+        });
+        click_point(
+            &mut ui,
+            PointF::new(rect.x as f32 + 80.0, rect.y as f32 + 6.0),
+        );
+
+        let expected = "\n| A | B |\n| --- | --- |\n| a! | b |\n";
+        assert_eq!(buffer.text.get_untracked(), expected);
+        assert_eq!(
+            buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+            Some((0, 0))
+        );
+        assert_eq!(focused_node(), buffer.host.get());
+        assert!(
+            !with_doc(|document| {
+                document
+                    .nodes
+                    .values()
+                    .any(|node| node.visible && matches!(node.kind, NodeKind::Svg(_)))
+            }),
+            "the table toolbar hides after moving to the inserted leading line"
+        );
+        assert!(buffer.dirty.get());
+
+        advance_ui(&mut ui, AUTOSAVE_DELAY_MS);
+        assert_eq!(
+            source.saves.borrow().as_slice(),
+            &[("p1".to_owned(), 1, expected.to_owned())]
+        );
+    }
+
+    #[test]
+    fn folio_document_start_table_has_no_leading_margin_in_source_mode() {
+        let body = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let source = FakeSource::new(&[("p1", "One", body)]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let cell = buffer.cells.borrow()[2].get().expect("body cell");
+        click_node(&mut ui, cell);
+        click_table_control(&mut ui, icons::SOURCE.ch);
+        ui.update();
+
+        let host = buffer.host.get().expect("editor host");
+        let rect = with_doc(|document| {
+            document
+                .window_rect(document.nodes[host].children[0])
+                .expect("source row")
+        });
+        click_point(
+            &mut ui,
+            PointF::new(rect.x as f32 + 80.0, rect.y as f32 + 6.0),
+        );
+        assert_eq!(buffer.text.get_untracked(), body);
+        assert!(!buffer.text.get_untracked().starts_with('\n'));
     }
 }

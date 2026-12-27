@@ -2686,6 +2686,29 @@ pub(crate) fn caret_rect(doc: &Document, host: NodeId, width: i32) -> Option<Rec
     )
 }
 
+/// Whether the caret is on the first and/or last visual line of its wrapped
+/// logical line. `None` when the caret is not laid out.
+pub(crate) fn caret_on_edge_lines(doc: &Document, host: NodeId) -> Option<(bool, bool)> {
+    let e = doc.get(host)?.editor()?;
+    let (text_id, _) = e.caret_row?;
+    let n = doc.nodes.get(text_id)?;
+    let NodeKind::Text(t) = &n.kind else {
+        return None;
+    };
+    let at = t.row.as_ref()?.caret?;
+    let lines = visual_lines(&t.layout);
+    if lines.is_empty() {
+        return Some((true, true));
+    }
+    let caret = t.layout.caret_rect(at, Affinity::Downstream, 1);
+    let middle = caret.y as f32 + caret.height as f32 / 2.0;
+    let line = lines
+        .iter()
+        .position(|&(_, bottom)| middle < bottom)
+        .unwrap_or(lines.len().saturating_sub(1));
+    Some((line == 0, line + 1 == lines.len()))
+}
+
 /// The byte of the text at a point in the rows' coordinates.
 fn hit_rows(doc: &Document, e: &EditorData, x: f32, y: f32) -> usize {
     if e.rows.is_empty() {
@@ -2782,6 +2805,32 @@ pub(crate) fn scroll_to_line(doc: &mut Document, host: NodeId, line: f64) {
         h.scroll.y = to;
         doc.mark_scrolled(host);
     }
+}
+
+/// Scrolls what contains the editor so that a line's row is in view, whether
+/// or not its row has nodes yet. `line` is zero-based.
+pub(crate) fn reveal_line(doc: &mut Document, host: NodeId, line: usize) {
+    let Some(h) = doc.get(host) else {
+        return;
+    };
+    let Some(first) = h.children.first().copied() else {
+        return;
+    };
+    let Some(e) = h.editor() else {
+        return;
+    };
+    let (s, hs) = (&e.structure, &e.heights);
+    if s.lines == 0 || hs.tops.len() != s.len() + 1 {
+        return;
+    }
+    let row = s.row_of_line(line.min(s.lines - 1));
+    let Some(top) = doc.window_rect(first) else {
+        return;
+    };
+    let height = (hs.tops[row + 1] - hs.tops[row]).max(1) as i32;
+    let y = top.y + hs.tops[row] as i32;
+    let width = doc.get(first).map_or(1, |n| n.rect.width.max(1));
+    crate::ui::scroll_rect_into_view(doc, host, RectI::new(top.x, y, width, height));
 }
 
 /// Moves the caret, by the text or by how it is laid out.

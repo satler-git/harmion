@@ -2237,6 +2237,14 @@ impl EditorRef {
         }
     }
 
+    /// Scrolls what contains the editor until the row of a line (zero-based)
+    /// is in view, even when that row has no nodes yet.
+    pub fn reveal_line(&self, line: usize) {
+        if let Some(id) = self.0.get_untracked() {
+            with_doc(|d| crate::text::editor::reveal_line(d, id, line));
+        }
+    }
+
     /// The text, without tracking it.
     pub fn text(&self) -> String {
         self.0
@@ -2259,6 +2267,26 @@ impl EditorRef {
                 d.scale.to_logical(r.height as f32),
             ))
         })
+    }
+
+    /// Whether the caret is on the first visual line of its wrapped logical
+    /// line, as of the last layout.
+    pub fn caret_on_first_visual_line(&self) -> bool {
+        let Some(id) = self.0.get_untracked() else {
+            return false;
+        };
+        with_doc(|d| {
+            crate::text::editor::caret_on_edge_lines(d, id).is_some_and(|(first, _)| first)
+        })
+    }
+
+    /// Whether the caret is on the last visual line of its wrapped logical
+    /// line, as of the last layout.
+    pub fn caret_on_last_visual_line(&self) -> bool {
+        let Some(id) = self.0.get_untracked() else {
+            return false;
+        };
+        with_doc(|d| crate::text::editor::caret_on_edge_lines(d, id).is_some_and(|(_, last)| last))
     }
 
     /// Gives it the keyboard focus.

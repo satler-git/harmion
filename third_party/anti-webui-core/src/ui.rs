@@ -1217,6 +1217,9 @@ impl Ui {
             && (focus_target.is_some() || popup.is_none())
         {
             self.set_focus(focus_target);
+            // A focus change can commit an edit in the editor being left; the
+            // press must select against the layout that edit produced.
+            self.ensure_layout();
         }
 
         let mut drag = Drag::None;
@@ -2733,7 +2736,7 @@ fn scroll_into_view(doc: &mut Document, id: NodeId) {
 }
 
 /// Scrolls what `id` is in so that `rect`, in window coordinates, shows.
-fn scroll_rect_into_view(doc: &mut Document, id: NodeId, mut rect: RectI) {
+pub(crate) fn scroll_rect_into_view(doc: &mut Document, id: NodeId, mut rect: RectI) {
     let ancestors = doc.ancestors(id);
     for &a in &ancestors[1..] {
         let Some(n) = doc.nodes.get(a) else {

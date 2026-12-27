@@ -241,11 +241,19 @@ struct CellKey {
     index: usize,
 }
 
+/// Where the caret should land when a move focuses a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellCaret {
+    Start,
+    End,
+}
+
 /// Tracks the current node of each table cell so focus survives a commit-triggered rebuild.
 #[derive(Clone)]
 struct CellFocus {
     refs: Rc<RefCell<HashMap<CellKey, NodeRef>>>,
     restore: Rc<Cell<Option<CellKey>>>,
+    restore_caret: Rc<Cell<Option<(CellKey, CellCaret)>>>,
     /// View-local table state (source toggle, active cell, scroll offset)
     /// keyed by the table block's start byte, surviving row rebuilds.
     tables: Rc<RefCell<HashMap<usize, Rc<TableUiState>>>>,
@@ -265,6 +273,7 @@ impl CellFocus {
         Self {
             refs: Rc::new(RefCell::new(HashMap::new())),
             restore: Rc::new(Cell::new(None)),
+            restore_caret: Rc::new(Cell::new(None)),
             tables: Rc::new(RefCell::new(HashMap::new())),
             table_owner: Owner::current(),
             subtree_focus: None,
@@ -283,11 +292,52 @@ impl CellFocus {
     }
 
     fn focus_key(&self, key: CellKey) {
-        if let Some(reference) = self.refs.borrow().get(&key).copied() {
+        self.focus_key_with_caret(key, None);
+    }
+
+    fn focus_key_with_caret(&self, key: CellKey, caret: Option<CellCaret>) {
+        if let Some(reference) = self.refs.borrow().get(&key).copied()
+            && reference.get().is_some()
+        {
+            if let Some(caret) = caret {
+                Self::place_cell_caret(reference, caret);
+            }
             reference.focus();
         } else {
-            self.restore.set(Some(key));
+            self.set_restore(Some(key), caret);
         }
+    }
+
+    fn set_restore(&self, key: Option<CellKey>, caret: Option<CellCaret>) {
+        self.restore.set(key);
+        self.restore_caret.set(key.zip(caret));
+    }
+
+    fn clear_restore(&self) {
+        self.restore.set(None);
+        self.restore_caret.set(None);
+    }
+
+    fn place_cell_caret(reference: NodeRef, caret: CellCaret) {
+        let Some(id) = reference.get() else {
+            return;
+        };
+        anti_webui::core::tree::with_doc(|document| {
+            let Some(edit) = document.get_mut(id).and_then(|node| match &mut node.kind {
+                anti_webui::core::tree::NodeKind::Edit(edit) => Some(edit),
+                _ => None,
+            }) else {
+                return;
+            };
+            let offset = match caret {
+                CellCaret::Start => 0,
+                CellCaret::End => edit.text.len(),
+            };
+            if edit.anchor != offset || edit.focus != offset {
+                edit.select_range(offset, offset);
+                document.mark_paint();
+            }
+        });
     }
 
     fn with_subtree_focus(
@@ -363,6 +413,14 @@ impl CellFocus {
     fn restore_after_rebuild(&self, key: CellKey, reference: NodeRef) {
         if self.restore.get() == Some(key) {
             self.restore.set(None);
+            let caret = self
+                .restore_caret
+                .take()
+                .filter(|(stored, _)| *stored == key)
+                .map(|(_, caret)| caret);
+            if let Some(caret) = caret {
+                Self::place_cell_caret(reference, caret);
+            }
             reference.focus();
         }
     }
@@ -1262,6 +1320,7 @@ pub(crate) fn editor_view(
         Some(signal) => CellFocus::new().with_subtree_focus(signal, host, direct_focus),
         None => CellFocus::new(),
     };
+    let key_focus = focus.clone();
     let click_links = links.clone();
     let pending_link: Rc<RefCell<Option<PendingLinkClick>>> = Rc::new(RefCell::new(None));
     let source_id = source_id.to_owned();
@@ -1374,6 +1433,7 @@ pub(crate) fn editor_view(
                 decorate_rows(
                     cx,
                     editor,
+                    source,
                     cells.clone(),
                     titles.clone(),
                     embeds.clone(),
@@ -1507,6 +1567,24 @@ pub(crate) fn editor_view(
             return;
         }
         if !code {
+            if !event.modifiers.shift
+                && !event.modifiers.ctrl
+                && !event.modifiers.alt
+                && !event.modifiers.logo
+            {
+                let table_entry = match &event.key {
+                    Key::Named(NamedKey::ArrowUp) => Some(true),
+                    Key::Named(NamedKey::ArrowDown) => Some(false),
+                    _ => None,
+                };
+                if let Some(up) = table_entry
+                    && enter_table_from_body(editor, host, &key_focus, up, folded)
+                {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    return;
+                }
+            }
             if skip_fold_motion(editor, host, folded, event) {
                 return;
             }
@@ -2414,6 +2492,7 @@ fn horizontal_rule_view(metrics: ListMetrics) -> View {
 fn decorate_rows(
     cx: &DecorateContext,
     editor: EditorRef,
+    source: Signal<String>,
     cells: Rc<RefCell<Vec<NodeRef>>>,
     titles: TitleSet,
     embeds: Rc<dyn EmbedResolver>,
@@ -3208,6 +3287,8 @@ fn decorate_rows(
                 block.end,
                 table.clone(),
                 editor,
+                source,
+                metrics.line_height,
                 cells.clone(),
                 focus.clone(),
                 titles.clone(),
@@ -6859,6 +6940,8 @@ struct TableContext {
     block_start: usize,
     block_end: usize,
     editor: EditorRef,
+    source: Signal<String>,
+    line_height: f32,
     focus: CellFocus,
     state: Rc<TableUiState>,
     cells: Rc<RefCell<Vec<NodeRef>>>,
@@ -6874,7 +6957,128 @@ impl TableContext {
         })?
     }
 
+    fn current_table(&self) -> Option<TableBlock> {
+        let block = self.block_source()?;
+        let document = parse_document(&block).ok()?;
+        document
+            .blocks
+            .into_iter()
+            .find_map(|block| match block.kind {
+                BlockKind::Table(table) => Some(table),
+                _ => None,
+            })
+    }
+
+    /// Whether this table is the final block of the document with no body line
+    /// after it. A document ending in a newline already has an empty line after
+    /// the table, so it does not need an escape line.
+    fn is_document_tail(&self, text: &str) -> bool {
+        if text.is_empty() || text.ends_with('\n') {
+            return false;
+        }
+        self.table_extent(text)
+            .is_some_and(|(_, end_line)| end_line == text.split('\n').count())
+    }
+
+    /// Whether this table is the first block of the document with no body
+    /// line before it.
+    fn is_document_head(&self, text: &str) -> bool {
+        !text.is_empty() && self.block_start == 0 && self.table_extent(text).is_some()
+    }
+
+    /// The end byte and 1-based end line of this table block in `text`.
+    fn table_extent(&self, text: &str) -> Option<(usize, usize)> {
+        let document = parse_document(text).ok()?;
+        document
+            .blocks
+            .into_iter()
+            .find(|block| {
+                block.start == self.block_start && matches!(block.kind, BlockKind::Table(_))
+            })
+            .map(|block| (block.end, block.end_line))
+    }
+
+    /// Commits the active cell's uncommitted draft, if there is one.
+    fn commit_active_draft(&self) {
+        let Some(block) = self.block_source() else {
+            return;
+        };
+        let updated = self.state.block_with_active_draft(&block);
+        if updated != block {
+            self.focus.clear_restore();
+            self.editor
+                .replace(self.block_start..self.block_end, &updated);
+        }
+    }
+
+    /// The trailing-table escape: commit any cell draft, append one empty line
+    /// at the document end, and focus its caret. Returns false unless this
+    /// table is the last thing in the document.
+    fn escape_to_trailing_line(&self) -> bool {
+        let Some(text) = self.editor.with(|data| data.text.to_string()) else {
+            return false;
+        };
+        if !self.is_document_tail(&text) {
+            return false;
+        }
+        self.commit_active_draft();
+        let Some(text) = self.editor.with(|data| data.text.to_string()) else {
+            return false;
+        };
+        let end = text.len();
+        self.state.active.set(None);
+        self.focus.clear_restore();
+        self.editor
+            .replace_and_select(end..end, "\n", end + 1, end + 1);
+        self.editor.focus();
+        true
+    }
+
+    /// Leaves the table downward from its last row: commits any cell draft,
+    /// moves to the line after the table when one exists, or appends an empty
+    /// trailing line when the table is the document's last line.
+    fn leave_table_down(&self) -> bool {
+        let Some(text) = self.editor.with(|data| data.text.to_string()) else {
+            return false;
+        };
+        if self.table_extent(&text).is_none() {
+            return false;
+        }
+        self.commit_active_draft();
+        let Some(text) = self.editor.with(|data| data.text.to_string()) else {
+            return false;
+        };
+        let Some((block_end, end_line)) = self.table_extent(&text) else {
+            return false;
+        };
+        let line_count = text.split('\n').count();
+        self.state.active.set(None);
+        self.focus.clear_restore();
+        if end_line < line_count {
+            // The next line already exists (including the empty line left by
+            // a saved trailing newline): move there without editing.
+            self.editor.select(block_end, block_end);
+        } else if !text.ends_with('\n') {
+            let end = text.len();
+            self.editor
+                .replace_and_select(end..end, "\n", end + 1, end + 1);
+        } else {
+            return false;
+        }
+        self.editor.focus();
+        true
+    }
+
     fn apply_block_text(&self, new_block: &str, focus: Option<TableCellPos>) -> bool {
+        self.apply_block_text_with_caret(new_block, focus, None)
+    }
+
+    fn apply_block_text_with_caret(
+        &self,
+        new_block: &str,
+        focus: Option<TableCellPos>,
+        caret: Option<CellCaret>,
+    ) -> bool {
         let Some(table) = parse_markdown_table(new_block) else {
             return false;
         };
@@ -6883,10 +7087,13 @@ impl TableContext {
             && position.row < table.rows.len()
             && position.col < columns
         {
-            self.focus.restore.set(Some(CellKey {
-                table: self.start,
-                index: position.row * columns + position.col,
-            }));
+            self.focus.set_restore(
+                Some(CellKey {
+                    table: self.start,
+                    index: position.row * columns + position.col,
+                }),
+                caret,
+            );
         }
         self.editor
             .replace(self.block_start..self.block_end, new_block);
@@ -6899,6 +7106,17 @@ impl TableContext {
         expected: &str,
         draft: &str,
         target: Option<TableCellPos>,
+    ) -> bool {
+        self.commit_cell_text_with_caret(position, expected, draft, target, None)
+    }
+
+    fn commit_cell_text_with_caret(
+        &self,
+        position: TableCellPos,
+        expected: &str,
+        draft: &str,
+        target: Option<TableCellPos>,
+        caret: Option<CellCaret>,
     ) -> bool {
         let Some(block) = self.block_source() else {
             return false;
@@ -6916,7 +7134,10 @@ impl TableContext {
         if current != expected {
             return false;
         }
-        let columns = table.column_count().max(1);
+        let columns = self.current_table().map_or_else(
+            || table.column_count().max(1),
+            |table| table_columns(&table),
+        );
         let changed = unescape_table_cell(current) != draft;
         let next_block = if changed {
             match update_table_cell(&block, position, draft) {
@@ -6929,12 +7150,15 @@ impl TableContext {
         match target {
             Some(target) => {
                 if changed {
-                    self.apply_block_text(&next_block, Some(target));
+                    self.apply_block_text_with_caret(&next_block, Some(target), caret);
                 } else {
-                    self.focus.focus_key(CellKey {
-                        table: self.start,
-                        index: target.row * columns + target.col,
-                    });
+                    self.focus.focus_key_with_caret(
+                        CellKey {
+                            table: self.start,
+                            index: target.row * columns + target.col,
+                        },
+                        caret,
+                    );
                 }
             }
             None => {
@@ -6944,6 +7168,225 @@ impl TableContext {
             }
         }
         true
+    }
+
+    fn leave_cell_for_editor(&self, offset: usize) {
+        self.state.active.set(None);
+        self.focus.clear_restore();
+        self.editor.select(offset, offset);
+        self.editor.focus();
+    }
+
+    fn insert_leading_line(&self) {
+        self.state.active.set(None);
+        self.focus.clear_restore();
+        self.editor.replace_and_select(0..0, "\n", 0, 0);
+        self.editor.focus();
+    }
+
+    /// Commits the header cell's draft and makes a new empty first line for a
+    /// document that starts with this table.
+    fn escape_to_leading_line(&self, position: TableCellPos, expected: &str, draft: &str) -> bool {
+        let Some(text) = self.editor.with(|data| data.text.to_string()) else {
+            return false;
+        };
+        if self.block_start != 0 || self.table_extent(&text).is_none() {
+            return false;
+        }
+        if !self.commit_cell_text(position, expected, draft, None) {
+            return false;
+        }
+        self.insert_leading_line();
+        true
+    }
+
+    /// Commits any active cell draft and inserts one empty line before a
+    /// document-start table, moving focus and the caret to that line.
+    fn escape_to_document_start_line(&self) -> bool {
+        let Some(text) = self.editor.with(|data| data.text.to_string()) else {
+            return false;
+        };
+        if !self.is_document_head(&text) {
+            return false;
+        }
+        self.commit_active_draft();
+        self.insert_leading_line();
+        true
+    }
+
+    /// Commit the cell draft and leave for the line before the table, at its end.
+    fn escape_before_table(&self, position: TableCellPos, expected: &str, draft: &str) -> bool {
+        let Some(offset) = self.block_start.checked_sub(1) else {
+            return false;
+        };
+        if !self.commit_cell_text(position, expected, draft, None) {
+            return false;
+        }
+        self.leave_cell_for_editor(offset);
+        true
+    }
+
+    /// Commit the cell draft and leave for the line after the table, at its start.
+    fn escape_after_table(&self, position: TableCellPos, expected: &str, draft: &str) -> bool {
+        let Some(text) = self.editor.with(|data| data.text.to_string()) else {
+            return false;
+        };
+        let Some((_, end_line)) = self.table_extent(&text) else {
+            return false;
+        };
+        if end_line >= text.split('\n').count() {
+            return false;
+        }
+        if !self.commit_cell_text(position, expected, draft, None) {
+            return false;
+        }
+        let Some(text) = self.editor.with(|data| data.text.to_string()) else {
+            return false;
+        };
+        let Some((block_end, _)) = self.table_extent(&text) else {
+            return false;
+        };
+        self.leave_cell_for_editor(block_end);
+        true
+    }
+
+    /// Handles an unmodified arrow key inside a cell. Returns true when the
+    /// key moved to another cell or left the table and must not reach the
+    /// cell's built-in caret motion.
+    fn cell_arrow(&self, position: TableCellPos, expected: &str, draft: &str, key: &Key) -> bool {
+        if !focused_edit_caret_collapsed() {
+            return false;
+        }
+        let Some(block) = self.block_source() else {
+            return false;
+        };
+        let Some(parsed) = parse_markdown_table(&block) else {
+            return false;
+        };
+        let Some(current) = parsed
+            .rows
+            .get(position.row)
+            .and_then(|row| row.get(position.col))
+        else {
+            return false;
+        };
+        if current != expected {
+            return false;
+        }
+        let Some(table) = self.current_table() else {
+            return false;
+        };
+        let last_row = table.rows.len().saturating_sub(1);
+        let row_columns = table
+            .rows
+            .get(position.row)
+            .map_or(0, |row| row.cells.len());
+        if position.col >= row_columns || table.rows.is_empty() {
+            return false;
+        }
+        let move_to = |target: TableCellPos, caret: Option<CellCaret>| {
+            self.commit_cell_text_with_caret(position, expected, draft, Some(target), caret)
+        };
+        match key {
+            Key::Named(NamedKey::ArrowUp) => {
+                if !focused_edit_caret_on_first_line() {
+                    return false;
+                }
+                if position.row == 0 {
+                    if self.block_start == 0 {
+                        return self.escape_to_leading_line(position, expected, draft);
+                    } else {
+                        self.escape_before_table(position, expected, draft);
+                    }
+                    return true;
+                }
+                let Some(target) = clamped_table_cell(&table, position.row - 1, position.col)
+                else {
+                    return false;
+                };
+                move_to(target, None)
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                if !focused_edit_caret_on_last_line() {
+                    return false;
+                }
+                if position.row >= last_row {
+                    return self.leave_table_down();
+                }
+                let Some(target) = clamped_table_cell(&table, position.row + 1, position.col)
+                else {
+                    return false;
+                };
+                move_to(target, None)
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if !focused_edit_caret_at_start() {
+                    return false;
+                }
+                if position.col > 0 {
+                    return move_to(
+                        TableCellPos {
+                            row: position.row,
+                            col: position.col - 1,
+                        },
+                        Some(CellCaret::End),
+                    );
+                }
+                if position.row > 0 {
+                    let Some(previous) = table.rows.get(position.row - 1) else {
+                        return false;
+                    };
+                    let Some(last_column) = previous.cells.len().checked_sub(1) else {
+                        return false;
+                    };
+                    return move_to(
+                        TableCellPos {
+                            row: position.row - 1,
+                            col: last_column,
+                        },
+                        Some(CellCaret::End),
+                    );
+                }
+                if self.block_start > 0 {
+                    self.escape_before_table(position, expected, draft);
+                }
+                true
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if !focused_edit_caret_at_end() {
+                    return false;
+                }
+                if position.col + 1 < row_columns {
+                    return move_to(
+                        TableCellPos {
+                            row: position.row,
+                            col: position.col + 1,
+                        },
+                        Some(CellCaret::Start),
+                    );
+                }
+                if position.row < last_row {
+                    let Some(next) = table.rows.get(position.row + 1) else {
+                        return false;
+                    };
+                    if next.cells.is_empty() {
+                        return false;
+                    }
+                    return move_to(
+                        TableCellPos {
+                            row: position.row + 1,
+                            col: 0,
+                        },
+                        Some(CellCaret::Start),
+                    );
+                }
+                // The document-end table has no line after it: stay at the
+                // cell's end without inserting anything or dirtying the buffer.
+                self.escape_after_table(position, expected, draft);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn tab_from_cell(&self, position: TableCellPos, expected: &str, draft: &str, backwards: bool) {
@@ -7075,7 +7518,7 @@ impl TableContext {
             if let Some(block) = self.block_source()
                 && block != replacement
             {
-                self.focus.restore.set(None);
+                self.focus.clear_restore();
                 self.editor
                     .replace(self.block_start..self.block_end, &replacement);
             }
@@ -7087,7 +7530,7 @@ impl TableContext {
             };
             let block = self.state.block_with_active_draft(&original);
             if block != original {
-                self.focus.restore.set(None);
+                self.focus.clear_restore();
                 self.editor
                     .replace(self.block_start..self.block_end, &block);
             }
@@ -7118,6 +7561,258 @@ fn focused_edit_in_preedit() -> bool {
                 )
             })
     })
+}
+
+/// Whether the focused node is an editor or edit with an IME composition.
+fn focused_editor_in_preedit() -> bool {
+    anti_webui::core::tree::with_doc(|document| {
+        document
+            .state
+            .focused
+            .and_then(|id| document.get(id))
+            .is_some_and(|node| match &node.kind {
+                anti_webui::core::tree::NodeKind::Edit(edit) => edit.preedit.is_some(),
+                anti_webui::core::tree::NodeKind::Editor(editor) => editor.preedit.is_some(),
+                _ => false,
+            })
+    })
+}
+
+/// Whether this editor or a focused table cell currently has a text selection.
+fn text_selection_active(editor: EditorRef) -> bool {
+    editor
+        .with(|data| data.anchor != data.focus)
+        .unwrap_or(false)
+        || anti_webui::core::tree::with_doc(|document| {
+            document.state.selection.is_some()
+                || document
+                    .state
+                    .focused
+                    .and_then(|id| document.get(id))
+                    .is_some_and(|node| match &node.kind {
+                        anti_webui::core::tree::NodeKind::Edit(edit) => edit.has_selection(),
+                        _ => false,
+                    })
+        })
+}
+
+/// Whether the focused table cell's caret is on its last visual line, so Down
+/// has nowhere left to go inside the cell before leaving the table.
+fn focused_edit_caret_on_last_line() -> bool {
+    anti_webui::core::tree::with_doc(|document| {
+        let Some(id) = document.state.focused else {
+            return true;
+        };
+        let Some(node) = document.get(id) else {
+            return true;
+        };
+        let anti_webui::core::tree::NodeKind::Edit(edit) = &node.kind else {
+            return true;
+        };
+        if edit.layout.layout.text_len() == 0 {
+            return true;
+        }
+        let caret = edit.caret_rect(1);
+        let end = edit.layout.caret_rect(
+            edit.to_display(edit.text.len()),
+            anti_webui::core::text::Affinity::Downstream,
+            1,
+        );
+        caret.y == end.y
+    })
+}
+
+/// Whether the focused table cell's caret is on its first visual line.
+fn focused_edit_caret_on_first_line() -> bool {
+    anti_webui::core::tree::with_doc(|document| {
+        let Some(id) = document.state.focused else {
+            return true;
+        };
+        let Some(node) = document.get(id) else {
+            return true;
+        };
+        let anti_webui::core::tree::NodeKind::Edit(edit) = &node.kind else {
+            return true;
+        };
+        if edit.layout.layout.text_len() == 0 {
+            return true;
+        }
+        let caret = edit.caret_rect(1);
+        let start = edit.layout.caret_rect(
+            edit.to_display(0),
+            anti_webui::core::text::Affinity::Downstream,
+            1,
+        );
+        caret.y == start.y
+    })
+}
+
+/// Whether the focused cell has a collapsed caret at its first byte.
+fn focused_edit_caret_at_start() -> bool {
+    anti_webui::core::tree::with_doc(|document| {
+        document
+            .state
+            .focused
+            .and_then(|id| document.get(id))
+            .and_then(|node| match &node.kind {
+                anti_webui::core::tree::NodeKind::Edit(edit) => {
+                    Some(edit.anchor == edit.focus && edit.focus == 0)
+                }
+                _ => None,
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Whether the focused cell has a collapsed caret (no text selection).
+fn focused_edit_caret_collapsed() -> bool {
+    anti_webui::core::tree::with_doc(|document| {
+        document
+            .state
+            .focused
+            .and_then(|id| document.get(id))
+            .and_then(|node| match &node.kind {
+                anti_webui::core::tree::NodeKind::Edit(edit) => Some(edit.anchor == edit.focus),
+                _ => None,
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Whether the focused cell has a collapsed caret at its last byte.
+fn focused_edit_caret_at_end() -> bool {
+    anti_webui::core::tree::with_doc(|document| {
+        document
+            .state
+            .focused
+            .and_then(|id| document.get(id))
+            .and_then(|node| match &node.kind {
+                anti_webui::core::tree::NodeKind::Edit(edit) => {
+                    Some(edit.anchor == edit.focus && edit.focus == edit.text.len())
+                }
+                _ => None,
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn table_columns(table: &TableBlock) -> usize {
+    table
+        .rows
+        .iter()
+        .map(|row| row.cells.len())
+        .max()
+        .unwrap_or(0)
+        .max(1)
+}
+
+/// The same row and column, clamped to the cells a malformed row actually has.
+fn clamped_table_cell(table: &TableBlock, row: usize, col: usize) -> Option<TableCellPos> {
+    let row_cells = table.rows.get(row)?.cells.len();
+    if row_cells == 0 {
+        return None;
+    }
+    Some(TableCellPos {
+        row,
+        col: col.min(row_cells - 1),
+    })
+}
+
+/// Enter the table immediately above (`up`) or below the body caret via an
+/// unmodified vertical arrow. Only a collapsed caret on the visual edge next
+/// to the table takes the move.
+fn enter_table_from_body(
+    editor: EditorRef,
+    host: NodeRef,
+    focus: &CellFocus,
+    up: bool,
+    folded: Option<Signal<Vec<usize>>>,
+) -> bool {
+    let Some(host_id) = host.get() else {
+        return false;
+    };
+    let Some((text, anchor, caret, preedit)) = editor.with(|data| {
+        (
+            data.text.to_string(),
+            data.anchor,
+            data.focus,
+            data.preedit.is_some(),
+        )
+    }) else {
+        return false;
+    };
+    if preedit || anchor != caret {
+        return false;
+    }
+    if anti_webui::core::tree::with_doc(|document| document.state.focused) != Some(host_id) {
+        return false;
+    }
+    let at_edge = if up {
+        editor.caret_on_first_visual_line()
+    } else {
+        editor.caret_on_last_visual_line()
+    };
+    if !at_edge {
+        return false;
+    }
+    let caret_line = line_index_of(&text, caret);
+    let hidden: BTreeSet<usize> = folded
+        .map(|signal| signal.get_untracked())
+        .map(|folds| hidden_line_indices(&text, &folds).into_iter().collect())
+        .unwrap_or_default();
+    let Ok(document) = parse_document(&text) else {
+        return false;
+    };
+    let Some((start, table, table_line)) = document.blocks.iter().find_map(|block| {
+        let BlockKind::Table(table) = &block.kind else {
+            return None;
+        };
+        let adjacent = if up {
+            let last = block.end_line - 1;
+            caret_line > last && (last + 1..caret_line).all(|line| hidden.contains(&line))
+        } else {
+            let first = block.start_line - 1;
+            first > caret_line && (caret_line + 1..first).all(|line| hidden.contains(&line))
+        };
+        adjacent.then(|| (block.start, table.clone(), block.start_line - 1))
+    }) else {
+        return false;
+    };
+    if table.rows.is_empty() {
+        return false;
+    }
+    let row = if up { table.rows.len() - 1 } else { 0 };
+    if table.rows[row].cells.is_empty() {
+        return false;
+    }
+    let columns = table_columns(&table);
+    let key = CellKey {
+        table: start,
+        index: row * columns,
+    };
+    if focus
+        .tables
+        .borrow()
+        .get(&start)
+        .is_some_and(|state| state.source_mode.get_untracked())
+    {
+        return false;
+    }
+    let live = focus.refs.borrow().get(&key).is_some_and(|reference| {
+        reference.get().is_some_and(|id| {
+            anti_webui::core::tree::with_doc(|document| document.get(id).is_some())
+        })
+    });
+    if !live {
+        // The table row has no nodes yet (it was scrolled out of view, or
+        // never built). Bring its lines into view and let the rebuild focus
+        // the cell when it registers.
+        focus.set_restore(Some(key), Some(CellCaret::Start));
+        editor.reveal_line(table_line);
+        return true;
+    }
+    focus.focus_key_with_caret(key, Some(CellCaret::Start));
+    true
 }
 
 fn table_column_widths(table: &TableBlock, available: f32, sans: &str) -> Vec<f32> {
@@ -7780,11 +8475,14 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
         .into_view()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn table_widget(
     start: usize,
     block_end: usize,
     table: TableBlock,
     editor: EditorRef,
+    source: Signal<String>,
+    line_height: f32,
     cells: Rc<RefCell<Vec<NodeRef>>>,
     focus: CellFocus,
     titles: TitleSet,
@@ -7798,6 +8496,8 @@ fn table_widget(
             block_start: start,
             block_end,
             editor,
+            source,
+            line_height,
             focus: focus.clone(),
             state: state.clone(),
             cells: cells.clone(),
@@ -7822,6 +8522,59 @@ fn table_widget(
             }
         });
         let scrollbar = table_scrollbar_view(&ctx);
+        let head_ctx = ctx.clone();
+        let leading = dyn_view(move || {
+            let text = head_ctx.source.get();
+            if !head_ctx.state.source_mode.get() && head_ctx.is_document_head(&text) {
+                let escape = head_ctx.clone();
+                div()
+                    .w_full()
+                    .h(head_ctx.line_height)
+                    .flex_none()
+                    .cursor(CursorIcon::Text)
+                    .on_pointer_down(move |event| {
+                        if event.button != Some(PointerButton::Primary)
+                            || event.modifiers != Modifiers::default()
+                            || escape.state.source_mode.get_untracked()
+                            || focused_editor_in_preedit()
+                            || text_selection_active(escape.editor)
+                        {
+                            return;
+                        }
+                        event.prevent_default();
+                        event.stop_propagation();
+                        event.prevent_drag();
+                        escape.escape_to_document_start_line();
+                    })
+                    .into_view()
+            } else {
+                div().into_view()
+            }
+        });
+        let tail_ctx = ctx.clone();
+        let trailing = dyn_view(move || {
+            let text = tail_ctx.source.get();
+            if !tail_ctx.state.source_mode.get() && tail_ctx.is_document_tail(&text) {
+                let escape = tail_ctx.clone();
+                div()
+                    .w_full()
+                    .h(tail_ctx.line_height)
+                    .flex_none()
+                    .cursor(CursorIcon::Text)
+                    .on_pointer_down(move |event| {
+                        if event.button != Some(PointerButton::Primary) {
+                            return;
+                        }
+                        event.prevent_default();
+                        event.stop_propagation();
+                        event.prevent_drag();
+                        escape.escape_to_trailing_line();
+                    })
+                    .into_view()
+            } else {
+                div().into_view()
+            }
+        });
         div()
             .relative()
             .w_full()
@@ -7829,9 +8582,11 @@ fn table_widget(
             .flex_col()
             .items_start()
             .node_ref(state.root)
+            .child(leading)
             .child(toolbar)
             .child(body)
             .child(scrollbar)
+            .child(trailing)
             .into_view()
     })
 }
@@ -7933,10 +8688,13 @@ fn cell_field(
                         && key_pos.row < table_rows
                         && key_pos.col < columns
                     {
-                        key_tab_ctx.focus.restore.set(Some(CellKey {
-                            table: key_tab_ctx.start,
-                            index: key_pos.row * columns + key_pos.col,
-                        }));
+                        key_tab_ctx.focus.set_restore(
+                            Some(CellKey {
+                                table: key_tab_ctx.start,
+                                index: key_pos.row * columns + key_pos.col,
+                            }),
+                            None,
+                        );
                     }
                     let changed = if event.modifiers.shift {
                         key_tab_ctx.editor.redo()
@@ -7944,7 +8702,7 @@ fn cell_field(
                         key_tab_ctx.editor.undo()
                     };
                     if !changed {
-                        key_tab_ctx.focus.restore.set(None);
+                        key_tab_ctx.focus.clear_restore();
                     }
                 }
                 return;
@@ -7970,16 +8728,43 @@ fn cell_field(
                         && key_pos.row < table_rows
                         && key_pos.col < columns
                     {
-                        key_tab_ctx.focus.restore.set(Some(CellKey {
-                            table: key_tab_ctx.start,
-                            index: key_pos.row * columns + key_pos.col,
-                        }));
+                        key_tab_ctx.focus.set_restore(
+                            Some(CellKey {
+                                table: key_tab_ctx.start,
+                                index: key_pos.row * columns + key_pos.col,
+                            }),
+                            None,
+                        );
                     }
                     if !key_tab_ctx.editor.redo() {
-                        key_tab_ctx.focus.restore.set(None);
+                        key_tab_ctx.focus.clear_restore();
                     }
                     return;
                 }
+            }
+            if !event.modifiers.shift
+                && !event.modifiers.ctrl
+                && !event.modifiers.alt
+                && !event.modifiers.logo
+                && matches!(
+                    &event.key,
+                    Key::Named(
+                        NamedKey::ArrowUp
+                            | NamedKey::ArrowDown
+                            | NamedKey::ArrowLeft
+                            | NamedKey::ArrowRight
+                    )
+                )
+                && key_tab_ctx.cell_arrow(
+                    key_pos,
+                    &key_expected,
+                    &draft.get_untracked(),
+                    &event.key,
+                )
+            {
+                event.prevent_default();
+                event.stop_propagation();
+                return;
             }
             match &event.key {
                 Key::Named(NamedKey::Enter) if !event.modifiers.ctrl && !event.modifiers.alt => {
@@ -8106,6 +8891,59 @@ mod tests {
         ui
     }
 
+    /// Mounts only the body editor with the in-place page-embed geometry, so
+    /// the shared editor path is exercised without the proof's side panel.
+    fn mount_embed_editor(proof: Proof) -> Ui {
+        let Proof {
+            source,
+            editor,
+            host,
+            cells,
+            resolver,
+            folded: _,
+            links: _,
+        } = proof;
+        let (sans, _) = crate::fonts();
+        let sans = sans.clone();
+        let titles = title_set(KNOWN_TITLES.iter().map(|title| (*title).to_owned()));
+        let embeds: Rc<dyn EmbedResolver> = resolver;
+        let opener: LinkOpener = Rc::new(|_: &LinkActivation| {});
+        let mut ui = Ui::new(move || {
+            let options = EditorOptions {
+                base_depth: 2,
+                path: "embed-test".to_owned(),
+                caret_source_needs_focus: true,
+                body_size: Some(TYPE_EMBED_BODY),
+                body_line_height: Some(LINE_EMBED_BODY),
+                ..Default::default()
+            };
+            div()
+                .w_full()
+                .h_full()
+                .p(16.0_f32)
+                .overflow_y_scroll()
+                .child(editor_view(
+                    source,
+                    editor,
+                    host,
+                    cells.clone(),
+                    titles.clone(),
+                    embeds.clone(),
+                    opener.clone(),
+                    "embed-test",
+                    sans.as_str(),
+                    options,
+                ))
+        });
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1280, 900),
+            scale: Scale(100),
+        });
+        ui.handle_event(WindowEvent::Focused(true));
+        ui.update();
+        ui
+    }
+
     fn press(ui: &mut Ui, p: PointF, time: u32) {
         ui.handle_event(WindowEvent::PointerButton {
             position: p,
@@ -8214,6 +9052,86 @@ mod tests {
 
     fn selection(proof: &Proof) -> (usize, usize) {
         proof.editor.with(|e| (e.anchor, e.focus)).expect("editor")
+    }
+
+    fn cell_selection(proof: &Proof, index: usize) -> (usize, usize) {
+        let id = proof.cells.borrow()[index].get().expect("cell node");
+        with_doc(|document| {
+            let NodeKind::Edit(edit) = &document.nodes[id].kind else {
+                panic!("cell is an edit");
+            };
+            (edit.anchor, edit.focus)
+        })
+    }
+
+    fn cell_text(proof: &Proof, index: usize) -> String {
+        let id = proof.cells.borrow()[index].get().expect("cell node");
+        with_doc(|document| {
+            let NodeKind::Edit(edit) = &document.nodes[id].kind else {
+                panic!("cell is an edit");
+            };
+            edit.text.clone()
+        })
+    }
+
+    fn set_cell_caret(proof: &Proof, index: usize, anchor: usize, focus: usize) {
+        let id = proof.cells.borrow()[index].get().expect("cell node");
+        with_doc(|document| {
+            let Some(edit) = document.get_mut(id).and_then(|node| match &mut node.kind {
+                NodeKind::Edit(edit) => Some(edit),
+                _ => None,
+            }) else {
+                panic!("cell is an edit");
+            };
+            edit.select_range(anchor, focus);
+            document.mark_paint();
+        });
+    }
+
+    fn focused_cell(proof: &Proof) -> Option<usize> {
+        let focused = with_doc(|document| document.state.focused);
+        proof
+            .cells
+            .borrow()
+            .iter()
+            .position(|reference| reference.get() == focused)
+    }
+
+    fn focused_body(proof: &Proof) -> bool {
+        with_doc(|document| document.state.focused) == proof.host.get()
+    }
+
+    fn middle_cell_offset(proof: &Proof, index: usize) -> usize {
+        let id = proof.cells.borrow()[index].get().expect("cell node");
+        with_doc(|document| {
+            let NodeKind::Edit(edit) = &document.nodes[id].kind else {
+                panic!("cell is an edit");
+            };
+            let mut ys: Vec<i32> = Vec::new();
+            let mut offsets = Vec::new();
+            for offset in 0..=edit.text.len() {
+                if !edit.text.is_char_boundary(offset) {
+                    continue;
+                }
+                let y = edit
+                    .layout
+                    .caret_rect(
+                        edit.to_display(offset),
+                        anti_webui::core::text::Affinity::Downstream,
+                        1,
+                    )
+                    .y;
+                if ys.last() != Some(&y) {
+                    ys.push(y);
+                    offsets.push(offset);
+                }
+            }
+            assert!(
+                ys.len() >= 3,
+                "the cell wraps into at least three visual lines: {ys:?}"
+            );
+            offsets[ys.len() / 2]
+        })
     }
 
     fn caret_marked(marked: &str) -> (String, usize) {
@@ -9732,6 +10650,1026 @@ mod tests {
         click(&mut ui, next, 100);
         let after = proof.source.get_untracked();
         assert!(after.contains("| [[Folio|表示名]] | 離脱 |"), "{after}");
+    }
+
+    const TRAILING_TABLE: &str = "| A | B |\n| :--- | :--- |\n| c | d |";
+
+    /// Clicks the blank strip inside the trailing table row, just above the
+    /// row's 6px bottom padding.
+    fn click_trailing_table_margin(ui: &mut Ui, proof: &Proof) {
+        let rows = displayed_rows(proof);
+        let last = rows.len() - 1;
+        assert_eq!(rows[last], "<block>", "the document ends in the table");
+        let rect = row_rect(proof, last);
+        click(
+            ui,
+            PointF::new(rect.x as f32 + 80.0, rect.bottom() as f32 - 14.0),
+            50,
+        );
+    }
+
+    /// Clicks the blank strip inside a document-start table row, just above
+    /// the table's body.
+    fn click_leading_table_margin(ui: &mut Ui, proof: &Proof) {
+        let rows = displayed_rows(proof);
+        assert_eq!(rows[0], "<block>", "the document starts with the table");
+        let rect = row_rect(proof, 0);
+        click(
+            ui,
+            PointF::new(rect.x as f32 + 80.0, rect.y as f32 + 6.0),
+            50,
+        );
+    }
+
+    #[test]
+    fn clicking_below_a_trailing_table_inserts_and_focuses_an_empty_line() {
+        let proof = Proof::new();
+        proof.source.set(TRAILING_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+        assert_eq!(
+            proof.source.get_untracked(),
+            TRAILING_TABLE,
+            "showing a trailing table does not dirty the document"
+        );
+        assert_eq!(
+            displayed_rows(&proof).len(),
+            1,
+            "the table is still the last row before the click"
+        );
+
+        click_trailing_table_margin(&mut ui, &proof);
+
+        let expected = format!("{TRAILING_TABLE}\n");
+        assert_eq!(proof.source.get_untracked(), expected);
+        assert_eq!(
+            selection(&proof),
+            (expected.len(), expected.len()),
+            "the caret lands on the inserted trailing line"
+        );
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            proof.host.get(),
+            "the editor takes focus on the trailing line"
+        );
+        assert_eq!(
+            displayed_rows(&proof).len(),
+            2,
+            "the table row is followed by the inserted empty-line row"
+        );
+
+        press_undo(&mut ui);
+        assert_eq!(
+            proof.source.get_untracked(),
+            TRAILING_TABLE,
+            "one undo removes the inserted empty line"
+        );
+    }
+
+    #[test]
+    fn down_from_the_last_table_row_commits_the_draft_and_appends_a_line() {
+        let proof = Proof::new();
+        proof.source.set(TRAILING_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 3), 0);
+        typ(&mut ui, "!");
+        assert_eq!(
+            proof.source.get_untracked(),
+            TRAILING_TABLE,
+            "the draft stays in the cell until it is committed"
+        );
+
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+
+        let expected = "| A | B |\n| :--- | :--- |\n| c | d! |\n";
+        assert_eq!(proof.source.get_untracked(), expected);
+        assert_eq!(selection(&proof), (expected.len(), expected.len()));
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            proof.host.get(),
+            "focus moves to the body editor"
+        );
+
+        press_undo(&mut ui);
+        assert_eq!(
+            proof.source.get_untracked(),
+            "| A | B |\n| :--- | :--- |\n| c | d! |",
+            "one undo removes only the inserted line, keeping the committed cell"
+        );
+    }
+
+    #[test]
+    fn clicking_below_a_trailing_table_commits_the_cell_draft_first() {
+        let proof = Proof::new();
+        proof.source.set(TRAILING_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 3), 0);
+        typ(&mut ui, "!");
+
+        click_trailing_table_margin(&mut ui, &proof);
+
+        assert_eq!(
+            proof.source.get_untracked(),
+            "| A | B |\n| :--- | :--- |\n| c | d! |\n"
+        );
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            proof.host.get()
+        );
+    }
+
+    #[test]
+    fn a_table_followed_by_a_body_line_keeps_its_normal_down_movement() {
+        for source in [
+            "| A | B |\n| :--- | :--- |\n| c | d |\nafter\n",
+            "| A | B |\n| :--- | :--- |\n| c | d |\n",
+        ] {
+            let destination = source.find("after").unwrap_or(source.len());
+            let proof = Proof::new();
+            proof.source.set(source.to_owned());
+            let mut ui = mount(proof.clone());
+            click(&mut ui, cell_center(&proof, 3), 0);
+
+            named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+
+            assert_eq!(
+                proof.source.get_untracked(),
+                source,
+                "down does not insert a line when one follows the table"
+            );
+            assert_eq!(
+                selection(&proof),
+                (destination, destination),
+                "down moves the caret to the existing following line"
+            );
+            assert_eq!(
+                with_doc(|document| document.state.focused),
+                proof.host.get()
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_trailing_table_with_one_newline_exposes_a_clickable_empty_line() {
+        let source = "| A | B |\n| :--- | :--- |\n| c | d |\n";
+        let proof = Proof::new();
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        let rows = displayed_rows(&proof);
+        assert_eq!(
+            rows,
+            vec!["<block>".to_owned(), String::new()],
+            "the saved trailing newline is still a body line below the table"
+        );
+
+        let empty_line = row_rect(&proof, 1);
+        click(&mut ui, at(empty_line, 0.5, 0.5), 10);
+
+        assert_eq!(
+            proof.source.get_untracked(),
+            source,
+            "clicking the existing empty line does not edit"
+        );
+        assert_eq!(
+            selection(&proof),
+            (source.len(), source.len()),
+            "the caret lands on the empty line after the table"
+        );
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            proof.host.get()
+        );
+    }
+
+    #[test]
+    fn down_from_the_last_table_row_moves_to_the_saved_empty_line_after_it() {
+        let source = "| A | B |\n| :--- | :--- |\n| c | d |\n";
+        let proof = Proof::new();
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 3), 0);
+        typ(&mut ui, "!");
+
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+
+        let expected = "| A | B |\n| :--- | :--- |\n| c | d! |\n";
+        assert_eq!(
+            proof.source.get_untracked(),
+            expected,
+            "the draft is committed without adding another line"
+        );
+        assert_eq!(
+            selection(&proof),
+            (expected.len(), expected.len()),
+            "the caret moves to the existing empty line"
+        );
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            proof.host.get()
+        );
+        assert_eq!(
+            displayed_rows(&proof),
+            vec!["<block>".to_owned(), String::new()],
+            "no second empty line is inserted"
+        );
+    }
+
+    #[test]
+    fn down_does_not_escape_a_trailing_table_during_ime_preedit() {
+        let proof = Proof::new();
+        proof.source.set(TRAILING_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 3), 0);
+        start_preedit(&mut ui);
+
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+
+        assert_eq!(proof.source.get_untracked(), TRAILING_TABLE);
+        let cell = proof.cells.borrow()[3].get().expect("body cell");
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            Some(cell),
+            "preedit keeps the caret in the cell"
+        );
+    }
+
+    #[test]
+    fn a_trailing_table_escapes_inside_an_embedded_editor() {
+        let proof = Proof::new();
+        proof.source.set(TRAILING_TABLE.to_owned());
+        let mut ui = mount_embed_editor(proof.clone());
+
+        click_trailing_table_margin(&mut ui, &proof);
+        assert_eq!(proof.source.get_untracked(), format!("{TRAILING_TABLE}\n"));
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            proof.host.get()
+        );
+
+        // The same escape is available from the last row's cell.
+        press_undo(&mut ui);
+        click(&mut ui, cell_center(&proof, 3), 100);
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), format!("{TRAILING_TABLE}\n"));
+    }
+
+    const ARROW_TABLE: &str = "| A | B |\n| :--- | :--- |\n| a | b |\n| c | d |\n";
+
+    #[test]
+    fn up_from_a_document_start_header_commits_the_draft_and_inserts_a_leading_line() {
+        let proof = Proof::new();
+        proof.source.set(ARROW_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+
+        click(&mut ui, cell_center(&proof, 0), 0);
+        set_cell_caret(&proof, 0, 1, 1);
+        typ(&mut ui, "X");
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+
+        let committed = ARROW_TABLE.replacen("| A | B |", "| AX | B |", 1);
+        let expected = format!("\n{committed}");
+        assert_eq!(proof.source.get_untracked(), expected);
+        assert_eq!(
+            selection(&proof),
+            (0, 0),
+            "the caret lands on the inserted leading line"
+        );
+        assert!(focused_body(&proof));
+
+        press_undo(&mut ui);
+        assert_eq!(
+            proof.source.get_untracked(),
+            committed,
+            "one undo removes only the inserted leading line, keeping the committed cell"
+        );
+    }
+
+    #[test]
+    fn clicking_above_a_document_start_table_inserts_and_focuses_a_leading_line() {
+        let proof = Proof::new();
+        proof.source.set(ARROW_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+        assert_eq!(
+            proof.source.get_untracked(),
+            ARROW_TABLE,
+            "showing a document-start table does not insert a line"
+        );
+        assert_eq!(
+            displayed_rows(&proof),
+            vec!["<block>".to_owned(), String::new()]
+        );
+
+        click_leading_table_margin(&mut ui, &proof);
+
+        assert_eq!(proof.source.get_untracked(), format!("\n{ARROW_TABLE}"));
+        assert_eq!(selection(&proof), (0, 0));
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            proof.host.get()
+        );
+        assert_eq!(
+            displayed_rows(&proof),
+            vec![String::new(), "<block>".to_owned(), String::new()]
+        );
+
+        press_undo(&mut ui);
+        assert_eq!(
+            proof.source.get_untracked(),
+            ARROW_TABLE,
+            "one undo removes the inserted leading line"
+        );
+    }
+
+    #[test]
+    fn clicking_above_a_document_start_table_commits_the_cell_draft_first() {
+        let proof = Proof::new();
+        proof.source.set(ARROW_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 3), 0);
+        typ(&mut ui, "!");
+        assert!(
+            with_doc(|d| d
+                .nodes
+                .values()
+                .any(|n| n.visible && matches!(n.kind, NodeKind::Svg(_)))),
+            "the table toolbar is visible while the cell is active"
+        );
+
+        click_leading_table_margin(&mut ui, &proof);
+
+        assert_eq!(
+            proof.source.get_untracked(),
+            "\n| A | B |\n| :--- | :--- |\n| a | b! |\n| c | d |\n"
+        );
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            proof.host.get()
+        );
+        assert!(
+            !with_doc(|d| {
+                d.nodes
+                    .values()
+                    .any(|n| n.visible && matches!(n.kind, NodeKind::Svg(_)))
+            }),
+            "leaving the cell hides the table toolbar"
+        );
+    }
+
+    #[test]
+    fn leading_table_margin_ignores_modifiers_selection_and_ime_preedit() {
+        let proof = Proof::new();
+        proof.source.set(ARROW_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+        let rect = row_rect(&proof, 0);
+        let point = PointF::new(rect.x as f32 + 80.0, rect.y as f32 + 6.0);
+
+        click_with(
+            &mut ui,
+            point,
+            PointerButton::Primary,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            0,
+        );
+        assert_eq!(proof.source.get_untracked(), ARROW_TABLE);
+
+        proof.editor.select(1, 4);
+        ui.update();
+        click(&mut ui, point, 20);
+        assert_eq!(
+            proof.source.get_untracked(),
+            ARROW_TABLE,
+            "a text selection suppresses the leading margin click"
+        );
+
+        proof.editor.select(0, 0);
+        ui.update();
+        click(&mut ui, cell_center(&proof, 3), 40);
+        start_preedit(&mut ui);
+        click(&mut ui, point, 60);
+        assert_eq!(
+            proof.source.get_untracked(),
+            ARROW_TABLE,
+            "IME preedit suppresses the leading margin click"
+        );
+    }
+
+    #[test]
+    fn up_does_not_escape_a_document_start_table_during_ime_preedit() {
+        let proof = Proof::new();
+        proof.source.set(ARROW_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 0), 0);
+        start_preedit(&mut ui);
+
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+
+        assert_eq!(proof.source.get_untracked(), ARROW_TABLE);
+        let cell = proof.cells.borrow()[0].get().expect("header cell");
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            Some(cell),
+            "preedit keeps the caret in the header cell"
+        );
+    }
+
+    #[test]
+    fn a_leading_margin_is_absent_when_a_line_precedes_the_table() {
+        let source = format!("before\n{ARROW_TABLE}");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+        let table_row = displayed_rows(&proof)
+            .iter()
+            .position(|row| row == "<block>")
+            .expect("table row");
+        let rect = row_rect(&proof, table_row);
+        click(
+            &mut ui,
+            PointF::new(rect.x as f32 + 80.0, rect.y as f32 + 6.0),
+            0,
+        );
+        assert_eq!(
+            proof.source.get_untracked(),
+            source,
+            "a table with a preceding line has no leading insertion margin"
+        );
+        assert!(!proof.source.get_untracked().starts_with('\n'));
+    }
+
+    #[test]
+    fn a_document_start_table_escapes_inside_an_embedded_editor() {
+        let proof = Proof::new();
+        proof.source.set(ARROW_TABLE.to_owned());
+        let mut ui = mount_embed_editor(proof.clone());
+
+        click_leading_table_margin(&mut ui, &proof);
+        assert_eq!(proof.source.get_untracked(), format!("\n{ARROW_TABLE}"));
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            proof.host.get()
+        );
+
+        press_undo(&mut ui);
+        click(&mut ui, cell_center(&proof, 0), 100);
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), format!("\n{ARROW_TABLE}"));
+    }
+
+    #[test]
+    fn arrow_up_and_down_move_between_cells_and_commit_drafts() {
+        let source = format!("before\n{ARROW_TABLE}after\n");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+
+        click(&mut ui, cell_center(&proof, 2), 0);
+        set_cell_caret(&proof, 2, 1, 1);
+        typ(&mut ui, "!");
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+
+        let after_up = source.replacen("| a | b |", "| a! | b |", 1);
+        assert_eq!(proof.source.get_untracked(), after_up);
+        assert_eq!(
+            focused_cell(&proof),
+            Some(0),
+            "Up commits the draft and moves to the header row's same column"
+        );
+
+        click(&mut ui, cell_center(&proof, 3), 100);
+        set_cell_caret(&proof, 3, 1, 1);
+        typ(&mut ui, "?");
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+
+        let after_down = after_up.replacen("| b |", "| b? |", 1);
+        assert_eq!(proof.source.get_untracked(), after_down);
+        assert_eq!(
+            focused_cell(&proof),
+            Some(5),
+            "Down commits the draft and moves to the next row's same column"
+        );
+    }
+
+    #[test]
+    fn up_from_the_header_escapes_to_the_line_before_the_table() {
+        let source = format!("before\n{ARROW_TABLE}after\n");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+
+        click(&mut ui, cell_center(&proof, 0), 0);
+        set_cell_caret(&proof, 0, 1, 1);
+        typ(&mut ui, "X");
+        set_cell_caret(&proof, 0, 0, 0);
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+
+        let expected = source.replacen("| A | B |", "| AX | B |", 1);
+        assert_eq!(proof.source.get_untracked(), expected);
+        assert_eq!(
+            selection(&proof),
+            ("before".len(), "before".len()),
+            "Up leaves the caret at the end of the previous body line"
+        );
+        assert!(focused_body(&proof));
+    }
+
+    #[test]
+    fn wrapped_cell_arrows_keep_moving_inside_until_the_visual_edge() {
+        let long = "長い列のテキスト".repeat(30);
+        let source = format!("| H |\n| :--- |\n| {long} |\n| z |\n");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+
+        click(&mut ui, cell_center(&proof, 1), 0);
+        let middle = middle_cell_offset(&proof, 1);
+        set_cell_caret(&proof, 1, middle, middle);
+        ui.update();
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(1),
+            "Up on a middle visual line stays in the cell"
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+
+        set_cell_caret(&proof, 1, middle, middle);
+        ui.update();
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(1),
+            "Down on a middle visual line stays in the cell"
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+
+        set_cell_caret(&proof, 1, 0, 0);
+        ui.update();
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(0),
+            "Up from the first visual line enters the header row"
+        );
+
+        click(&mut ui, cell_center(&proof, 1), 100);
+        let end = cell_text(&proof, 1).len();
+        set_cell_caret(&proof, 1, end, end);
+        ui.update();
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(2),
+            "Down from the last visual line enters the next row"
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+    }
+
+    #[test]
+    fn left_and_right_move_between_cells_wrap_rows_and_commit_drafts() {
+        let source = format!("before\n{ARROW_TABLE}after\n");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+
+        click(&mut ui, cell_center(&proof, 2), 0);
+        set_cell_caret(&proof, 2, 1, 1);
+        typ(&mut ui, "!");
+        named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+
+        let after_right = source.replacen("| a | b |", "| a! | b |", 1);
+        assert_eq!(proof.source.get_untracked(), after_right);
+        assert_eq!(focused_cell(&proof), Some(3));
+        assert_eq!(
+            cell_selection(&proof, 3),
+            (0, 0),
+            "Right commits and lands at the next cell's start"
+        );
+
+        typ(&mut ui, "?");
+        set_cell_caret(&proof, 3, 0, 0);
+        named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        let after_left = after_right.replacen("| b |", "| ?b |", 1);
+        assert_eq!(proof.source.get_untracked(), after_left);
+        assert_eq!(focused_cell(&proof), Some(2));
+        assert_eq!(
+            cell_selection(&proof, 2),
+            (2, 2),
+            "Left commits and lands at the previous cell's end"
+        );
+
+        set_cell_caret(&proof, 2, 0, 0);
+        named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(1),
+            "Left at column 0 wraps to the previous row's rightmost cell"
+        );
+        assert_eq!(
+            cell_selection(&proof, 1),
+            (1, 1),
+            "the wrapped-to cell is entered at its end"
+        );
+        assert_eq!(proof.source.get_untracked(), after_left);
+
+        set_cell_caret(&proof, 1, 1, 1);
+        named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(2),
+            "Right at the rightmost column wraps to the next row's first cell"
+        );
+        assert_eq!(
+            cell_selection(&proof, 2),
+            (0, 0),
+            "the wrapped-to cell is entered at its start"
+        );
+        assert_eq!(proof.source.get_untracked(), after_left);
+    }
+
+    #[test]
+    fn horizontal_edges_escape_to_body_lines_or_stay_without_inserting() {
+        let source = format!("before\n{ARROW_TABLE}after\n");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+
+        click(&mut ui, cell_center(&proof, 0), 0);
+        set_cell_caret(&proof, 0, 0, 0);
+        typ(&mut ui, "Z");
+        set_cell_caret(&proof, 0, 0, 0);
+        named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        let after_top = source.replacen("| A | B |", "| ZA | B |", 1);
+        assert_eq!(proof.source.get_untracked(), after_top);
+        assert!(focused_body(&proof));
+        assert_eq!(
+            selection(&proof),
+            ("before".len(), "before".len()),
+            "Left from the top-left cell escapes to the previous line's end"
+        );
+
+        click(&mut ui, cell_center(&proof, 5), 100);
+        set_cell_caret(&proof, 5, 1, 1);
+        typ(&mut ui, "W");
+        named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        let after_bottom = after_top.replacen("| c | d |", "| c | dW |", 1);
+        assert_eq!(proof.source.get_untracked(), after_bottom);
+        assert!(focused_body(&proof));
+        let after_start = after_bottom.find("after").expect("body line after table");
+        assert_eq!(
+            selection(&proof),
+            (after_start, after_start),
+            "Right from the bottom-right cell escapes to the next line's start"
+        );
+
+        let trailing = format!("before\n{}", ARROW_TABLE.trim_end_matches('\n'));
+        let proof = Proof::new();
+        proof.source.set(trailing.clone());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 5), 200);
+        set_cell_caret(&proof, 5, 1, 1);
+        typ(&mut ui, "!");
+        named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(
+            proof.source.get_untracked(),
+            trailing,
+            "Right at a document-end table does not insert an empty line"
+        );
+        assert_eq!(focused_cell(&proof), Some(5));
+        assert_eq!(cell_text(&proof, 5), "d!");
+        assert_eq!(
+            cell_selection(&proof, 5),
+            (2, 2),
+            "the caret and draft stay at the cell end"
+        );
+        assert!(
+            !proof.editor.undo(),
+            "staying at the trailing cell adds no undo step"
+        );
+
+        let proof = Proof::new();
+        proof.source.set(ARROW_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 0), 300);
+        set_cell_caret(&proof, 0, 0, 0);
+        named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        assert_eq!(proof.source.get_untracked(), ARROW_TABLE);
+        assert_eq!(focused_cell(&proof), Some(0));
+        assert!(
+            !proof.editor.undo(),
+            "Left at the document-start cell adds no undo step"
+        );
+    }
+
+    #[test]
+    fn body_arrows_enter_the_adjacent_table_on_the_visual_edge() {
+        let source = format!("before\n{ARROW_TABLE}after\n");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+
+        proof.host.focus();
+        let before_end = source.find('\n').expect("line before the table");
+        proof.editor.select(before_end, before_end);
+        ui.update();
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(0),
+            "Down from the line above enters the header row's first cell"
+        );
+        assert_eq!(cell_selection(&proof, 0), (0, 0));
+        assert_eq!(proof.source.get_untracked(), source);
+
+        proof.host.focus();
+        let after_start = source.find("after").expect("line after the table");
+        proof.editor.select(after_start, after_start);
+        ui.update();
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(4),
+            "Up from the line below enters the last row's first cell"
+        );
+        assert_eq!(cell_selection(&proof, 4), (0, 0));
+        assert_eq!(proof.source.get_untracked(), source);
+
+        let long = "長い本文行のテキスト".repeat(30);
+        let wrapped = format!("{long}\n{ARROW_TABLE}{long}\n");
+        let proof = Proof::new();
+        proof.source.set(wrapped.clone());
+        let mut ui = mount(proof.clone());
+
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert!(
+            focused_body(&proof),
+            "Down on the first visual line of a wrapped line does not enter the table"
+        );
+        assert_eq!(focused_cell(&proof), None);
+
+        proof.host.focus();
+        let before_end = long.len();
+        proof.editor.select(before_end, before_end);
+        ui.update();
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(0),
+            "Down on the last visual line of the line above enters the header"
+        );
+
+        proof.host.focus();
+        let below_start = wrapped.find(ARROW_TABLE).expect("table start") + ARROW_TABLE.len();
+        proof.editor.select(below_start, below_start);
+        ui.update();
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(4),
+            "Up on the first visual line of the line below enters the last row"
+        );
+
+        proof.host.focus();
+        proof.editor.select(wrapped.len(), wrapped.len());
+        ui.update();
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert!(
+            focused_body(&proof),
+            "Up on a later visual line of the wrapped line below does not enter the table"
+        );
+        assert_eq!(focused_cell(&proof), None);
+        assert_eq!(proof.source.get_untracked(), wrapped);
+    }
+
+    #[test]
+    fn arrow_cell_moves_do_not_dirty_the_buffer_or_add_undo() {
+        let source = format!("before\n{ARROW_TABLE}after\n");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+
+        click(&mut ui, cell_center(&proof, 2), 0);
+        set_cell_caret(&proof, 2, 1, 1);
+        named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(focused_cell(&proof), Some(3));
+        set_cell_caret(&proof, 3, 0, 0);
+        named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        assert_eq!(focused_cell(&proof), Some(2));
+        set_cell_caret(&proof, 2, 0, 0);
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(focused_cell(&proof), Some(0));
+        set_cell_caret(&proof, 0, 1, 1);
+        named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(focused_cell(&proof), Some(1));
+        set_cell_caret(&proof, 1, 1, 1);
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(focused_cell(&proof), Some(3));
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(focused_cell(&proof), Some(1));
+
+        proof.host.focus();
+        let before_end = source.find('\n').expect("line before table");
+        proof.editor.select(before_end, before_end);
+        ui.update();
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(focused_cell(&proof), Some(0));
+        named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert!(focused_body(&proof));
+
+        assert_eq!(proof.source.get_untracked(), source);
+        assert!(
+            !proof.editor.undo(),
+            "moving between cells and body lines records no undo step"
+        );
+    }
+
+    #[test]
+    fn arrows_do_not_move_cells_during_ime_selection_editing_or_shift() {
+        let source = format!("before\n{ARROW_TABLE}after\n");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 2), 0);
+        set_cell_caret(&proof, 2, 1, 1);
+        start_preedit(&mut ui);
+        named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(2),
+            "IME preedit keeps every arrow in the composing cell"
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 2), 100);
+        for key in [
+            NamedKey::ArrowUp,
+            NamedKey::ArrowDown,
+            NamedKey::ArrowLeft,
+            NamedKey::ArrowRight,
+        ] {
+            set_cell_caret(&proof, 2, 0, 2);
+            named(&mut ui, key, Modifiers::default());
+            assert_eq!(
+                focused_cell(&proof),
+                Some(2),
+                "a non-collapsed selection does not move between cells"
+            );
+        }
+        assert_eq!(proof.source.get_untracked(), source);
+
+        set_cell_caret(&proof, 2, 1, 1);
+        typ(&mut ui, "x");
+        let draft = cell_text(&proof, 2);
+        assert!(draft.len() > 1, "typing created an uncommitted draft");
+        set_cell_caret(&proof, 2, 1, 1);
+        named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(
+            focused_cell(&proof),
+            Some(2),
+            "Left and Right inside the draft text keep editing the same cell"
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 2), 200);
+        set_cell_caret(&proof, 2, 0, 0);
+        key(
+            &mut ui,
+            Key::Named(NamedKey::ArrowDown),
+            None,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            focused_cell(&proof),
+            Some(2),
+            "Shift+ArrowDown extends a cell selection instead of moving rows"
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        let before_end = source.find('\n').expect("line before table");
+        proof.editor.select(before_end, before_end);
+        ui.update();
+        key(
+            &mut ui,
+            Key::Named(NamedKey::ArrowDown),
+            None,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert!(
+            focused_body(&proof),
+            "Shift+ArrowDown in body text does not enter the table"
+        );
+        assert_eq!(focused_cell(&proof), None);
+
+        proof.host.focus();
+        proof.editor.select(before_end, before_end);
+        ui.update();
+        start_preedit(&mut ui);
+        named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert!(
+            focused_body(&proof),
+            "body IME preedit keeps the arrow out of an adjacent table"
+        );
+        assert_eq!(focused_cell(&proof), None);
+    }
+
+    #[test]
+    fn moving_between_wide_table_cells_scrolls_the_target_into_view() {
+        let long = "長い列のテキスト".repeat(30);
+        let source = format!(
+            "| A | B | C | D | E |\n| :--- | :--- | :--- | :--- | :--- |\n| {long} | {long} | {long} | {long} | {long} |\n"
+        );
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        click(&mut ui, cell_center(&proof, 5), 0);
+
+        for column in 0..4 {
+            let index = 5 + column;
+            assert_eq!(focused_cell(&proof), Some(index));
+            let end = cell_text(&proof, index).len();
+            set_cell_caret(&proof, index, end, end);
+            ui.update();
+            named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        }
+        assert_eq!(focused_cell(&proof), Some(9));
+        ui.update();
+        ui.update();
+
+        let (scroll_node, target) = with_doc(|document| {
+            let (id, _) = document
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.computed.overflow_x == Overflow::Scroll
+                        && !matches!(node.kind, NodeKind::Edit(_))
+                        && node.content_size.width > node.padding_abs().width
+                })
+                .expect("horizontal table scroller");
+            let target = proof.cells.borrow()[9].get().expect("rightmost cell");
+            (id, target)
+        });
+        with_doc(|document| {
+            let scroller = &document.nodes[scroll_node];
+            assert!(
+                scroller.scroll.x > 0,
+                "moving right in a wide table scrolls it horizontally"
+            );
+            let pad = document.rect_to_window(scroller, scroller.padding_abs());
+            let cell = document
+                .window_rect(target)
+                .expect("rightmost cell laid out");
+            assert!(
+                cell.x >= pad.x - 1 && cell.right() <= pad.right() + 1,
+                "the destination cell is visible in the viewport: {cell:?} in {pad:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn arrows_move_between_table_cells_inside_an_embedded_editor() {
+        let source = format!("before\n{ARROW_TABLE}after\n");
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount_embed_editor(proof.clone());
+
+        click(&mut ui, cell_center(&proof, 2), 0);
+        set_cell_caret(&proof, 2, 1, 1);
+        named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(focused_cell(&proof), Some(3));
+        assert_eq!(cell_selection(&proof, 3), (0, 0));
+        assert_eq!(proof.source.get_untracked(), source);
+
+        click(&mut ui, cell_center(&proof, 0), 100);
+        set_cell_caret(&proof, 0, 0, 0);
+        named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        assert!(
+            focused_body(&proof),
+            "the embedded editor's own body takes focus at the previous line"
+        );
+        assert_eq!(selection(&proof), ("before".len(), "before".len()));
+        assert_eq!(proof.source.get_untracked(), source);
     }
 
     #[test]
