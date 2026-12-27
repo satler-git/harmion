@@ -605,6 +605,9 @@ pub(crate) struct CompletionUi {
     pub(crate) root: NodeRef,
     pub(crate) list_viewport: NodeRef,
     pub(crate) list_scroll: Signal<f32>,
+    /// Set only by an actual text edit. Selecting or moving the caret (for
+    /// example clicking a link) must not open completion by itself.
+    armed: Rc<Cell<bool>>,
 }
 
 impl CompletionUi {
@@ -614,6 +617,7 @@ impl CompletionUi {
             root: node_ref(),
             list_viewport: node_ref(),
             list_scroll: signal(0.0_f32),
+            armed: Rc::new(Cell::new(false)),
         }
     }
 
@@ -676,6 +680,7 @@ impl CompletionBinding {
             self.ui.close();
             return;
         }
+        let armed = self.ui.armed.replace(false);
         let Some(trigger) = completion_trigger_at(&text, caret) else {
             self.ui.close();
             return;
@@ -698,6 +703,12 @@ impl CompletionBinding {
         let line_start = text[..caret].rfind('\n').map_or(0, |at| at + 1);
         let caret_rect = editor.caret_logical_rect().unwrap_or_default();
         let previous = self.ui.open.get_untracked();
+        if previous.is_none() && !armed {
+            // A click, focus change or programmatic selection placed the caret
+            // inside a link. Completion belongs to typing, not navigation.
+            self.ui.close();
+            return;
+        }
         let same = previous.as_ref().is_some_and(|popup| {
             popup.trigger == trigger
                 && popup.line_start == line_start
@@ -1274,17 +1285,24 @@ pub(crate) fn editor_view(
             }
         });
     }
-    if let Some(fold_signal) = folded {
+    if folded.is_some() || completion.is_some() {
         let edit_editor = editor;
+        let edit_folds = folded;
+        let edit_completion = completion.clone();
         editor_widget = editor_widget.on_edit(move |edit| {
+            if let Some(binding) = &edit_completion {
+                binding.ui.armed.set(true);
+            }
             let Some(text) = edit_editor.with(|data| data.text.to_string()) else {
                 return;
             };
-            let current = fold_signal.get_untracked();
-            let mapped = map_folds_after_edit(&current, edit);
-            let next = retain_folds(&text, &mapped);
-            if next != current {
-                fold_signal.set(next);
+            if let Some(fold_signal) = edit_folds {
+                let current = fold_signal.get_untracked();
+                let mapped = map_folds_after_edit(&current, edit);
+                let next = retain_folds(&text, &mapped);
+                if next != current {
+                    fold_signal.set(next);
+                }
             }
         });
     }

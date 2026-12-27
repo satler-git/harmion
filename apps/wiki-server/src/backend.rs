@@ -320,11 +320,12 @@ impl NodeAdapter {
     }
 
     /// Create a page or snippet from the locally built Content. The local ID is
-    /// the node Content ID; kind Write grants are checked before the request so
-    /// a missing kind fails without creating any Content (§5.4, S29).
+    /// the node Content ID; the node's Write filter allows a Content when any
+    /// of its kinds is granted, so the precheck uses the same rule and a
+    /// denied create fails before creating any Content (§5.4, S29).
     pub fn create_content(&mut self, content: &Content) -> RpcResult<Content> {
         let content_id = parse_content_id(&content.id)?;
-        self.ensure_write_kinds(content.kinds.iter())?;
+        self.ensure_any_write_kind(&content.kinds)?;
         let fields = create_fields(content)?;
         let request = SaveRequest {
             request_id: RequestId(random_id().map_err(|error| {
@@ -345,27 +346,6 @@ impl NodeAdapter {
             })
             .unwrap_or_else(|| content.clone());
         Ok(with_saved_identity(installed, &saved))
-    }
-
-    fn ensure_write_kinds<'a>(&self, kinds: impl IntoIterator<Item = &'a String>) -> RpcResult<()> {
-        let missing = self.credentials.missing_write_kinds(kinds);
-        if missing.is_empty() {
-            return Ok(());
-        }
-        Err(RpcError::new(
-            403,
-            format!(
-                "the node Write grant does not allow kind(s): {}",
-                missing.join(", ")
-            ),
-        )
-        .with_data(json!({
-            "type": "kind_write_denied",
-            "missing_kinds": missing,
-            "retryable": false,
-            "transient": false,
-            "resolution": "re-run `wiki-server connect` with the required --write-kind values",
-        })))
     }
 
     /// The node's Write filter allows a Content when any of its kinds is

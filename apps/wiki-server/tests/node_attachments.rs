@@ -96,6 +96,65 @@ fn attribute_json(value: &AttributeValue) -> Json {
     }
 }
 
+fn apply_edit_fields(content: &mut Json, fields: &BTreeMap<Field, Value>) {
+    for (field, value) in fields {
+        match (field, value) {
+            (Field::Body, Value::Body(text)) => {
+                content["body"] = json!(text);
+            }
+            (Field::Kind(kind), Value::Kind(member)) => {
+                let mut kinds = content["kinds"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                if *member {
+                    if !kinds.iter().any(|existing| existing == kind) {
+                        kinds.push(kind.clone());
+                    }
+                } else {
+                    kinds.retain(|existing| existing != kind);
+                }
+                content["kinds"] = json!(kinds);
+            }
+            (Field::Attribute { namespace, key }, Value::Absent)
+            | (Field::Attribute { namespace, key }, Value::Attribute(AttributeValue::Null)) => {
+                let mut attributes = content["attributes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                attributes.retain(|entry| {
+                    !(entry["namespace"].as_str() == Some(namespace.as_str())
+                        && entry["key"].as_str() == Some(key.as_str()))
+                });
+                content["attributes"] = Json::Array(attributes);
+            }
+            (Field::Attribute { namespace, key }, Value::Attribute(attribute)) => {
+                let mut attributes = content["attributes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(entry) = attributes.iter_mut().find(|entry| {
+                    entry["namespace"].as_str() == Some(namespace.as_str())
+                        && entry["key"].as_str() == Some(key.as_str())
+                }) {
+                    entry["value"] = attribute_json(attribute);
+                } else {
+                    attributes.push(json!({
+                        "namespace": namespace,
+                        "key": key,
+                        "value": attribute_json(attribute),
+                    }));
+                }
+                content["attributes"] = Json::Array(attributes);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn view(content: &Json, edit_token: &str) -> Json {
     json!({
         "content": content,
@@ -436,6 +495,15 @@ fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<FakeNodeState>>) -> 
                         "attributes": attributes,
                     })
                 }
+                SaveCommand::Edit { fields, .. } => {
+                    let existing = state.lock().unwrap().contents.get(&id).cloned();
+                    let Some(mut content) = existing else {
+                        write_json(&mut stream, 404, &json!({ "error": "not_found" }));
+                        return Ok(());
+                    };
+                    apply_edit_fields(&mut content, fields);
+                    content
+                }
                 _ => {
                     write_json(&mut stream, 400, &json!({ "error": "invalid_request" }));
                     return Ok(());
@@ -505,6 +573,10 @@ fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<FakeNodeState>>) -> 
 }
 
 fn write_node_credentials(node: &Path, socket: &Path) {
+    write_node_credentials_with_scope(node, socket, "read:all write:all");
+}
+
+fn write_node_credentials_with_scope(node: &Path, socket: &Path, scope: &str) {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -523,7 +595,7 @@ fn write_node_credentials(node: &Path, socket: &Path) {
         "access_token": "22".repeat(32),
         "refresh_token": "33".repeat(32),
         "expires_at": i64::MAX / 2,
-        "scope": "read:all write:all",
+        "scope": scope,
     });
     for (name, value) in [
         ("connection.json", connection),
@@ -706,6 +778,203 @@ fn node_backend_round_trips_imported_and_new_attachments_and_reports_errors() {
         assert!(state.save_calls >= 1);
         assert!(state.open_calls >= 2);
     }
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn node_settings_create_and_update_match_the_android_format_under_wiki_write_grant() {
+    let root = temp_root("settings");
+    let node_dir = root.join("node");
+    let fake = FakeNode::start("node-settings");
+    let wiki = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("wiki");
+    write_node_credentials_with_scope(
+        &node_dir,
+        &fake.socket,
+        &format!("read:all write:kind:{wiki}"),
+    );
+    let server = start_server(&root, &node_dir);
+    let socket = server.socket.clone();
+    let template_id = "aa".repeat(32);
+
+    // Android creates the settings Content with `wiki` + `folio-settings`
+    // kinds, `wiki.schema = 1`, and `user.daily-template`. The default node
+    // grant allows only `wiki`, which must still permit the create because the
+    // node Write filter matches any of a Content's kinds.
+    let created = ok(
+        &socket,
+        "create_page",
+        json!({
+            "title": "Folio 設定",
+            "body": "",
+            "tags": [],
+            "aliases": [],
+            "kinds": ["wiki", "folio-settings"],
+            "attributes": [
+                {"namespace": "wiki", "key": "schema", "value": 1},
+                {"namespace": "user", "key": "daily-template", "value": template_id},
+            ],
+        }),
+    );
+    assert_eq!(created["title"], "Folio 設定");
+    let kinds = created["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Json::as_str)
+        .collect::<Vec<_>>();
+    assert!(kinds.contains(&"wiki"), "{created}");
+    assert!(kinds.contains(&"folio-settings"), "{created}");
+    let setting = |result: &Json, namespace: &str, key: &str| {
+        result["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| {
+                entry["namespace"].as_str() == Some(namespace) && entry["key"].as_str() == Some(key)
+            })
+            .map(|entry| entry["value"].clone())
+    };
+    assert_eq!(
+        setting(&created, "user", "daily-template"),
+        Some(json!(template_id))
+    );
+    assert_eq!(setting(&created, "wiki", "schema"), Some(json!(1)));
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    // Desktop saves the complete attribute list through update_meta. The
+    // Android attributes stay and the new settings key is added.
+    let mut desired = created["attributes"].as_array().unwrap().clone();
+    desired.push(json!({
+        "namespace": "user",
+        "key": "new-page-template",
+        "value": template_id,
+    }));
+    let updated = ok(
+        &socket,
+        "update_meta",
+        json!({
+            "id": id,
+            "rev": created["rev"],
+            "attributes": desired,
+        }),
+    );
+    assert_eq!(
+        setting(&updated, "user", "daily-template"),
+        Some(json!(template_id))
+    );
+    assert_eq!(
+        setting(&updated, "user", "new-page-template"),
+        Some(json!(template_id))
+    );
+    assert_eq!(setting(&updated, "wiki", "schema"), Some(json!(1)));
+    assert_eq!(
+        updated["rev"].as_u64(),
+        created["rev"].as_u64().map(|rev| rev + 1)
+    );
+
+    // A second settings save uses the revision the first update returned.
+    let mut desired = updated["attributes"].as_array().unwrap().clone();
+    desired.push(json!({
+        "namespace": "user",
+        "key": "home-sort",
+        "value": "linked",
+    }));
+    let updated = ok(
+        &socket,
+        "update_meta",
+        json!({
+            "id": id,
+            "rev": updated["rev"],
+            "attributes": desired,
+        }),
+    );
+    assert_eq!(
+        setting(&updated, "user", "home-sort"),
+        Some(json!("linked"))
+    );
+    assert_eq!(
+        setting(&updated, "user", "daily-template"),
+        Some(json!(template_id))
+    );
+
+    // Consecutive title renames use the revision each earlier write returned.
+    let renamed = ok(
+        &socket,
+        "update_meta",
+        json!({
+            "id": id,
+            "rev": updated["rev"],
+            "title": "設定 2",
+        }),
+    );
+    assert_eq!(renamed["title"], "設定 2");
+    let renamed = ok(
+        &socket,
+        "update_meta",
+        json!({
+            "id": id,
+            "rev": renamed["rev"],
+            "title": "設定 3",
+        }),
+    );
+    assert_eq!(renamed["title"], "設定 3");
+    assert_eq!(
+        setting(&renamed, "user", "daily-template"),
+        Some(json!(template_id)),
+        "a title rename keeps the settings attributes"
+    );
+
+    // A body save_batch followed by a title update uses the revision the
+    // receipt returned, the same sequence the Desktop save worker runs.
+    let body = "# 設定 3\n\nbody";
+    let receipt = ok(
+        &socket,
+        "save_batch",
+        json!({
+            "request_id": "99".repeat(32),
+            "operations": [{
+                "id": id,
+                "edit_token": renamed["edit_token"],
+                "body": body,
+            }],
+        }),
+    );
+    let operation = &receipt["operations"][0];
+    assert_eq!(operation["status"], "saved");
+    let titled = ok(
+        &socket,
+        "update_meta",
+        json!({
+            "id": id,
+            "rev": operation["rev"],
+            "title": "設定 4",
+        }),
+    );
+    assert_eq!(titled["title"], "設定 4");
+    assert_eq!(titled["body"], body);
+    assert_eq!(
+        setting(&titled, "user", "daily-template"),
+        Some(json!(template_id))
+    );
+
+    let listed = ok(&socket, "list", json!({}));
+    let item = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == id.as_str())
+        .expect("the settings Content is listed");
+    assert_eq!(item["title"], "設定 4");
+    assert!(
+        item["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|kind| kind == "folio-settings")
+    );
+    assert_eq!(setting(item, "user", "home-sort"), Some(json!("linked")));
+
     drop(server);
     let _ = std::fs::remove_dir_all(root);
 }

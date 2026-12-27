@@ -437,6 +437,10 @@ struct DocumentBuffer {
     /// typed value across a failed commit; `title_error` reports the failure.
     title_draft: Signal<String>,
     title_error: Signal<Option<String>>,
+    /// A title commit deferred until this Content's in-flight body write and
+    /// basis refresh finish. Keeping it here serializes title and body writes
+    /// against one revision instead of racing them into a self-conflict.
+    pending_title: RefCell<Option<PendingTitle>>,
     /// Bumped on every edit. A save applies its result only when this still
     /// matches the value captured before the request, so an older response
     /// never overwrites newer edits.
@@ -525,6 +529,7 @@ impl DocumentBuffer {
             conflict_base_rev: Cell::new(0),
             title_draft: signal(String::new()),
             title_error: signal(None),
+            pending_title: RefCell::new(None),
             save_generation: Cell::new(0),
             basis: RefCell::new(WriteBasis::default()),
             pending_write: RefCell::new(None),
@@ -926,13 +931,32 @@ fn rewrite_copy_links(body: &str, titles: &BTreeMap<String, String>) -> String {
 
 /// A tab that was closed in any window, kept for `Ctrl+Shift+T` (design §3,
 /// text-buffer §8). Shared by every window and persisted with the session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct ClosedTab {
     id: String,
     title: String,
     kind: String,
     /// The window it was closed in, so Ctrl+Shift+T reopens it there.
     window_id: Option<u64>,
+    /// The tab's back/forward history and current position. Restoring the
+    /// closed tab keeps Alt+Left/Alt+Right working through the original pages.
+    history: Vec<String>,
+    history_scroll: Vec<f32>,
+    history_index: usize,
+}
+
+impl ClosedTab {
+    /// The history triple with the closed tab itself as the minimum entry.
+    /// Older sessions and hand-built test entries carry no history.
+    fn history_restore(&self) -> (Vec<String>, Vec<f32>, usize) {
+        if self.history.is_empty() {
+            return (vec![self.id.clone()], vec![0.0], 0);
+        }
+        let index = self.history_index.min(self.history.len().saturating_sub(1));
+        let mut scroll = self.history_scroll.clone();
+        scroll.resize(self.history.len(), 0.0);
+        (self.history.clone(), scroll, index)
+    }
 }
 
 /// One open window's reactive tab state, registered with the shared core so
@@ -1214,6 +1238,19 @@ struct RenamePending {
     failed: usize,
 }
 
+/// A title edit waiting for the Content's body write to settle. The title
+/// metadata is checked against the same revision the body save returns, so an
+/// in-flight body plan must not be raced by `update_meta`.
+#[derive(Clone)]
+struct PendingTitle {
+    title: String,
+    /// Old body when this commit rewrote the body's leading `# <title>`
+    /// heading. A failed heading save restores it before reporting the failure.
+    heading_old_body: Option<String>,
+    /// The rewritten body the heading save is expected to store.
+    rewritten_body: Option<String>,
+}
+
 #[derive(Clone)]
 pub(crate) struct FolioState {
     core: Rc<FolioCore>,
@@ -1436,6 +1473,9 @@ impl FolioState {
                             title: tab.title,
                             kind: tab.kind,
                             window_id: tab.window_id,
+                            history: tab.history,
+                            history_scroll: tab.history_scroll,
+                            history_index: tab.history_index,
                         })
                         .collect()
                 })
@@ -1923,7 +1963,17 @@ impl FolioState {
         // or an unresolved conflict keeps it (and its editable targets) so the
         // retry can still run.
         let mut pinned = BTreeSet::new();
+        let rename_keep: BTreeSet<String> = self
+            .rename_pending
+            .borrow()
+            .as_ref()
+            .map(|pending| pending.remaining.iter().map(|(id, _)| id.clone()).collect())
+            .unwrap_or_default();
         for id in &unreachable {
+            if rename_keep.contains(id) {
+                pinned.insert(id.clone());
+                continue;
+            }
             let Some(buffer) = self.buffer(id) else {
                 continue;
             };
@@ -2220,6 +2270,7 @@ impl FolioState {
         buffer.load_error.set(None);
         buffer.title_error.set(None);
         buffer.title_draft.set(page.title.clone());
+        buffer.pending_title.borrow_mut().take();
         self.clear_save_problem(id);
         if update_summary_counts {
             self.update_summary_counts(id, &links);
@@ -2737,6 +2788,10 @@ impl FolioState {
         while let Some(event) = self.save_runner.try_take() {
             self.handle_save_event(event);
         }
+        // Finish title commits that waited for the body plan just applied.
+        // Keep the guard set while they run so a new plan they submit gets its
+        // own pump pass instead of recursing into this one.
+        self.continue_pending_titles();
         self.save_pump_active.set(false);
         self.poll_rename_update();
         self.try_complete_pending_close();
@@ -3282,6 +3337,7 @@ impl FolioState {
         };
         buffer.deleted.set(true);
         buffer.pending_workspace.borrow_mut().take();
+        buffer.pending_title.borrow_mut().take();
         buffer.conflict.set(None);
         buffer.save_error.set(Some("削除されました".to_owned()));
         buffer.title_error.set(None);
@@ -4216,6 +4272,7 @@ impl FolioState {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
+        buffer.pending_title.borrow_mut().take();
         buffer.conflict_base_rev.set(buffer.rev.get());
         // Not a save failure: the server answered, and Folio does not resolve.
         buffer.save_error.set(None);
@@ -4403,6 +4460,9 @@ impl FolioState {
                 title: closed.title.clone(),
                 kind: closed.kind.clone(),
                 window_id: Some(self.window_id),
+                history: closed.history.clone(),
+                history_scroll: closed.history_scroll.clone(),
+                history_index: closed.history_index,
             });
         }
         self.discard_view(&closed.view_id);
@@ -4449,10 +4509,7 @@ impl FolioState {
             origin.filter(|id| self.windows.borrow().iter().any(|window| window.id == *id));
         if let Some(window_id) = target {
             if window_id == self.window_id {
-                self.open(&entry.id, &entry.title, &entry.kind, true);
-                if let Some(index) = self.find_tab(&entry.id) {
-                    self.switch_tab(index);
-                }
+                self.restore_closed_tab_entry(&entry);
             } else {
                 self.open_tab_in_window(window_id, &entry);
             }
@@ -4462,6 +4519,7 @@ impl FolioState {
         if let Some(window_id) = origin {
             let state = Self::new_window_state_with_id(self.core.clone(), Some(window_id));
             state.open(&entry.id, &entry.title, &entry.kind, false);
+            state.apply_closed_tab_history(&entry);
             open_window(
                 WindowOptions::new()
                     .title("Folio")
@@ -4478,11 +4536,41 @@ impl FolioState {
             self.persist_session();
             return;
         }
+        self.restore_closed_tab_entry(&entry);
+        self.persist_session();
+    }
+
+    /// Reopens a closed tab in this window as a new tab with its saved
+    /// history, then focuses it. An already open tab is only focused.
+    fn restore_closed_tab_entry(&self, entry: &ClosedTab) {
+        if let Some(index) = self.find_tab(&entry.id) {
+            self.switch_tab(index);
+            return;
+        }
         self.open(&entry.id, &entry.title, &entry.kind, true);
+        self.apply_closed_tab_history(entry);
         if let Some(index) = self.find_tab(&entry.id) {
             self.switch_tab(index);
         }
-        self.persist_session();
+    }
+
+    /// Copies the closed tab's saved history onto the tab that was just
+    /// reopened for it. The tab is the newest one for that Content;
+    /// `open` does not add a second tab for an existing Content.
+    fn apply_closed_tab_history(&self, entry: &ClosedTab) {
+        let Some(index) = self.find_tab(&entry.id) else {
+            return;
+        };
+        let (history, scroll, history_index) = entry.history_restore();
+        self.tabs.update(|tabs| {
+            if let Some(tab) = tabs.get_mut(index)
+                && tab.id == entry.id
+            {
+                tab.history = history;
+                tab.history_scroll = scroll;
+                tab.history_index = history_index;
+            }
+        });
     }
 
     /// Adds a tab for `entry` to another open window's tab list and focuses it.
@@ -4506,13 +4594,14 @@ impl FolioState {
         let (title, kind) = self
             .ensure_buffer_loaded(&entry.id)
             .unwrap_or((entry.title.clone(), entry.kind.clone()));
+        let (history, history_scroll, history_index) = entry.history_restore();
         tabs.push(FolioTab {
             id: entry.id.clone(),
             title,
             kind,
-            history: vec![entry.id.clone()],
-            history_scroll: vec![0.0],
-            history_index: 0,
+            history,
+            history_scroll,
+            history_index,
             view_id: self.next_view_id(),
             folded: signal(Vec::new()),
         });
@@ -4622,6 +4711,9 @@ impl FolioState {
                     title: tab.title.clone(),
                     kind: tab.kind.clone(),
                     window_id: Some(self.window_id),
+                    history: tab.history.clone(),
+                    history_scroll: tab.history_scroll.clone(),
+                    history_index: tab.history_index,
                 });
             }
         }
@@ -5278,6 +5370,9 @@ impl FolioState {
                 title: tab.title,
                 kind: tab.kind,
                 window_id: tab.window_id,
+                history: tab.history,
+                history_scroll: tab.history_scroll,
+                history_index: tab.history_index,
             })
             .collect();
         let (tabs, active) = windows
@@ -5848,6 +5943,7 @@ impl FolioState {
             .as_ref()
             .map(|summary| summary.attributes.clone())
             .unwrap_or_default();
+        ensure_settings_schema(&mut attributes);
         let value = value.map(str::trim).filter(|value| !value.is_empty());
         if let Some(value) = value {
             if let Some(attribute) = attributes
@@ -5871,10 +5967,10 @@ impl FolioState {
             self.save_page_attributes(&summary.id, summary.rev, &attributes)?;
         } else {
             let content = match self.source.create_page_with(
-                "設定",
+                "Folio 設定",
                 "",
                 &attributes,
-                &["folio-settings".to_owned()],
+                &["wiki".to_owned(), "folio-settings".to_owned()],
             ) {
                 Ok(content) => content,
                 Err(error) => {
@@ -7088,6 +7184,10 @@ impl FolioState {
         if self.rename_pending.borrow().is_some() {
             return;
         }
+        // Keep the temporary buffers opened for this batch alive until the
+        // pending poll inspects their save results; a clean receipt would
+        // otherwise release an unreferenced buffer before it is checked.
+        let was_releasing = self.releasing.replace(true);
         let mut remaining = Vec::new();
         for page_id in &prompt.pages {
             let was_open = self.buffer(page_id).is_some();
@@ -7119,6 +7219,7 @@ impl FolioState {
             remaining,
             failed: 0,
         });
+        self.releasing.set(was_releasing);
         self.poll_rename_update();
     }
 
@@ -7207,6 +7308,14 @@ impl FolioState {
             buffer.title_draft.set(title.to_owned());
             return;
         }
+        // A previous title commit is waiting for this Content's body write.
+        // Keep the newest title and let the save pump finish it after the body.
+        if buffer.pending_title.borrow().is_some() {
+            if let Some(pending) = buffer.pending_title.borrow_mut().as_mut() {
+                pending.title = title.to_owned();
+            }
+            return;
+        }
         let title_changed = title != current;
         // The explicit overwrite (`allow_conflicted`) may be retrying a title
         // whose draft equals the committed title after the body save already
@@ -7233,38 +7342,172 @@ impl FolioState {
                     self.status.set(self.source.status());
                     return;
                 }
-                if buffer.dirty.get() {
+                let body_in_flight = self
+                    .pending_write(id)
+                    .is_some_and(|pending| pending.in_flight)
+                    || self.pending_basis(id);
+                if body_in_flight {
+                    // The body save is owned by the worker. Do not send the
+                    // metadata rename against the revision this plan will
+                    // advance; finish it when the receipt arrives.
+                    *buffer.pending_title.borrow_mut() = Some(PendingTitle {
+                        title: title.to_owned(),
+                        heading_old_body: Some(body),
+                        rewritten_body: Some(renamed),
+                    });
+                    return;
+                }
+                if buffer.dirty.get() || buffer.save_error.get_untracked().is_some() {
                     // The body could not be saved. Cancel the autosave the
                     // heading rewrite scheduled and put the old heading back, so
                     // a later retry cannot save the new heading while the title
                     // metadata stays old. The revision is left alone: the retry
                     // must still see a concurrent update as a conflict.
-                    let token = buffer.schedule_token.get().wrapping_add(1);
-                    buffer.schedule_token.set(token);
-                    buffer.restoring_text.set(true);
-                    buffer.text.set(body.clone());
-                    self.on_buffer_change(id, &body);
-                    buffer.restoring_text.set(false);
-                    buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
-                    buffer
-                        .title_error
-                        .set(Some("本文を保存できないため変更できません".to_owned()));
-                    self.status.set(self.source.status());
+                    self.revert_heading_rewrite(id, Some(&body));
                     return;
                 }
             }
         }
 
+        if self.pending_write(id).is_some() || self.pending_basis(id) {
+            // A body plan is in flight (for example from autosave). Sending
+            // `update_meta` now would check the old revision and self-conflict
+            // when the plan commits first.
+            *buffer.pending_title.borrow_mut() = Some(PendingTitle {
+                title: title.to_owned(),
+                heading_old_body: None,
+                rewritten_body: None,
+            });
+            return;
+        }
+        self.apply_title_update(id, title, current, title_changed);
+    }
+
+    /// Restores the body heading after a failed heading save, cancels the
+    /// autosave that the rewrite scheduled, and reports the title failure.
+    fn revert_heading_rewrite(&self, id: &str, old_body: Option<&str>) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        if let Some(old_body) = old_body {
+            let token = buffer.schedule_token.get().wrapping_add(1);
+            buffer.schedule_token.set(token);
+            buffer.restoring_text.set(true);
+            buffer.text.set(old_body.to_owned());
+            self.on_buffer_change(id, old_body);
+            buffer.restoring_text.set(false);
+            buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
+        }
+        buffer
+            .title_error
+            .set(Some("本文を保存できないため変更できません".to_owned()));
+        self.status.set(self.source.status());
+    }
+
+    /// Finishes deferred title commits once their Content has no in-flight
+    /// body plan. Called after every save event batch and before close checks.
+    fn continue_pending_titles(&self) {
+        let ids: Vec<String> = self
+            .buffers
+            .borrow()
+            .iter()
+            .filter(|(_, buffer)| buffer.pending_title.borrow().is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.continue_pending_title(&id);
+        }
+    }
+
+    fn continue_pending_title(&self, id: &str) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        let Some(pending) = buffer.pending_title.borrow().clone() else {
+            return;
+        };
+        if self.pending_write(id).is_some() || self.pending_basis(id) {
+            return;
+        }
+        if buffer.conflict.get_untracked().is_some() {
+            // The body write conflicted; the shared conflict notice owns the
+            // draft and no metadata rename is sent over it.
+            *buffer.pending_title.borrow_mut() = None;
+            return;
+        }
+        if let Some(rewritten) = &pending.rewritten_body {
+            if buffer.deleted.get()
+                || buffer.load_error.get_untracked().is_some()
+                || buffer.save_error.get_untracked().is_some()
+            {
+                *buffer.pending_title.borrow_mut() = None;
+                self.revert_heading_rewrite(id, pending.heading_old_body.as_deref());
+                return;
+            }
+            if !bodies_match(&buffer.saved_body.borrow(), rewritten) {
+                if buffer.dirty.get() {
+                    // The heading change has not been stored yet (newer input
+                    // kept it dirty or the first plan was for an older body).
+                    self.save_document_inner(id, false);
+                    if buffer.conflict.get_untracked().is_some() {
+                        *buffer.pending_title.borrow_mut() = None;
+                        return;
+                    }
+                    if self.pending_write(id).is_some() || self.pending_basis(id) {
+                        return;
+                    }
+                    if buffer.save_error.get_untracked().is_some() {
+                        *buffer.pending_title.borrow_mut() = None;
+                        self.revert_heading_rewrite(id, pending.heading_old_body.as_deref());
+                        return;
+                    }
+                }
+                if buffer.text.get_untracked() == *rewritten
+                    && !bodies_match(&buffer.saved_body.borrow(), rewritten)
+                {
+                    *buffer.pending_title.borrow_mut() = None;
+                    self.revert_heading_rewrite(id, pending.heading_old_body.as_deref());
+                    return;
+                }
+            }
+        }
+        *buffer.pending_title.borrow_mut() = None;
+        let old_title = buffer.saved_title.borrow().clone();
+        let title_changed = pending.title != old_title;
+        self.apply_title_update(id, &pending.title, old_title, title_changed);
+    }
+
+    /// Sends the metadata rename against the buffer's current revision and
+    /// adopts the returned basis, so the following body plan uses the new edit
+    /// token instead of the pre-rename one.
+    fn apply_title_update(&self, id: &str, title: &str, old_title: String, title_changed: bool) {
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
         let rev = buffer.rev.get();
         let reference_pages = if title_changed {
-            self.title_reference_pages(id, &current, title)
+            self.title_reference_pages(id, &old_title, title)
         } else {
             Vec::new()
         };
         match self.source.update_title(id, rev, title) {
             Ok(content) => {
+                {
+                    let identity = self.source.identity();
+                    let mut log = self.write_log.borrow_mut();
+                    log.record_body(&identity, id, &content.body);
+                    log.record_version(&identity, id, &content.update_id);
+                }
                 // update_meta bumps the revision even though the body is unchanged.
                 buffer.rev.set(content.rev);
+                *buffer.basis.borrow_mut() = WriteBasis {
+                    edit_token: content.edit_token.clone(),
+                    update_id: content.update_id.clone(),
+                    body_update_id: content.body_update_id.clone(),
+                };
+                buffer
+                    .basis_needs_check
+                    .set(self.source.status() != Source::Server || content.edit_token.is_empty());
                 buffer.conflict.set(None);
                 *buffer.saved_title.borrow_mut() = content.title.clone();
                 *buffer.saved_kind.borrow_mut() = content.content_type.clone();
@@ -7286,7 +7529,7 @@ impl FolioState {
                 if !reference_pages.is_empty() {
                     self.rename_prompt.set(Some(RenamePrompt {
                         source_id: id.to_owned(),
-                        old_title: current.to_owned(),
+                        old_title: old_title.clone(),
                         new_title: content.title.clone(),
                         pages: reference_pages,
                     }));
@@ -8135,6 +8378,25 @@ fn attribute_string_value(namespace: &str, key: &str, value: &str) -> Attribute 
         key: key.to_owned(),
         value: serde_json::Value::String(value.to_owned()),
         extra: BTreeMap::new(),
+    }
+}
+
+/// The `folio-settings` Content carries the same `wiki.schema = 1` marker as
+/// the Android app's created pages, so both apps read and write one format.
+fn ensure_settings_schema(attributes: &mut Vec<Attribute>) {
+    if !attributes
+        .iter()
+        .any(|attribute| attribute.namespace == "wiki" && attribute.key == "schema")
+    {
+        attributes.insert(
+            0,
+            Attribute {
+                namespace: "wiki".to_owned(),
+                key: "schema".to_owned(),
+                value: serde_json::json!(1),
+                extra: BTreeMap::new(),
+            },
+        );
     }
 }
 
@@ -15607,6 +15869,15 @@ mod tests {
                 // The shape the server returns for a 409 (store::update_meta).
                 return Err(self.conflict_error(id, &["title"]));
             }
+            let server_rev = self
+                .workspaces
+                .borrow()
+                .get(id)
+                .map(|workspace| workspace.page.rev)
+                .unwrap_or(1);
+            if server_rev != rev {
+                return Err(self.conflict_error(id, &["title"]));
+            }
             self.title_updates
                 .borrow_mut()
                 .push((id.to_owned(), rev, title.to_owned()));
@@ -19129,6 +19400,47 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_link_navigates_in_one_click_without_opening_completion() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n[[Two|Label]]"),
+            ("p2", "Two", "two body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        // The link line is inactive, so its markers reveal under the pointer
+        // after the press while the completion binding is active.
+        click_editor_text(&mut ui, &state, "p1", 1, "Label", Modifiers::default());
+
+        assert_eq!(state.active_id().as_deref(), Some("p2"));
+        assert!(
+            state.completion.open.get_untracked().is_none(),
+            "clicking a link must not open link completion"
+        );
+    }
+
+    #[test]
+    fn clicking_an_unresolved_link_with_completion_active_stays_one_click() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n[[Fresh Page]]")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        source.fail_create.set(true);
+
+        click_editor_text(&mut ui, &state, "p1", 1, "Fresh Page", Modifiers::default());
+        assert_eq!(state.active_id().as_deref(), Some("p1"));
+        assert!(
+            state.completion.open.get_untracked().is_none(),
+            "even when creation fails, a click never opens completion"
+        );
+
+        source.fail_create.set(false);
+        click_editor_text(&mut ui, &state, "p1", 1, "Fresh Page", Modifiers::default());
+        let active = state.active_id().expect("the created page is active");
+        assert_ne!(active, "p1");
+        assert!(state.completion.open.get_untracked().is_none());
+    }
+
+    #[test]
     fn a_same_title_link_shows_the_chooser_and_the_row_opens_its_page() {
         let source = FakeSource::new(&[
             ("p1", "One", "[[Dup]]"),
@@ -19425,6 +19737,165 @@ mod tests {
         );
         ui.update();
         assert!(visible_text().contains("New"), "{}", visible_text());
+    }
+
+    #[test]
+    fn a_title_commit_waits_for_an_in_flight_body_save_and_uses_its_revision() {
+        let source = FakeSource::new(&[("p1", "Old", "body")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source.clone(), true, runner.clone());
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.text.set("draft".to_owned());
+        state.on_buffer_change("p1", "draft");
+        state.save_document("p1");
+        assert_eq!(runner.plans.borrow().len(), 1);
+        let plan = runner.plans.borrow()[0].clone();
+        // The server commits the body write before its receipt reaches the UI.
+        let receipt = source.save_plan(&plan).expect("body save accepted");
+
+        submit_title(&mut ui, &state, "p1", "New");
+
+        assert!(
+            source.title_updates.borrow().is_empty(),
+            "the title update waits instead of using the pre-save revision"
+        );
+        assert!(buffer.conflict.get_untracked().is_none());
+        runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Ok(receipt),
+        });
+        state.pump_save_events();
+
+        assert!(buffer.conflict.get_untracked().is_none());
+        assert_eq!(
+            source.title_updates.borrow().as_slice(),
+            &[("p1".to_owned(), 2, "New".to_owned())]
+        );
+        assert_eq!(state.tabs.get_untracked()[0].title, "New");
+        let identity = source.identity();
+        let title_update_id = source.workspace("p1").expect("workspace").page.update_id;
+        assert!(
+            state
+                .write_log
+                .borrow()
+                .is_own_version(&identity, "p1", &title_update_id, None,),
+            "the title update's own subscription echo is recognized"
+        );
+
+        // The body plan after the rename uses the edit token the title update
+        // returned, not the one from before the metadata bump.
+        buffer.text.set("after rename".to_owned());
+        state.on_buffer_change("p1", "after rename");
+        state.save_document("p1");
+        assert_eq!(runner.plans.borrow().len(), 2);
+        let second = runner.plans.borrow()[1].clone();
+        let receipt = source
+            .save_plan(&second)
+            .expect("the post-rename body save uses the new basis");
+        runner.push(SaveEvent::Plan {
+            request_id: second.request_id.clone(),
+            result: Ok(receipt),
+        });
+        state.pump_save_events();
+        assert!(buffer.conflict.get_untracked().is_none());
+        assert_eq!(buffer.saved_body.borrow().as_str(), "after rename");
+    }
+
+    #[test]
+    fn a_deferred_title_update_after_a_heading_save_offers_and_updates_backlinks() {
+        let source = FakeSource::new(&[("p1", "Old", "# Old\n\nbody"), ("p2", "Two", "[[Old]]")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source.clone(), true, runner.clone());
+        let mut ui = mount(state.clone());
+
+        submit_title(&mut ui, &state, "p1", "New");
+        assert_eq!(runner.plans.borrow().len(), 1);
+        assert!(
+            source.title_updates.borrow().is_empty(),
+            "the metadata rename waits for the heading save receipt"
+        );
+        assert_eq!(
+            buffer_of(&state, "p1").text.get_untracked(),
+            "# New\n\nbody"
+        );
+        let plan = runner.plans.borrow()[0].clone();
+        let receipt = source.save_plan(&plan).expect("heading save accepted");
+        runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Ok(receipt),
+        });
+        state.pump_save_events();
+
+        let prompt = state.rename_prompt.get_untracked().expect("rename prompt");
+        assert_eq!(prompt.old_title, "Old");
+        assert_eq!(prompt.new_title, "New");
+        assert_eq!(prompt.pages, vec!["p2".to_owned()]);
+        state.update_rename_backlinks();
+        let backlink = runner
+            .plans
+            .borrow()
+            .iter()
+            .find(|plan| plan.operations[0].id == "p2")
+            .cloned()
+            .expect("the backlink save is planned");
+        let receipt = source.save_plan(&backlink).expect("backlink save accepted");
+        runner.push(SaveEvent::Plan {
+            request_id: backlink.request_id.clone(),
+            result: Ok(receipt),
+        });
+        state.pump_save_events();
+
+        assert!(state.rename_prompt.get_untracked().is_none());
+        assert_eq!(
+            source.workspaces.borrow().get("p2").unwrap().page.body,
+            "[[New]]"
+        );
+        assert!(state.rename_notice.get_untracked().is_none());
+    }
+
+    #[test]
+    fn a_title_update_echo_is_not_treated_as_an_external_conflict() {
+        let source = FakeSource::new(&[("p1", "Old", "body")]);
+        let save_runner = ManualRunner::new(true);
+        let sub_runner = ManualSubscriptionRunner::new();
+        let state = FolioState::new_with_runners(
+            source.clone(),
+            true,
+            save_runner.clone(),
+            sub_runner.clone(),
+        );
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.text.set("draft".to_owned());
+        state.on_buffer_change("p1", "draft");
+
+        submit_title(&mut ui, &state, "p1", "New");
+        assert!(buffer.conflict.get_untracked().is_none());
+        assert!(buffer.dirty.get(), "the body draft is still pending");
+        let content = source.workspace("p1").expect("workspace").page;
+        let summary = Summary::from(&content);
+        push_changes(
+            &sub_runner,
+            1,
+            vec![SubscriptionChange {
+                id: "p1".to_owned(),
+                deleted: false,
+                content: Some(content),
+                summary: None,
+                kinds: Vec::new(),
+            }],
+            vec![summary],
+        );
+        state.pump_subscription_events();
+        ui.update();
+
+        assert!(
+            buffer.conflict.get_untracked().is_none(),
+            "the title update's own echo must not conflict with the body draft"
+        );
+        assert!(buffer.dirty.get());
+        assert_eq!(*buffer.saved_title.borrow(), "New");
     }
 
     #[test]
@@ -27254,6 +27725,77 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_t_restores_the_closed_tabs_history_for_alt_left_and_right() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "one"),
+            ("p2", "Two", "two"),
+            ("p3", "Three", "three"),
+        ]);
+        let state = FolioState::new(source.clone(), false);
+        let _ui = mount(state.clone());
+        state.open_page("p2", "Two", "page");
+        state.open_page("p3", "Three", "page");
+        assert_eq!(state.active_id().as_deref(), Some("p3"));
+        // A second tab is needed so the tab holding this history can be closed.
+        state.open("p1", "One", "page", true);
+        let index = state.find_tab("p3").expect("p3 tab");
+        state.close_tab(index);
+        assert!(state.find_tab("p3").is_none());
+
+        let restored = FolioState::new(source.clone(), false);
+        let mut ui = mount(restored.clone());
+        shortcut_with(
+            &mut ui,
+            "t",
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert_eq!(restored.active_id().as_deref(), Some("p3"));
+        let tab = restored
+            .tabs
+            .get_untracked()
+            .into_iter()
+            .find(|tab| tab.id == "p3")
+            .expect("restored p3 tab");
+        assert_eq!(tab.history, vec!["p1", "p2", "p3"]);
+        assert_eq!(tab.history_index, 2);
+        assert_eq!(tab.history_scroll.len(), 3);
+
+        press_named(
+            &mut ui,
+            NamedKey::ArrowLeft,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert_eq!(
+            restored.active_id().as_deref(),
+            Some("p2"),
+            "Alt+Left walks the restored back history"
+        );
+        press_named(
+            &mut ui,
+            NamedKey::ArrowRight,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert_eq!(
+            restored.active_id().as_deref(),
+            Some("p3"),
+            "Alt+Right walks the restored forward history"
+        );
+    }
+
+    #[test]
     fn closed_tab_history_is_capped() {
         let source = FakeSource::new(&[("p1", "One", "one")]);
         let state = FolioState::new(source, true);
@@ -27263,6 +27805,9 @@ mod tests {
                 title: format!("Page {index}"),
                 kind: "page".to_owned(),
                 window_id: None,
+                history: Vec::new(),
+                history_scroll: Vec::new(),
+                history_index: 0,
             });
         }
         let tabs = state.closed_tabs.get_untracked();
@@ -31224,12 +31769,12 @@ mod tests {
         let end = buffer.text.get_untracked().len();
         buffer.editor.select(end, end);
         ui.update();
-        buffer.text.set("start[[Page01]]".to_owned());
+        buffer.text.set("start[[Page0]]".to_owned());
         buffer
             .editor
-            .select("start[[Page01".len(), "start[[Page01".len());
+            .select("start[[Page0".len(), "start[[Page0".len());
         ui.update();
-        type_text(&mut ui, "");
+        type_text(&mut ui, "1");
         let popup = state.completion.open.get_untracked().expect("exact popup");
         assert_eq!(popup.candidates.len(), 1);
         assert_eq!(popup.candidates[0].title, "Page01");
@@ -32078,6 +32623,94 @@ mod tests {
         press_named(&mut ui, NamedKey::Escape, Modifiers::default());
         ui.update();
         source.fail_save.set(false);
+    }
+
+    #[test]
+    fn desktop_created_settings_use_the_android_format_and_updates_keep_it() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        seed_template(&source, "tpl1", "Daily Tpl", "# {today}", &[]);
+        let state = FolioState::new(source.clone(), true);
+        state
+            .set_user_setting("daily-template", Some("tpl1"))
+            .expect("create settings");
+
+        let (id, attrs) = settings_workspace_attributes(&source).expect("settings content");
+        let summary = source.summary(&id);
+        assert!(
+            summary.kinds.iter().any(|kind| kind == "wiki")
+                && summary.kinds.iter().any(|kind| kind == "folio-settings")
+        );
+        assert_eq!(summary.title, "Folio 設定");
+        assert_eq!(
+            attribute_string(&attrs, "user", "daily-template").as_deref(),
+            Some("tpl1")
+        );
+        assert_eq!(
+            attribute(&attrs, "wiki", "schema"),
+            Some(&json!(1)),
+            "new settings carry the same wiki.schema marker as Android"
+        );
+
+        state
+            .set_user_setting("home-sort", Some("linked"))
+            .expect("update settings");
+        let (same_id, attrs) = settings_workspace_attributes(&source).expect("settings content");
+        assert_eq!(same_id, id, "the existing settings Content is updated");
+        assert_eq!(attribute(&attrs, "wiki", "schema"), Some(&json!(1)));
+        assert_eq!(
+            attribute_string(&attrs, "user", "daily-template").as_deref(),
+            Some("tpl1")
+        );
+        assert_eq!(
+            attribute_string(&attrs, "user", "home-sort").as_deref(),
+            Some("linked")
+        );
+    }
+
+    #[test]
+    fn an_android_created_settings_page_is_read_and_updated_in_place() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        seed_template(&source, "tpl1", "Daily Tpl", "", &[]);
+        source.seed_page(
+            "set-android",
+            "Folio 設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[
+                ("wiki", "schema", "1"),
+                ("wiki", "type", "page"),
+                ("user", "daily-template", "tpl1"),
+            ],
+        );
+        let state = FolioState::new(source.clone(), true);
+        assert_eq!(
+            state.settings_value("daily-template").as_deref(),
+            Some("tpl1"),
+            "Android's user.daily-template is read as the daily template"
+        );
+        state
+            .set_user_setting("new-page-template", Some("tpl1"))
+            .expect("update Android settings");
+
+        let (id, attrs) = settings_workspace_attributes(&source).expect("settings content");
+        assert_eq!(id, "set-android", "the Android settings Content is updated");
+        assert_eq!(
+            attribute_string(&attrs, "user", "daily-template").as_deref(),
+            Some("tpl1")
+        );
+        assert_eq!(
+            attribute_string(&attrs, "user", "new-page-template").as_deref(),
+            Some("tpl1")
+        );
+        assert_eq!(
+            attribute_string(&attrs, "wiki", "type").as_deref(),
+            Some("page")
+        );
+        assert_eq!(
+            attribute(&attrs, "wiki", "schema"),
+            Some(&json!("1")),
+            "Android's existing attributes are preserved"
+        );
     }
 
     fn property_attributes(source: &FakeSource, id: &str) -> Vec<Attribute> {

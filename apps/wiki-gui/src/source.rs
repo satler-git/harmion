@@ -372,6 +372,14 @@ pub(crate) struct SessionClosedTab {
     /// The window the tab was closed in. `None` in older cache files.
     #[serde(default)]
     pub(crate) window_id: Option<u64>,
+    /// The tab's back/forward history and current position, so restoring the
+    /// closed tab keeps Alt+Left/Right navigation. Older cache files omit it.
+    #[serde(default)]
+    pub(crate) history: Vec<String>,
+    #[serde(default)]
+    pub(crate) history_scroll: Vec<f32>,
+    #[serde(default)]
+    pub(crate) history_index: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
