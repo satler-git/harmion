@@ -42,6 +42,10 @@ pub(crate) enum Drag {
     Edit(NodeId),
     /// Selecting inside a `text_editor`.
     Editor(NodeId),
+    /// A press claimed by a pointer-down listener inside a `text_editor`. The
+    /// caret is not placed until the pointer moves far enough to be a drag, so
+    /// a click can activate a link without reflowing the line under it.
+    EditorPending(NodeId, PointF, bool),
     /// Dragging a scrollbar thumb: node, vertical?, pointer offset into the content.
     Scrollbar(NodeId, bool, f32),
     /// Pressed on selected text, which goes along if it moves. Where it was pressed.
@@ -126,6 +130,7 @@ fn pointer_event(
         modifiers,
         click_count,
         stopped: Cell::new(false),
+        default_prevented: Cell::new(false),
     }
 }
 
@@ -1039,8 +1044,9 @@ impl Ui {
         position: PointF,
         button: Option<PointerButton>,
         clicks: u32,
-    ) {
+    ) -> bool {
         let chain = with_doc(|d| d.ancestors(target));
+        let mut prevented = false;
         for id in chain {
             let found: Option<(Handler<PointerEvent>, RectI)> = with_doc(|d| {
                 let n = d.get(id)?;
@@ -1062,10 +1068,12 @@ impl Ui {
             };
             let ev = pointer_event(position, rect, button, self.modifiers, clicks);
             batch(|| handler(&ev));
+            prevented |= ev.default_prevented.get();
             if ev.stopped.get() {
                 break;
             }
         }
+        prevented
     }
 
     pub(crate) fn pointer_moved(&mut self, p: PointF) {
@@ -1107,12 +1115,38 @@ impl Ui {
                     crate::text::editor::after_edit(id, EditorOutcome::MOVED);
                 }
             }
+            Drag::EditorPending(id, origin, extend) => {
+                // The press was claimed by a listener (for example a link).
+                // Only a drag far enough to be a selection starts the caret
+                // and the editor drag; a click leaves the editor untouched.
+                let slop = with_doc(|d| d.scale.pxf(4.0));
+                if origin.distance(p) >= slop {
+                    self.set_focus(Some(id));
+                    with_doc(|d| {
+                        crate::text::editor::pointer_down(d, id, origin, 1, extend);
+                        if d.state.selection.take().is_some() {
+                            d.mark_paint();
+                        }
+                        d.mark_caret_moved();
+                    });
+                    crate::text::editor::after_edit(id, EditorOutcome::MOVED);
+                    if let Some(press) = self.press.as_mut() {
+                        press.drag = Drag::Editor(id);
+                    }
+                    if with_doc(|d| crate::text::editor::pointer_drag(d, id, p)) {
+                        crate::text::editor::after_edit(id, EditorOutcome::MOVED);
+                    }
+                }
+            }
             Drag::Scrollbar(id, vertical, grab) => {
                 with_doc(|d| scrollbar_drag(d, id, vertical, grab, p))
             }
             Drag::SelectedText(..) | Drag::None => {}
         }
-        if matches!(drag, Drag::Select | Drag::Editor(_)) {
+        if matches!(
+            drag,
+            Drag::Select | Drag::Editor(_) | Drag::EditorPending(_, _, _)
+        ) {
             self.update_selection_edge(p);
         }
         self.gesture_moved(p);
@@ -1159,6 +1193,12 @@ impl Ui {
             }
         }
 
+        // Listeners see the press before focus or the caret moves, so one that
+        // claims it (a link, a task checkbox) can keep the editor untouched.
+        let prevented = target.is_some_and(|t| {
+            self.dispatch_pointer(PointerKind::Down, t, p, Some(button), clicks)
+        });
+
         // Focus follows the nearest focusable ancestor; clicking elsewhere blurs. What opened a
         // popup keeps the focus when pressing in it, unless there's something else to focus.
         let focus_target = target.and_then(|t| {
@@ -1167,15 +1207,22 @@ impl Ui {
                     .into_iter()
                     .take_while(|id| Some(*id) != popup.and_then(|p| d.get(p)?.parent))
                     .find(|id| d.get(*id).is_some_and(|n| n.focusable && !n.is_disabled()))
-            })
+                })
         });
-        if button != PointerButton::Secondary && (focus_target.is_some() || popup.is_none()) {
+        if !prevented
+            && button != PointerButton::Secondary
+            && (focus_target.is_some() || popup.is_none())
+        {
             self.set_focus(focus_target);
         }
 
         let mut drag = Drag::None;
         let mut gesture = None;
-        if button == PointerButton::Primary {
+        if button == PointerButton::Primary && prevented {
+            if let Some(host) = target.and_then(|t| with_doc(|d| editor_under(d, t))) {
+                drag = Drag::EditorPending(host, p, self.modifiers.shift);
+            }
+        } else if button == PointerButton::Primary {
             if let Some(t) = target {
                 let chain = with_doc(|d| d.ancestors(t));
                 set_active(chain);
@@ -1282,9 +1329,6 @@ impl Ui {
             drag,
             gesture,
         });
-        if let Some(t) = target {
-            self.dispatch_pointer(PointerKind::Down, t, p, Some(button), clicks);
-        }
         self.gesture_pressed(p);
     }
 

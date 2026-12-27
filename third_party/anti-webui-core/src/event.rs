@@ -359,11 +359,24 @@ pub struct PointerEvent {
     /// 1 for single click, 2 for double click, ...
     pub click_count: u32,
     pub(crate) stopped: Cell<bool>,
+    pub(crate) default_prevented: Cell<bool>,
 }
 
 impl PointerEvent {
     pub fn stop_propagation(&self) {
         self.stopped.set(true);
+    }
+
+    /// Prevents the built-in behavior for this press (focus, caret placement
+    /// and selection). A listener that claims the press must handle the
+    /// gesture itself.
+    pub fn prevent_default(&self) {
+        self.default_prevented.set(true);
+    }
+
+    /// Whether a handler before this one has prevented the built-in behavior.
+    pub fn is_default_prevented(&self) -> bool {
+        self.default_prevented.get()
     }
 }
 
