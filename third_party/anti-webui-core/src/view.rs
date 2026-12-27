@@ -2173,6 +2173,18 @@ impl EditorRef {
         });
     }
 
+    /// Replaces a range and restores the selection without moving the caret or
+    /// scrolling it into view: for controls that edit data away from the caret.
+    pub fn replace_and_select_without_scroll(
+        &self,
+        range: std::ops::Range<usize>,
+        text: &str,
+        anchor: usize,
+        focus: usize,
+    ) {
+        self.change(|e| e.replace_and_select_without_scroll(range, text, anchor, focus));
+    }
+
     /// Selects from one byte to another.
     pub fn select(&self, anchor: usize, focus: usize) {
         self.change(|e| {

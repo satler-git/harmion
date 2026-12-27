@@ -839,6 +839,31 @@ impl EditorData {
         EditorOutcome::CHANGED
     }
 
+    /// Replaces a range as one step of undo, then restores the given selection
+    /// without requesting a caret scroll or reporting a caret move. Controls
+    /// that edit data away from the caret (a task checkbox) use this so the
+    /// previous caret line stays where it is and the viewport does not jump.
+    pub fn replace_and_select_without_scroll(
+        &mut self,
+        range: Range<usize>,
+        s: &str,
+        anchor: usize,
+        focus: usize,
+    ) -> EditorOutcome {
+        let out = self.replace(range, s);
+        self.anchor = floor_grapheme_boundary(&self.text, anchor);
+        self.focus = floor_grapheme_boundary(&self.text, focus);
+        self.goal_x = None;
+        self.scroll_to_caret = false;
+        if out.changed {
+            self.keep_selection_after();
+        }
+        EditorOutcome {
+            changed: out.changed,
+            moved: false,
+        }
+    }
+
     /// Takes the whole text from outside (a bound signal), as one step of undo.
     pub fn set_text(&mut self, text: &str) -> EditorOutcome {
         let text = cleaned(text);
@@ -3124,6 +3149,27 @@ mod tests {
         e.redo();
         assert_eq!(*e.text, "helloa");
         assert_eq!(e.focus, 6);
+    }
+
+    #[test]
+    fn replacing_without_scroll_keeps_the_selection_and_does_not_move_the_caret() {
+        let mut e = editor("intro\n- [ ] todo\n");
+        e.select(0, 3);
+        e.scroll_to_caret = false;
+
+        let out = e.replace_and_select_without_scroll(9..10, "x", 0, 3);
+
+        assert!(out.changed);
+        assert!(
+            !out.moved,
+            "a data-only edit does not report caret movement"
+        );
+        assert_eq!(*e.text, "intro\n- [x] todo\n");
+        assert_eq!((e.anchor, e.focus), (0, 3), "the selection is restored");
+        assert!(
+            !e.scroll_to_caret,
+            "the edit does not request a caret scroll into view"
+        );
     }
 
     #[test]

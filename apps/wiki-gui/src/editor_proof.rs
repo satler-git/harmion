@@ -1975,7 +1975,7 @@ fn task_checkbox_view(
         let Some(toggle) = toggle_task_at(&text, line_start) else {
             return;
         };
-        editor.replace_and_select(
+        editor.replace_and_select_without_scroll(
             toggle.start..toggle.end,
             if toggle.checked { "x" } else { " " },
             anchor,
@@ -11998,6 +11998,61 @@ mod tests {
         })
     }
 
+    /// The scroll container around the proof's editor column.
+    fn scroll_container(proof: &Proof) -> NodeId {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let mut current = Some(host);
+            while let Some(id) = current {
+                if d.nodes[id].computed.overflow_y == Overflow::Scroll {
+                    return id;
+                }
+                current = d.nodes[id].parent;
+            }
+            panic!("the editor has a vertical scroll container");
+        })
+    }
+
+    fn scroll_offset_y(scroll: NodeId) -> i32 {
+        with_doc(|d| d.nodes[scroll].scroll.y)
+    }
+
+    fn scroll_to_y(ui: &mut Ui, scroll: NodeId, y: i32) {
+        with_doc(|d| {
+            d.nodes[scroll].scroll.y = y;
+            d.mark_scrolled(scroll);
+        });
+        ui.update();
+    }
+
+    /// The task checkbox clickable box anywhere in the editor, including rows
+    /// that only get nodes after scrolling away from the caret.
+    fn checkbox_rect(proof: &Proof) -> Option<RectI> {
+        let host = proof.host.get()?;
+        with_doc(|d| {
+            let mut stack = vec![host];
+            while let Some(id) = stack.pop() {
+                if d.nodes[id].listeners.click.is_some()
+                    && let Some(rect) = d.window_rect(id)
+                    && rect.height < 40
+                {
+                    return Some(rect);
+                }
+                stack.extend(d.nodes[id].children.iter().copied());
+            }
+            None
+        })
+    }
+
+    fn long_task_document() -> String {
+        let mut source = String::new();
+        for index in 0..80 {
+            source.push_str(&format!("line {index}\n"));
+        }
+        source.push_str("- [ ] todo\n");
+        source
+    }
+
     fn row_has_background(proof: &Proof, row: usize, color: Color) -> bool {
         let host = proof.host.get().expect("editor node");
         with_doc(|d| {
@@ -12314,6 +12369,112 @@ mod tests {
             "the row stays in its rich state instead of revealing source syntax"
         );
         assert!(row_has_background(&proof, 1, ACCENT));
+    }
+
+    #[test]
+    fn clicking_a_task_checkbox_without_focus_does_not_scroll_to_the_old_caret() {
+        let source = long_task_document();
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let scroll = scroll_container(&proof);
+        scroll_to_y(&mut ui, scroll, 950);
+        let before = scroll_offset_y(scroll);
+        assert!(before > 0, "the view starts scrolled away from the caret");
+
+        proof.host.blur();
+        ui.update();
+        let checkbox = checkbox_rect(&proof).expect("task checkbox is visible");
+        assert!(checkbox.y >= 0 && checkbox.y < 900, "{checkbox:?}");
+
+        click(&mut ui, at(checkbox, 0.5, 0.5), 10);
+
+        assert_eq!(
+            proof.source.get_untracked(),
+            source.replace("- [ ] todo", "- [x] todo")
+        );
+        assert_eq!(
+            scroll_offset_y(scroll),
+            before,
+            "toggling must not scroll the old caret line back into view"
+        );
+        assert_ne!(
+            with_doc(|document| document.state.focused),
+            proof.host.get(),
+            "toggling must not focus the editor"
+        );
+    }
+
+    #[test]
+    fn clicking_a_task_checkbox_while_focused_keeps_scroll_and_selection() {
+        let source = long_task_document();
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let scroll = scroll_container(&proof);
+        scroll_to_y(&mut ui, scroll, 950);
+        let before = scroll_offset_y(scroll);
+        assert!(before > 0, "the caret line is off-screen");
+        let caret = selection(&proof);
+        let checkbox = checkbox_rect(&proof).expect("task checkbox is visible");
+        assert!(checkbox.y >= 0 && checkbox.y < 900, "{checkbox:?}");
+
+        click(&mut ui, at(checkbox, 0.5, 0.5), 10);
+
+        assert_eq!(
+            proof.source.get_untracked(),
+            source.replace("- [ ] todo", "- [x] todo")
+        );
+        assert_eq!(
+            scroll_offset_y(scroll),
+            before,
+            "toggling keeps the viewport where the user clicked"
+        );
+        assert_eq!(
+            selection(&proof),
+            caret,
+            "the previous caret selection is preserved"
+        );
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            proof.host.get(),
+            "the editor keeps its focus"
+        );
+    }
+
+    #[test]
+    fn programmatic_select_still_scrolls_an_unfocused_editor() {
+        let source = long_task_document();
+        let proof = Proof::new();
+        proof.source.set(source.clone());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let scroll = scroll_container(&proof);
+        scroll_to_y(&mut ui, scroll, 0);
+        assert_eq!(scroll_offset_y(scroll), 0);
+
+        proof.host.blur();
+        ui.update();
+        let target = source.find("todo").expect("task text");
+        proof.editor.select(target, target);
+        ui.update();
+
+        assert!(
+            scroll_offset_y(scroll) > 0,
+            "programmatic selection still follows an off-screen match (Ctrl+F)"
+        );
+        assert_ne!(
+            with_doc(|document| document.state.focused),
+            proof.host.get()
+        );
     }
 
     #[test]
