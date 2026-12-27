@@ -16581,6 +16581,43 @@ mod tests {
         ui
     }
 
+    fn visible_table_scrollbars() -> usize {
+        with_doc(|document| {
+            let track_height = document
+                .scale
+                .px_min1(crate::editor_proof::TABLE_SCROLLBAR_HIT_HEIGHT);
+            let thumb_height = document
+                .scale
+                .px_min1(crate::editor_proof::TABLE_SCROLLBAR_HEIGHT);
+            document
+                .nodes
+                .iter()
+                .filter(|&(id, node)| {
+                    node.visible
+                        && node.rect.height == track_height
+                        && document.window_rect(id).is_some_and(|rect| {
+                            document.scale.to_logical(rect.width as f32) > 100.0
+                        })
+                        && node.children.iter().any(|&child| {
+                            let thumb = &document.nodes[child];
+                            thumb.rect.height == thumb_height
+                                && matches!(
+                                    thumb.computed.background,
+                                    HAIRLINE_STRONG | CONTROL_BORDER
+                                )
+                        })
+                })
+                .count()
+        })
+    }
+
+    fn wide_table(rows: usize) -> String {
+        let long = "長い列のテキスト".repeat(30);
+        let row = format!("| {long} | {long} | {long} | {long} | {long} |");
+        let rows = vec![row.as_str(); rows].join("\n");
+        format!("| A | B | C | D | E |\n| --- | --- | --- | --- | --- |\n{rows}\n")
+    }
+
     fn advance_ui(ui: &mut Ui, millis: u64) {
         ui.tick(std::time::Instant::now() + std::time::Duration::from_millis(millis));
         ui.update();
@@ -33284,35 +33321,13 @@ mod tests {
         });
         assert!(rich, "bold inline decoration is painted in the cell");
 
-        // The viewport clips at the 800px column and shows an 8px scrollbar.
+        // The viewport clips at the 800px column and shows its visual 4px bar.
         let viewport = table_viewport_from(cells[0]);
         let (vx, _, vw, _) = logical_rect(viewport);
         assert!((vw - 800.0).abs() < 1.5, "viewport width {vw}");
         assert!(vx > 0.0);
         assert!(
-            with_doc(|document| {
-                let mut stack = vec![document.root.expect("root")];
-                while let Some(id) = stack.pop() {
-                    let node = &document.nodes[id];
-                    if node.computed.background == HAIRLINE
-                        && node.abs.height > 0
-                        && let Some(rect) = document.window_rect(id)
-                    {
-                        let height = document.scale.to_logical(rect.height as f32);
-                        let width = document.scale.to_logical(rect.width as f32);
-                        if (height - 8.0).abs() < 0.8
-                            && (width - 800.0).abs() < 1.5
-                            && node.children.iter().any(|&child| {
-                                document.nodes[child].computed.background == CONTROL_BORDER
-                            })
-                        {
-                            return true;
-                        }
-                    }
-                    stack.extend(node.children.iter().copied());
-                }
-                false
-            }),
+            visible_table_scrollbars() > 0,
             "horizontal scrollbar track and thumb are drawn under the table"
         );
 
@@ -33331,6 +33346,121 @@ mod tests {
         assert!(
             cx - vp_scroll + cw <= vx + vw + 2.0,
             "the focused cell is visible after scrolling"
+        );
+    }
+
+    #[test]
+    fn hidden_wide_tables_measure_scrollbars_when_activated_at_scale_one() {
+        let table = wide_table(1);
+        let body = format!("intro\n\n{table}\n\nbetween\n\n{table}");
+        let source = FakeSource::new(&[("p2", "Two", "two body"), ("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, false);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        state.open("p1", "One", "page", true);
+        ui.update();
+        for _ in 0..3 {
+            ui.update();
+        }
+        assert_eq!(
+            visible_table_scrollbars(),
+            0,
+            "the hidden tab does not lay out or show the table bars"
+        );
+
+        state.switch_tab(1);
+        ui.update();
+
+        assert_eq!(
+            visible_table_scrollbars(),
+            2,
+            "both tables measure their overflow as soon as the tab is visible"
+        );
+    }
+
+    #[test]
+    fn background_long_page_shows_both_table_scrollbars_after_activation_and_scroll() {
+        let table = wide_table(1);
+        let filler = (0..80)
+            .map(|i| format!("段落{i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let body = format!("intro\n\n{table}\n\nbetween\n\n{table}\n\n{filler}");
+        let source = FakeSource::new(&[("p2", "Two", "two body"), ("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, false);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        state.open("p1", "One", "page", true);
+        ui.update();
+        for _ in 0..3 {
+            ui.update();
+        }
+
+        state.switch_tab(1);
+        ui.update();
+        assert_eq!(
+            visible_table_scrollbars(),
+            2,
+            "both tables built in the background receive bars after activation"
+        );
+
+        let buffer = buffer_of(&state, "p1");
+        let first_cell = buffer.cells.borrow()[0].get().expect("first table cell");
+        let table_view = table_viewport_from(first_cell);
+        let page_scroll = with_doc(|document| {
+            let mut current = document.nodes[table_view].parent;
+            while let Some(id) = current {
+                if document.nodes[id].computed.overflow_y == Overflow::Scroll {
+                    return Some(id);
+                }
+                current = document.nodes[id].parent;
+            }
+            None
+        })
+        .expect("page body vertical scroll");
+        ui.handle_event(WindowEvent::Scroll {
+            position: PointF::new(350.0, 500.0),
+            delta_x: 0.0,
+            delta_y: 120.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Touchpad,
+            phase: ScrollPhase::Single,
+            time: 0,
+        });
+        ui.update();
+        assert!(
+            with_doc(|document| document.nodes[page_scroll].scroll.y) > 0,
+            "the long page scrolls down"
+        );
+        assert_eq!(
+            visible_table_scrollbars(),
+            2,
+            "both tables keep their bars after scrolling down the long page"
+        );
+    }
+
+    #[test]
+    fn ctrl_k_switching_to_a_background_page_measures_its_table_scrollbars() {
+        let table = wide_table(1);
+        let body = format!("intro\n\n{table}\n\nbetween\n\n{table}");
+        let source = FakeSource::new(&[("p2", "Two", "two body"), ("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, false);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        state.open("p1", "One", "page", true);
+        ui.update();
+        for _ in 0..3 {
+            ui.update();
+        }
+        assert_eq!(visible_table_scrollbars(), 0);
+
+        shortcut(&mut ui, "k");
+        click_text_action(&mut ui, "One");
+        ui.update();
+        ui.update();
+
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+        assert_eq!(
+            visible_table_scrollbars(),
+            2,
+            "switching to the existing background tab measures both table bars"
         );
     }
 

@@ -411,11 +411,11 @@ impl Ui {
                     position_document(doc);
                     doc.visibility.check = true;
                     doc.dirty.position = false;
-                    doc.reposition.clear();
                     doc.dirty.carets = true;
                     doc.dirty.paint = true;
                     changed = true;
-                } else if !doc.reposition.is_empty() {
+                }
+                if !doc.reposition.is_empty() {
                     for id in std::mem::take(&mut doc.reposition) {
                         reposition_children(doc, id);
                     }

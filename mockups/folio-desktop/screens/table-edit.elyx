@@ -388,7 +388,7 @@ tableWrap = frame {
 }
 
 tableScroll = frame {
-  doc: "ページ幅を超える表の状態。6列の内容量から求めた幅の合計は1070pxで、本文の800pxに収まらないため、表の中だけを横スクロールする。右端では第5列（状態）が途中で切れ、第6列（備考）は見えない。表の下に高さ8pxの横スクロールバー（track=hairline、thumb=control-border）を出し、つまみは見えている割合（800/1070）に合わせる。操作バーは横スクロールの外に固定し、表の右端に揃える。",
+  doc: "ページ幅を超える表の状態。6列の内容量から求めた幅の合計は1070pxで、本文の800pxに収まらないため、表の中だけを横スクロールする。右端では第5列（状態）が途中で切れ、第6列（備考）は見えない。表の下に高さ4px・角丸2pxの横スクロールバーを出し、トラックは透明、つまみはフォーカス中のセルがあるためcontrol-borderにする。つまみは見えている割合（800/1070）に合わせ、ヒット領域は上下に透明な余白を持たせて高さ12pxにする。操作バーは横スクロールの外に固定し、表の右端に揃える。",
   left: 0px,
   top: 980px,
   width: 1440px,
@@ -922,18 +922,17 @@ tableScroll = frame {
 
         scrollbar = frame {
           width: 800px,
-          height: 8px,
-          fill: colorTokens.colors.hairline,
-          corner-radius: 4px,
+          height: 4px,
+          corner-radius: 2px,
           children: scrollThumb,
 
           scrollThumb = frame {
             left: 0px,
             top: 0px,
             width: 598px,
-            height: 8px,
+            height: 4px,
             fill: colorTokens.colors.control-border,
-            corner-radius: 4px
+            corner-radius: 2px
           }
         }
       }

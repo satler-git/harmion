@@ -6770,7 +6770,9 @@ const TABLE_COL_MAX: f32 = 320.0;
 const TABLE_CELL_PAD_X: f32 = 24.0;
 const TABLE_CELL_LINE: f32 = 1.5;
 const TABLE_SOURCE_LINE: f32 = 1.65;
-const TABLE_SCROLLBAR_HEIGHT: f32 = 8.0;
+pub(crate) const TABLE_SCROLLBAR_HEIGHT: f32 = 4.0;
+pub(crate) const TABLE_SCROLLBAR_HIT_HEIGHT: f32 = 12.0;
+const TABLE_SCROLLBAR_MARGIN: f32 = 2.0;
 const TABLE_TOOLBAR_HEIGHT: f32 = 32.0;
 const TABLE_TOOLBAR_GAP: f32 = 6.0;
 
@@ -6825,8 +6827,14 @@ struct TableUiState {
     inner_width: Signal<f32>,
     /// The native horizontal scroll offset mirrored for painting the scrollbar.
     scroll_x: Signal<f32>,
+    /// Fractional logical pixels carried between scroll events over the custom bar.
+    bar_scroll_rest: Cell<f32>,
+    /// Whether the pointer is over the custom scrollbar's hit area.
+    scrollbar_hover: Signal<bool>,
     /// Fraction of the scrollbar track under the pointer while dragging.
-    scrollbar_drag: Cell<Option<f32>>,
+    scrollbar_drag: Signal<Option<f32>>,
+    /// Whether any cell of this table currently has keyboard focus.
+    focused: Signal<bool>,
     cell_drafts: RefCell<HashMap<usize, Signal<String>>>,
     cell_focus: RefCell<HashMap<usize, Signal<bool>>>,
     cell_refs: RefCell<HashMap<usize, NodeRef>>,
@@ -6854,7 +6862,10 @@ impl TableUiState {
             content_width: owned_value(owner, || signal(0.0_f32)),
             inner_width: owned_value(owner, || signal(0.0_f32)),
             scroll_x: owned_value(owner, || signal(0.0_f32)),
-            scrollbar_drag: Cell::new(None),
+            bar_scroll_rest: Cell::new(0.0),
+            scrollbar_hover: owned_value(owner, || signal(false)),
+            scrollbar_drag: owned_value(owner, || signal(None)),
+            focused: owned_value(owner, || signal(false)),
             cell_drafts: RefCell::new(HashMap::new()),
             cell_focus: RefCell::new(HashMap::new()),
             cell_refs: RefCell::new(HashMap::new()),
@@ -8281,6 +8292,7 @@ fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
     let resize_state = ctx.state.clone();
     let resize = move |width: f32, _: f32| {
         resize_state.viewport_width.set_if_changed(width);
+        sync_table_metrics(&resize_state);
     };
     let sync_state = ctx.state.clone();
     after_layout(move || sync_table_metrics(&sync_state));
@@ -8303,8 +8315,36 @@ fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
 /// measured content width minus the viewport's inner width. A leftover of
 /// one pixel or less from rounding is not a scrollable overflow.
 fn table_max_scroll(inner_width: f32, content_width: f32) -> f32 {
-    let max = (content_width - inner_width).max(0.0);
-    if max <= 1.0 { 0.0 } else { max }
+    (content_width - inner_width).max(0.0)
+}
+
+/// Scrolls the table viewport horizontally by a logical delta, carrying the
+/// sub-pixel part between events so small touchpad deltas accumulate instead
+/// of being rounded away one by one.
+fn table_scroll_by(viewport: NodeRef, rest: &Cell<f32>, dx: f32) {
+    let Some(id) = viewport.get() else {
+        return;
+    };
+    let Some((current, max)) = anti_webui::core::tree::with_doc(|document| {
+        let node = document.get(id)?;
+        let pad = node.padding_abs();
+        Some((
+            document.scale.to_logical(node.scroll.x as f32),
+            document
+                .scale
+                .to_logical((node.content_size.width - pad.width).max(0) as f32),
+        ))
+    }) else {
+        return;
+    };
+    let wanted = (current + rest.get() + dx).clamp(0.0, max);
+    viewport.scroll_to(wanted, viewport.scroll_offset().y);
+    let actual = viewport.scroll_offset().x;
+    rest.set(if wanted <= 0.0 || wanted >= max {
+        0.0
+    } else {
+        wanted - actual
+    });
 }
 
 /// Reads the table viewport's laid-out content and inner width and keeps the
@@ -8373,16 +8413,20 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
     let move_viewport = state.viewport;
     let up_state = state.clone();
     let bar_state = state.clone();
+    let hover_state = state.clone();
+    let scroll_viewport = state.viewport;
+    let scroll_state = state.clone();
     let thumb_state = state;
     div()
         .relative()
         .w_full()
-        .h(TABLE_SCROLLBAR_HEIGHT)
+        .h(TABLE_SCROLLBAR_HIT_HEIGHT)
         .flex_none()
-        .mt(6.0_f32)
-        .rounded(4.0_f32)
-        .bg(HAIRLINE)
+        .mt(TABLE_SCROLLBAR_MARGIN)
+        .rounded(2.0_f32)
+        .bg(Color::TRANSPARENT)
         .cursor(CursorIcon::Pointer)
+        .on_hover(move |inside| hover_state.scrollbar_hover.set(inside))
         .dyn_style(move |mut style| {
             let inner_width = bar_state.inner_width.get();
             let content_width = bar_state.content_width.get();
@@ -8394,6 +8438,19 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
             });
             style
         })
+        .on_scroll(move |event| {
+            let horizontal = if event.modifiers.shift && event.delta_x == 0.0 {
+                event.delta_y
+            } else {
+                event.delta_x
+            };
+            if horizontal == 0.0 {
+                return;
+            }
+            let dx = window_scale().to_logical(horizontal);
+            table_scroll_by(scroll_viewport, &scroll_state.bar_scroll_rest, dx);
+            event.stop_propagation();
+        })
         .on_pointer_down(move |event| {
             event.prevent_default();
             event.stop_propagation();
@@ -8401,10 +8458,11 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
             if event.button != Some(PointerButton::Primary) {
                 return;
             }
+            down_state.bar_scroll_rest.set(0.0);
             let inner_width = down_state.inner_width.get_untracked();
             let content_width = down_state.content_width.get_untracked();
             let max_scroll = table_max_scroll(inner_width, content_width);
-            let track = event.rect.width as f32;
+            let track = window_scale().to_logical(event.rect.width as f32);
             if max_scroll <= 0.0 || track <= 0.0 {
                 return;
             }
@@ -8426,13 +8484,14 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
             event.prevent_default();
             event.stop_propagation();
             event.prevent_drag();
-            let Some(grab) = move_state.scrollbar_drag.get() else {
+            let Some(grab) = move_state.scrollbar_drag.get_untracked() else {
                 return;
             };
+            move_state.bar_scroll_rest.set(0.0);
             let inner_width = move_state.inner_width.get_untracked();
             let content_width = move_state.content_width.get_untracked();
             let max_scroll = table_max_scroll(inner_width, content_width);
-            let track = event.rect.width as f32;
+            let track = window_scale().to_logical(event.rect.width as f32);
             if max_scroll <= 0.0 || track <= 0.0 {
                 return;
             }
@@ -8450,10 +8509,11 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
         .child(
             div()
                 .absolute()
-                .top(0.0_f32)
+                .top((TABLE_SCROLLBAR_HIT_HEIGHT - TABLE_SCROLLBAR_HEIGHT) * 0.5)
+                .left(0.0_f32)
                 .h(TABLE_SCROLLBAR_HEIGHT)
-                .rounded(4.0_f32)
-                .bg(CONTROL_BORDER)
+                .rounded(2.0_f32)
+                .bg(HAIRLINE_STRONG)
                 .pointer_events_none()
                 .dyn_style(move |mut style| {
                     let inner_width = thumb_state.inner_width.get();
@@ -8467,7 +8527,16 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
                     } else {
                         0.0
                     };
-                    style.inset_left = Some(Length::Px(left));
+                    let color = if thumb_state.scrollbar_hover.get()
+                        || thumb_state.scrollbar_drag.get().is_some()
+                        || thumb_state.focused.get()
+                    {
+                        CONTROL_BORDER
+                    } else {
+                        HAIRLINE_STRONG
+                    };
+                    style.background = Some(color);
+                    style.translate_x = Some(left);
                     style.width = Some(Length::Px(thumb_width));
                     style
                 }),
@@ -8795,6 +8864,7 @@ fn cell_field(
                 field_focus.focused(key, reference);
                 focused.set(true);
                 focus_ctx.state.active.set(Some(position));
+                focus_ctx.state.focused.set(true);
                 // A focus event from a node replaced by a rebuild still names
                 // this cell's stable NodeRef; move focus to its replacement.
                 if let Some(id) = reference.get() {
@@ -8807,6 +8877,7 @@ fn cell_field(
                 after_layout(move || reference.scroll_into_view());
             } else {
                 focused.set(false);
+                focus_ctx.state.focused.set(focus_ctx.state.cell_focused());
                 let inside = focus_is_inside(focus_ctx.state.root);
                 let to_toolbar = inside && !focus_ctx.state.cell_focused();
                 if !to_toolbar {
@@ -8881,14 +8952,269 @@ mod tests {
     use anti_webui::core::tree::{NodeId, NodeKind, with_doc};
 
     fn mount(proof: Proof) -> Ui {
+        mount_at_scale(proof, Scale(100))
+    }
+
+    fn mount_at_scale(proof: Proof, scale: Scale) -> Ui {
         let mut ui = Ui::new(move || proof_layout(proof.clone()));
         ui.handle_event(WindowEvent::Resized {
             size: SizeI::new(1280, 900),
-            scale: Scale(100),
+            scale,
         });
         ui.handle_event(WindowEvent::Focused(true));
         ui.update();
         ui
+    }
+
+    #[test]
+    fn table_horizontal_scroll_returns_to_left_at_every_scale() {
+        let long = "長い列のテキスト".repeat(30);
+        let source = format!(
+            "| A | B | C | D | E |\n| :--- | :--- | :--- | :--- | :--- |\n| {long} | {long} | {long} | {long} | {long} |\n"
+        );
+        // A long page makes the table a nested scroller, whose children are
+        // positioned by the scroll offset instead of a layer origin.
+        let filler = (0..60)
+            .map(|i| format!("段落{i}の本文"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let source = format!("{source}\n{filler}\n");
+        for scale in [Scale(120), Scale(100), Scale(150), Scale(144), Scale(96)] {
+            let proof = Proof::new();
+            proof.source.set(source.clone());
+            let mut ui = mount_at_scale(proof.clone(), scale);
+            ui.update();
+            let (scroll_node, track, max_scroll) = with_doc(|d| {
+                let (id, node) = d
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| {
+                        node.computed.overflow_x == Overflow::Scroll
+                            && !matches!(node.kind, NodeKind::Edit(_))
+                            && node.content_size.width > node.padding_abs().width
+                    })
+                    .expect("horizontal table scroller");
+                let (track, _) = table_scrollbar_nodes(d).expect("custom scrollbar");
+                (
+                    id,
+                    track,
+                    node.content_size.width - node.padding_abs().width,
+                )
+            });
+            assert!(max_scroll > 0, "scale {scale:?} overflows");
+            let pad_rect = with_doc(|d| {
+                let node = &d.nodes[scroll_node];
+                d.rect_to_window(node, node.padding_abs())
+            });
+            let table_center = PointF::new(
+                pad_rect.x as f32 + pad_rect.width as f32 * 0.5,
+                pad_rect.y as f32 + pad_rect.height as f32 * 0.5,
+            );
+            let track_rect = with_doc(|d| d.window_rect(track).expect("track"));
+            let bar_point = PointF::new(
+                track_rect.x as f32 + track_rect.width as f32 * 0.5,
+                track_rect.y as f32 + track_rect.height as f32 * 0.5,
+            );
+
+            let assert_geometry = |ui: &mut Ui, label: &str| {
+                ui.update();
+                with_doc(|d| {
+                    let node = &d.nodes[scroll_node];
+                    let pad = d.rect_to_window(node, node.padding_abs());
+                    let field = proof.cells.borrow()[0].get().expect("first cell");
+                    let rect = d.window_rect(field).expect("cell laid out");
+                    assert_eq!(
+                        rect.x,
+                        pad.x - node.scroll.x,
+                        "{label} at scale {scale:?}: painted cell follows the native scroll"
+                    );
+                    let padding = d.nodes[field].resolved.padding.left;
+                    assert_eq!(
+                        padding,
+                        d.scale.px(12.0),
+                        "{label} at scale {scale:?}: cell padding is converted once"
+                    );
+                    let content = d.rect_to_window(&d.nodes[field], d.nodes[field].content_abs());
+                    if node.scroll.x == 0 {
+                        assert_eq!(
+                            content.x,
+                            pad.x + padding,
+                            "{label} at scale {scale:?}: the first cell's text starts at the viewport edge plus its padding"
+                        );
+                    }
+                });
+            };
+            let assert_left = |ui: &mut Ui, label: &str| {
+                // Let `on_scrolled` mirror the native offset into the thumb.
+                ui.update();
+                assert_geometry(ui, label);
+                with_doc(|d| {
+                    let node = &d.nodes[scroll_node];
+                    assert_eq!(
+                        node.scroll.x, 0,
+                        "{label} at scale {scale:?}: native scroll is zero"
+                    );
+                    let (_, thumb) = table_scrollbar_nodes(d).expect("custom scrollbar");
+                    let thumb_left = d.nodes[thumb].computed.translate_x;
+                    assert!(
+                        thumb_left.abs() < 0.01,
+                        "{label} at scale {scale:?}: the thumb is at the left edge, got {thumb_left}"
+                    );
+                });
+            };
+            let scroll_event =
+                |ui: &mut Ui, position: PointF, dx: f32, source: ScrollSource, time: u32| {
+                    ui.handle_event(WindowEvent::Scroll {
+                        position,
+                        delta_x: dx,
+                        delta_y: 0.0,
+                        modifiers: Modifiers::default(),
+                        source,
+                        phase: ScrollPhase::Single,
+                        time,
+                    });
+                    ui.update();
+                };
+
+            // Wheel over the table content, right then left.
+            scroll_event(&mut ui, table_center, 100_000.0, ScrollSource::Wheel, 0);
+            assert!(
+                with_doc(|d| d.nodes[scroll_node].scroll.x) > 0,
+                "wheel right at scale {scale:?}"
+            );
+            assert_geometry(&mut ui, "wheel right");
+            scroll_event(&mut ui, table_center, -100_000.0, ScrollSource::Wheel, 1);
+            assert_left(&mut ui, "wheel left");
+
+            // Wheel over the custom bar, right then left.
+            scroll_event(&mut ui, bar_point, 100_000.0, ScrollSource::Wheel, 2);
+            assert!(
+                with_doc(|d| d.nodes[scroll_node].scroll.x) > 0,
+                "bar wheel right at scale {scale:?}"
+            );
+            assert_geometry(&mut ui, "bar wheel right");
+            scroll_event(&mut ui, bar_point, -100_000.0, ScrollSource::Wheel, 3);
+            assert_left(&mut ui, "bar wheel left");
+
+            // Small fractional touchpad deltas over the bar accumulate and
+            // still reach the left edge instead of rounding each event away.
+            for step in 0..10 {
+                scroll_event(&mut ui, bar_point, 0.4, ScrollSource::Touchpad, 10 + step);
+            }
+            assert!(
+                with_doc(|d| d.nodes[scroll_node].scroll.x) > 0,
+                "fractional bar scroll right accumulates at scale {scale:?}"
+            );
+            assert_geometry(&mut ui, "fractional bar right");
+            for step in 0..200 {
+                scroll_event(&mut ui, bar_point, -0.4, ScrollSource::Touchpad, 100 + step);
+            }
+            assert_left(&mut ui, "fractional bar left");
+
+            // Drag the thumb to the right, then back to the left edge.
+            let drag = |ui: &mut Ui, from: PointF, to: PointF, time: u32| {
+                press(ui, from, time);
+                ui.handle_event(WindowEvent::PointerMoved {
+                    position: to,
+                    modifiers: Modifiers::default(),
+                });
+                release(ui, to, time + 5);
+                ui.update();
+            };
+            let (track_rect, thumb_rect) = with_doc(|d| {
+                let (_, thumb) = table_scrollbar_nodes(d).expect("custom scrollbar");
+                (
+                    d.window_rect(track).expect("track"),
+                    d.window_rect(thumb).expect("thumb"),
+                )
+            });
+            let y = track_rect.y as f32 + track_rect.height as f32 * 0.5;
+            let thumb_center = PointF::new(thumb_rect.x as f32 + thumb_rect.width as f32 * 0.5, y);
+            drag(
+                &mut ui,
+                thumb_center,
+                PointF::new(track_rect.right() as f32 - 1.0, y),
+                400,
+            );
+            assert!(
+                with_doc(|d| d.nodes[scroll_node].scroll.x) > 0,
+                "thumb drag right at scale {scale:?}"
+            );
+            assert_geometry(&mut ui, "thumb drag right");
+            let thumb_rect = with_doc(|d| {
+                let (_, thumb) = table_scrollbar_nodes(d).expect("custom scrollbar");
+                d.window_rect(thumb).expect("thumb")
+            });
+            let thumb_center = PointF::new(thumb_rect.x as f32 + thumb_rect.width as f32 * 0.5, y);
+            drag(
+                &mut ui,
+                thumb_center,
+                PointF::new(track_rect.x as f32, y),
+                410,
+            );
+            assert_left(&mut ui, "thumb drag left");
+
+            // Focusing a far cell scrolls the table right; moving focus back
+            // to the first cell must restore the exact left edge.
+            let start = cell_center(&proof, 5);
+            click(&mut ui, start, 500);
+            assert_eq!(
+                focused_cell(&proof),
+                Some(5),
+                "clicking a visible cell focuses it at scale {scale:?}"
+            );
+            for column in 0..4 {
+                let index = 5 + column;
+                let end = cell_text(&proof, index).len();
+                set_cell_caret(&proof, index, end, end);
+                ui.update();
+                named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+                assert_eq!(
+                    focused_cell(&proof),
+                    Some(index + 1),
+                    "right moves between cells at scale {scale:?}"
+                );
+            }
+            assert!(
+                with_doc(|d| d.nodes[scroll_node].scroll.x) > 0,
+                "focus right cell scrolls at scale {scale:?}"
+            );
+            assert_geometry(&mut ui, "focus right cell");
+            for index in (1..=9).rev() {
+                set_cell_caret(&proof, index, 0, 0);
+                ui.update();
+                named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+            }
+            assert_left(&mut ui, "focus back to the first cell");
+
+            // Scrolling left by wheel while a cell stays focused also
+            // returns the table to the exact left edge.
+            scroll_event(&mut ui, table_center, 100_000.0, ScrollSource::Wheel, 600);
+            assert!(
+                with_doc(|d| d.nodes[scroll_node].scroll.x) > 0,
+                "wheel right with a focused cell at scale {scale:?}"
+            );
+            scroll_event(&mut ui, table_center, -100_000.0, ScrollSource::Wheel, 601);
+            assert_left(&mut ui, "wheel left with a focused cell");
+        }
+    }
+
+    fn table_scrollbar_nodes(
+        document: &anti_webui::core::tree::Document,
+    ) -> Option<(NodeId, NodeId)> {
+        let track_height = document.scale.px_min1(TABLE_SCROLLBAR_HIT_HEIGHT);
+        let thumb_height = document.scale.px_min1(TABLE_SCROLLBAR_HEIGHT);
+        document.nodes.iter().find_map(|(track, node)| {
+            if !node.visible || node.rect.width <= 100 || node.rect.height != track_height {
+                return None;
+            }
+            let thumb = node.children.iter().copied().find(|&child| {
+                let thumb = &document.nodes[child];
+                thumb.rect.height == thumb_height
+                    && matches!(thumb.computed.background, HAIRLINE_STRONG | CONTROL_BORDER)
+            })?;
+            Some((track, thumb))
+        })
     }
 
     /// Mounts only the body editor with the in-place page-embed geometry, so
@@ -9999,34 +10325,9 @@ mod tests {
         });
         ui.update();
         let track = with_doc(|d| {
-            let found = d
-                .nodes
-                .iter()
-                .find(|(_, node)| {
-                    node.visible
-                        && node.computed.background == HAIRLINE
-                        && node.rect.width > 100
-                        && node.rect.height >= 6
-                        && node.rect.height <= 12
-                })
-                .map(|(id, _)| d.window_rect(id).expect("scrollbar track laid out"));
-            found.unwrap_or_else(|| {
-                let candidates = d
-                    .nodes
-                    .iter()
-                    .filter(|(_, node)| node.visible && node.rect.height <= 16)
-                    .map(|(id, node)| {
-                        format!(
-                            "{id:?} h={} w={} bg={:?} rect={:?}",
-                            node.rect.height,
-                            node.rect.width,
-                            node.computed.background,
-                            d.window_rect(id)
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                panic!("custom table scrollbar: {candidates:?}")
-            })
+            table_scrollbar_nodes(d)
+                .map(|(track, _)| d.window_rect(track).expect("scrollbar track laid out"))
+                .expect("custom table scrollbar")
         });
         let y = track.y as f32 + track.height as f32 * 0.5;
 
@@ -10042,25 +10343,9 @@ mod tests {
             );
         });
         let thumb = with_doc(|d| {
-            let bar = d
-                .nodes
-                .iter()
-                .find(|(_, node)| {
-                    node.visible
-                        && node.computed.background == HAIRLINE
-                        && node.rect.width > 100
-                        && node.rect.height >= 6
-                        && node.rect.height <= 12
-                })
-                .map(|(id, _)| id)
-                .expect("scrollbar track");
-            let thumb = d.nodes[bar]
-                .children
-                .iter()
-                .copied()
-                .find(|&child| d.nodes[child].computed.background == CONTROL_BORDER)
-                .expect("scrollbar thumb");
-            d.window_rect(thumb).expect("thumb laid out")
+            table_scrollbar_nodes(d)
+                .and_then(|(_, thumb)| d.window_rect(thumb))
+                .expect("scrollbar thumb laid out")
         });
         assert!(
             (thumb.right() as f32 - track.right() as f32).abs() <= 2.0,
@@ -10079,25 +10364,9 @@ mod tests {
         });
         ui.update();
         let thumb = with_doc(|d| {
-            let bar = d
-                .nodes
-                .iter()
-                .find(|(_, node)| {
-                    node.visible
-                        && node.computed.background == HAIRLINE
-                        && node.rect.width > 100
-                        && node.rect.height >= 6
-                        && node.rect.height <= 12
-                })
-                .map(|(id, _)| id)
-                .expect("scrollbar track");
-            let thumb = d.nodes[bar]
-                .children
-                .iter()
-                .copied()
-                .find(|&child| d.nodes[child].computed.background == CONTROL_BORDER)
-                .expect("scrollbar thumb");
-            d.window_rect(thumb).expect("thumb laid out")
+            table_scrollbar_nodes(d)
+                .and_then(|(_, thumb)| d.window_rect(thumb))
+                .expect("scrollbar thumb laid out")
         });
         let thumb_center = thumb.x as f32 + thumb.width as f32 * 0.5;
         let start = PointF::new(thumb_center, y);
@@ -10115,6 +10384,407 @@ mod tests {
                 "dragging the thumb reaches the far right edge"
             );
         });
+    }
+
+    #[test]
+    fn bar_visible_table_scroll_does_not_layout_or_rebuild() {
+        let long = "長い列のテキスト".repeat(30);
+        let source = format!(
+            "| A | B | C | D | E |\n| :--- | :--- | :--- | :--- | :--- |\n| {long} | {long} | {long} | {long} | {long} |\n"
+        );
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        ui.update();
+        let (scroll_node, track, thumb, root) = with_doc(|d| {
+            let scroll_node = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.computed.overflow_x == Overflow::Scroll
+                        && !matches!(node.kind, NodeKind::Edit(_))
+                        && node.content_size.width > node.padding_abs().width
+                })
+                .map(|(id, _)| id)
+                .expect("horizontal table scroller");
+            let (track, thumb) =
+                table_scrollbar_nodes(d).expect("custom scrollbar track and thumb");
+            (scroll_node, track, thumb, d.root.expect("root"))
+        });
+        let cells_before: Vec<_> = proof
+            .cells
+            .borrow()
+            .iter()
+            .filter_map(|reference| reference.get())
+            .collect();
+        let center = cell_center(&proof, 0);
+
+        // A layout pass would lay the track out again and replace this
+        // deliberately impossible content size with the real one. The root is
+        // included so a page-wide invalidation cannot slip past the check.
+        let sentinel = SizeI::new(12345, 12345);
+        with_doc(|d| {
+            d.nodes[track].content_size = sentinel;
+            d.nodes[root].content_size = sentinel;
+        });
+
+        let mut previous_x = with_doc(|d| d.nodes[scroll_node].scroll.x);
+        let mut time = 0;
+        for i in 0..8 {
+            ui.handle_event(WindowEvent::Scroll {
+                position: center,
+                delta_x: 40.0,
+                delta_y: 0.0,
+                modifiers: Modifiers::default(),
+                source: ScrollSource::Touchpad,
+                phase: if i == 0 {
+                    ScrollPhase::Began
+                } else {
+                    ScrollPhase::Moved
+                },
+                time,
+            });
+            time += 8;
+            ui.update();
+            let (x, measured) = with_doc(|d| {
+                (
+                    d.nodes[scroll_node].scroll.x,
+                    (d.nodes[track].content_size, d.nodes[root].content_size),
+                )
+            });
+            assert!(
+                x > previous_x,
+                "the horizontal scroll advances the table: {previous_x} -> {x}"
+            );
+            assert_eq!(
+                measured,
+                (sentinel, sentinel),
+                "scrolling the bar-visible table must not run a layout pass"
+            );
+            previous_x = x;
+        }
+        let cells_after: Vec<_> = proof
+            .cells
+            .borrow()
+            .iter()
+            .filter_map(|reference| reference.get())
+            .collect();
+        assert_eq!(
+            cells_after, cells_before,
+            "scrolling must not rebuild the table nodes"
+        );
+
+        with_doc(|d| {
+            let inner = d
+                .scale
+                .to_logical(d.nodes[scroll_node].padding_abs().width as f32);
+            let content = d
+                .scale
+                .to_logical(d.nodes[scroll_node].content_size.width as f32);
+            let max_scroll = table_max_scroll(inner, content);
+            let scroll = d.scale.to_logical(d.nodes[scroll_node].scroll.x as f32);
+            let track_width = d.scale.to_logical(d.nodes[track].rect.width as f32);
+            let thumb_width = table_thumb_width(track_width, inner, content);
+            let expected = if max_scroll > 0.0 {
+                (track_width - thumb_width).max(0.0) * (scroll / max_scroll)
+            } else {
+                0.0
+            };
+            let actual = d.nodes[thumb].computed.translate_x;
+            assert!(
+                (actual - expected).abs() < 0.1,
+                "the thumb's translate_x is the logical scrollbar position: {actual} vs {expected}"
+            );
+            let thumb_rect = d.window_rect(thumb).expect("thumb laid out");
+            let track_rect = d.window_rect(track).expect("track laid out");
+            let painted_left = d.scale.to_logical((thumb_rect.x - track_rect.x) as f32);
+            assert!(
+                (painted_left - expected).abs() <= 1.0,
+                "the translated thumb paints at the expected logical position: {painted_left} vs {expected}"
+            );
+        });
+
+        // Repeat with a focused cell: the scroll must still be layout-free.
+        ui.handle_event(WindowEvent::Scroll {
+            position: center,
+            delta_x: -100_000.0,
+            delta_y: 0.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Wheel,
+            phase: ScrollPhase::Single,
+            time,
+        });
+        ui.update();
+        click(&mut ui, center, time + 10);
+        assert_eq!(focused_cell(&proof), Some(0));
+        with_doc(|d| {
+            d.nodes[track].content_size = sentinel;
+            d.nodes[root].content_size = sentinel;
+        });
+        previous_x = with_doc(|d| d.nodes[scroll_node].scroll.x);
+        time += 20;
+        for i in 0..6 {
+            ui.handle_event(WindowEvent::Scroll {
+                position: center,
+                delta_x: 40.0,
+                delta_y: 0.0,
+                modifiers: Modifiers::default(),
+                source: ScrollSource::Touchpad,
+                phase: if i == 0 {
+                    ScrollPhase::Began
+                } else {
+                    ScrollPhase::Moved
+                },
+                time,
+            });
+            time += 8;
+            ui.update();
+            let (x, measured) = with_doc(|d| {
+                (
+                    d.nodes[scroll_node].scroll.x,
+                    (d.nodes[track].content_size, d.nodes[root].content_size),
+                )
+            });
+            assert!(
+                x > previous_x,
+                "a focused cell still scrolls horizontally: {previous_x} -> {x}"
+            );
+            assert_eq!(
+                measured,
+                (sentinel, sentinel),
+                "a focused cell must not make horizontal scrolling layout"
+            );
+            previous_x = x;
+        }
+    }
+
+    #[test]
+    fn table_scrollbar_visual_thumb_and_color_states_are_paint_only() {
+        let long = "長い列のテキスト".repeat(30);
+        let source = format!(
+            "| A | B | C | D | E |\n| :--- | :--- | :--- | :--- | :--- |\n| {long} | {long} | {long} | {long} | {long} |\n"
+        );
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        ui.update();
+
+        let (track, thumb, root, track_rect, thumb_rect) = with_doc(|d| {
+            let (track, thumb) =
+                table_scrollbar_nodes(d).expect("custom scrollbar track and thumb");
+            (
+                track,
+                thumb,
+                d.root.expect("root"),
+                d.window_rect(track).expect("track laid out"),
+                d.window_rect(thumb).expect("thumb laid out"),
+            )
+        });
+        let (track_height, thumb_height) = with_doc(|d| {
+            (
+                d.scale.to_logical(track_rect.height as f32),
+                d.scale.to_logical(thumb_rect.height as f32),
+            )
+        });
+        assert!(
+            (track_height - TABLE_SCROLLBAR_HIT_HEIGHT).abs() < 0.8,
+            "the hit area is about 12px tall: {track_height}"
+        );
+        assert!(
+            (thumb_height - TABLE_SCROLLBAR_HEIGHT).abs() < 0.8,
+            "the visible thumb is 4px tall: {thumb_height}"
+        );
+        with_doc(|d| {
+            assert_eq!(d.nodes[track].computed.background, Color::TRANSPARENT);
+            assert_eq!(d.nodes[thumb].computed.background, HAIRLINE_STRONG);
+        });
+
+        let sentinel = SizeI::new(23456, 23456);
+        let arm = |track: NodeId, root: NodeId| {
+            with_doc(|d| {
+                d.nodes[track].content_size = sentinel;
+                d.nodes[root].content_size = sentinel;
+            });
+        };
+        let measured = |track: NodeId, root: NodeId| {
+            with_doc(|d| (d.nodes[track].content_size, d.nodes[root].content_size))
+        };
+        let thumb_color = || with_doc(|d| d.nodes[thumb].computed.background);
+
+        arm(track, root);
+        hover_at(
+            &mut ui,
+            PointF::new(
+                track_rect.x as f32 + track_rect.width as f32 / 2.0,
+                track_rect.y as f32 + track_rect.height as f32 / 2.0,
+            ),
+        );
+        assert_eq!(thumb_color(), CONTROL_BORDER);
+        assert_eq!(measured(track, root), (sentinel, sentinel));
+        hover_at(&mut ui, PointF::new(2.0, 2.0));
+        assert_eq!(thumb_color(), HAIRLINE_STRONG);
+        assert_eq!(measured(track, root), (sentinel, sentinel));
+
+        arm(track, root);
+        press(
+            &mut ui,
+            PointF::new(
+                thumb_rect.x as f32 + thumb_rect.width as f32 / 2.0,
+                thumb_rect.y as f32 + thumb_rect.height as f32 / 2.0,
+            ),
+            100,
+        );
+        ui.update();
+        assert_eq!(thumb_color(), CONTROL_BORDER);
+        assert_eq!(measured(track, root), (sentinel, sentinel));
+        release(
+            &mut ui,
+            PointF::new(
+                thumb_rect.x as f32 + thumb_rect.width as f32 / 2.0,
+                thumb_rect.y as f32 + thumb_rect.height as f32 / 2.0,
+            ),
+            110,
+        );
+        ui.update();
+        hover_at(&mut ui, PointF::new(2.0, 2.0));
+        assert_eq!(thumb_color(), HAIRLINE_STRONG);
+        assert_eq!(measured(track, root), (sentinel, sentinel));
+
+        click(&mut ui, cell_center(&proof, 0), 200);
+        hover_at(&mut ui, PointF::new(2.0, 2.0));
+        assert_eq!(
+            thumb_color(),
+            CONTROL_BORDER,
+            "a focused table cell keeps the thumb on control-border"
+        );
+        proof.host.focus();
+        ui.update();
+        assert_eq!(
+            thumb_color(),
+            HAIRLINE_STRONG,
+            "leaving the table restores the resting thumb color"
+        );
+    }
+
+    #[test]
+    fn scrollbar_wheel_scrolls_horizontally_and_passes_vertical_scroll_through() {
+        let long = "長い列のテキスト".repeat(30);
+        let filler = (0..80)
+            .map(|i| format!("段落{i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let source = format!(
+            "| A | B | C | D | E |\n| :--- | :--- | :--- | :--- | :--- |\n| {long} | {long} | {long} | {long} | {long} |\n\n{filler}"
+        );
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        ui.update();
+        let (scroll_node, track, page_scroll) = with_doc(|d| {
+            let scroll_node = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.computed.overflow_x == Overflow::Scroll
+                        && !matches!(node.kind, NodeKind::Edit(_))
+                        && node.content_size.width > node.padding_abs().width
+                })
+                .map(|(id, _)| id)
+                .expect("horizontal table scroller");
+            let (track, _) = table_scrollbar_nodes(d).expect("custom scrollbar track");
+            let page_scroll = {
+                let mut current = d.nodes[scroll_node].parent;
+                loop {
+                    let id = current.expect("page vertical scroller");
+                    if d.nodes[id].computed.overflow_y == Overflow::Scroll {
+                        break id;
+                    }
+                    current = d.nodes[id].parent;
+                }
+            };
+            (scroll_node, track, page_scroll)
+        });
+        let (track_rect, page_can_scroll) = with_doc(|d| {
+            let track = d.window_rect(track).expect("track laid out");
+            let page = &d.nodes[page_scroll];
+            (track, page.content_size.height > page.padding_abs().height)
+        });
+        assert!(page_can_scroll, "the long page can scroll vertically");
+        let track_center = PointF::new(
+            track_rect.x as f32 + track_rect.width as f32 * 0.5,
+            track_rect.y as f32 + track_rect.height as f32 * 0.5,
+        );
+
+        let before = with_doc(|d| (d.nodes[scroll_node].scroll.x, d.nodes[page_scroll].scroll.y));
+        ui.handle_event(WindowEvent::Scroll {
+            position: track_center,
+            delta_x: 30.0,
+            delta_y: 0.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Touchpad,
+            phase: ScrollPhase::Single,
+            time: 0,
+        });
+        ui.update();
+        let after_horizontal =
+            with_doc(|d| (d.nodes[scroll_node].scroll.x, d.nodes[page_scroll].scroll.y));
+        assert_eq!(
+            after_horizontal.0 - before.0,
+            with_doc(|d| d.scale.px(d.scale.to_logical(30.0))),
+            "a horizontal scroll over the bar is converted from physical to logical pixels and advances the table once"
+        );
+        assert_eq!(
+            after_horizontal.1, before.1,
+            "a horizontal scroll over the bar does not scroll the page vertically"
+        );
+
+        ui.handle_event(WindowEvent::Scroll {
+            position: track_center,
+            delta_x: 0.0,
+            delta_y: 1.0,
+            modifiers: Modifiers::default().with_shift(),
+            source: ScrollSource::Wheel,
+            phase: ScrollPhase::Single,
+            time: 10,
+        });
+        ui.update();
+        let after_shift =
+            with_doc(|d| (d.nodes[scroll_node].scroll.x, d.nodes[page_scroll].scroll.y));
+        let expected_shift = with_doc(|d| {
+            let physical =
+                anti_webui::core::settings::settings().scroll.wheel_step * d.scale.as_f64() as f32;
+            d.scale.px(d.scale.to_logical(physical))
+        });
+        assert_eq!(
+            after_shift.0 - after_horizontal.0,
+            expected_shift,
+            "Shift+vertical wheel over the bar reaches the table once"
+        );
+        assert_eq!(
+            after_shift.1, before.1,
+            "Shift+vertical wheel is consumed as horizontal scrolling"
+        );
+
+        ui.handle_event(WindowEvent::Scroll {
+            position: track_center,
+            delta_x: 0.0,
+            delta_y: 30.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Touchpad,
+            phase: ScrollPhase::Single,
+            time: 20,
+        });
+        ui.update();
+        let after_vertical =
+            with_doc(|d| (d.nodes[scroll_node].scroll.x, d.nodes[page_scroll].scroll.y));
+        assert_eq!(
+            after_vertical.0, after_shift.0,
+            "a plain vertical scroll over the bar does not move the table horizontally"
+        );
+        assert!(
+            after_vertical.1 > after_shift.1,
+            "a plain vertical scroll over the bar passes through to the page"
+        );
     }
 
     #[test]
@@ -10198,13 +10868,7 @@ mod tests {
                 "the narrow table fits its viewport"
             );
             assert!(
-                !d.nodes.iter().any(|(_, node)| {
-                    node.visible
-                        && node.computed.background == HAIRLINE
-                        && node.rect.width > 100
-                        && node.rect.height >= 6
-                        && node.rect.height <= 12
-                }),
+                table_scrollbar_nodes(d).is_none(),
                 "no scrollbar is shown when the columns fit"
             );
         });
@@ -10306,13 +10970,7 @@ mod tests {
             );
             assert!(scroller.content_size.width <= pad.width + 1);
             assert!(
-                !d.nodes.iter().any(|(_, node)| {
-                    node.visible
-                        && node.computed.background == HAIRLINE
-                        && node.rect.width > 100
-                        && node.rect.height >= 6
-                        && node.rect.height <= 12
-                }),
+                table_scrollbar_nodes(d).is_none(),
                 "a fitting table shows no scrollbar"
             );
         });
@@ -10341,24 +10999,7 @@ mod tests {
                 })
                 .expect("horizontal table scroller");
             let max_scroll = node.content_size.width - node.padding_abs().width;
-            let track = d
-                .nodes
-                .iter()
-                .find(|(_, node)| {
-                    node.visible
-                        && node.computed.background == HAIRLINE
-                        && node.rect.width > 100
-                        && node.rect.height >= 6
-                        && node.rect.height <= 12
-                })
-                .map(|(id, _)| id)
-                .expect("scrollbar track");
-            let thumb = d.nodes[track]
-                .children
-                .iter()
-                .copied()
-                .find(|&child| d.nodes[child].computed.background == CONTROL_BORDER)
-                .expect("scrollbar thumb");
+            let (track, thumb) = table_scrollbar_nodes(d).expect("scrollbar track and thumb");
             (scroll_id, max_scroll, track, thumb)
         });
         assert!(
@@ -10432,24 +11073,7 @@ mod tests {
         let before_selection = selection(&proof);
         let before_doc_selection = with_doc(|d| d.state.selection);
         let (track, thumb) = with_doc(|d| {
-            let bar = d
-                .nodes
-                .iter()
-                .find(|(_, node)| {
-                    node.visible
-                        && node.computed.background == HAIRLINE
-                        && node.rect.width > 100
-                        && node.rect.height >= 6
-                        && node.rect.height <= 12
-                })
-                .map(|(id, _)| id)
-                .expect("scrollbar track");
-            let thumb = d.nodes[bar]
-                .children
-                .iter()
-                .copied()
-                .find(|&child| d.nodes[child].computed.background == CONTROL_BORDER)
-                .expect("scrollbar thumb");
+            let (bar, thumb) = table_scrollbar_nodes(d).expect("scrollbar track and thumb");
             (
                 d.window_rect(bar).expect("track laid out"),
                 d.window_rect(thumb).expect("thumb laid out"),
