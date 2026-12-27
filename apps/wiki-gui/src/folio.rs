@@ -32925,6 +32925,47 @@ mod tests {
     }
 
     #[test]
+    fn link_completion_ctrl_e_cancels_without_committing() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "start"),
+            ("p2", "Alpha", "alpha body"),
+            ("p3", "Alpine", "alpine body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        focus_body_end(&mut ui, &state, "p1");
+        type_text(&mut ui, "[[Al");
+        assert!(state.completion.open.get_untracked().is_some());
+        // Select a non-default candidate first so a wrong commit is visible.
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(state.completion.open.get_untracked().unwrap().selected, 1);
+
+        shortcut(&mut ui, "e");
+        assert!(
+            state.completion.open.get_untracked().is_none(),
+            "Ctrl+E closes the completion popup"
+        );
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "start[[Al]]",
+            "Ctrl+E cancels without accepting the selected candidate"
+        );
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "Ctrl+E returns focus to the editor like Escape"
+        );
+
+        // Without an open popup Ctrl+E keeps its normal behavior and does not
+        // reopen completion or edit the document.
+        shortcut(&mut ui, "e");
+        assert!(state.completion.open.get_untracked().is_none());
+        assert_eq!(buffer.text.get_untracked(), "start[[Al]]");
+        assert_eq!(focused_node(), buffer.host.get());
+    }
+
+    #[test]
     fn link_completion_exact_match_has_no_create_row_and_scrolls_twenty() {
         let mut pages: Vec<(String, String, String)> = (0..12)
             .map(|i| (format!("p{i}"), format!("Page{i:02}"), format!("body {i}")))

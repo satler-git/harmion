@@ -32,9 +32,9 @@ use crate::syntax;
 use crate::ui::icon;
 use anti_webui::prelude::*;
 use harmion_wiki_core::{
-    BlockKind, CodeBlock, ColumnPosition, CompletionPart, CompletionTrigger, Embed, FenceSpec,
-    GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, KeyInput, LinkCompletionCandidate, LinkTarget,
-    ListMarker, RowPosition, TableBlock, TableCell, TableCellPos, completion_patch,
+    BlockKind, CodeBlock, ColumnPosition, CompletionPart, CompletionTrigger, Document, Embed,
+    FenceSpec, GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, KeyInput, LinkCompletionCandidate,
+    LinkTarget, ListMarker, RowPosition, TableBlock, TableCell, TableCellPos, completion_patch,
     completion_trigger_at, context_for, delete_table_column, delete_table_row, embed_removal_range,
     evaluate as evaluate_edit_rule, hidden_line_indices, indent_guides, inline_elements,
     inline_spans, insert_table_column, insert_table_row, is_rule_key, line_index_of,
@@ -950,6 +950,16 @@ fn completion_key(ui: &CompletionUi, on_create: &Rc<dyn Fn(&str)>, event: &Keybo
             true
         }
         Key::Named(NamedKey::Escape) => {
+            let editor = ui.open.get_untracked().map(|popup| popup.editor);
+            ui.close();
+            if let Some(editor) = editor {
+                editor.focus();
+            }
+            handle(event);
+            true
+        }
+        // Vim's `<C-e>` cancels the completion without accepting the selection.
+        key if event.modifiers.ctrl && !event.modifiers.alt && key.is_char('e') => {
             let editor = ui.open.get_untracked().map(|popup| popup.editor);
             ui.close();
             if let Some(editor) = editor {
@@ -2335,6 +2345,70 @@ fn apply_find_highlights(look: &mut LineLook, highlights: &[(Range<usize>, Color
     look.marks = result;
 }
 
+/// Lines that are a standalone Markdown thematic break (`---`, surrounding
+/// whitespace allowed) outside fenced blocks and the leading template
+/// frontmatter delimiters.
+fn horizontal_rule_lines(cx: &DecorateContext, document: Option<&Document>) -> BTreeSet<usize> {
+    let Some(document) = document else {
+        return BTreeSet::new();
+    };
+    let line_count = cx.line_count();
+    if line_count == 0 {
+        return BTreeSet::new();
+    }
+    let mut excluded = BTreeSet::new();
+    for block in &document.blocks {
+        if matches!(
+            block.kind,
+            BlockKind::Code(_) | BlockKind::Table(_) | BlockKind::Embed(_)
+        ) {
+            let first = block.start_line.saturating_sub(1);
+            let last = block
+                .end_line
+                .saturating_sub(1)
+                .min(line_count.saturating_sub(1));
+            excluded.extend(first..=last);
+        }
+    }
+    // Template frontmatter is delimited by `---` at the start of the body and
+    // the matching closing line. Those two delimiters stay source text.
+    if cx.text.starts_with("---\n") || cx.text.starts_with("---\r\n") {
+        for line in 1..line_count {
+            let range = cx.line(line);
+            let content = &cx.text[range.clone()];
+            let content = content.strip_suffix('\r').unwrap_or(content);
+            if content == "---" {
+                excluded.insert(0);
+                excluded.insert(line);
+                break;
+            }
+        }
+    }
+    let mut rules = BTreeSet::new();
+    for line in 0..line_count {
+        if excluded.contains(&line) {
+            continue;
+        }
+        let range = cx.line(line);
+        if cx.text[range].trim() == "---" {
+            rules.insert(line);
+        }
+    }
+    rules
+}
+
+/// A quiet 1px divider occupying the body line height, so revealing the raw
+/// `---` on the caret line does not shift the rows around it.
+fn horizontal_rule_view(metrics: ListMetrics) -> View {
+    div()
+        .w_full()
+        .h(metrics.line_height)
+        .flex()
+        .items_center()
+        .child(div().w_full().h(1.0_f32).bg(HAIRLINE_STRONG))
+        .into_view()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decorate_rows(
     cx: &DecorateContext,
@@ -2396,6 +2470,7 @@ fn decorate_rows(
         HashMap::new()
     };
     let document = parse_document(cx.text).ok();
+    let rule_lines = horizontal_rule_lines(cx, document.as_ref());
     // Leading whitespace is drawn at the same fixed 33px step the indent
     // guides use, on the caret/selection line too. The raw source never decides
     // the visual indent, so entering a list line no longer shifts it left or
@@ -3204,6 +3279,21 @@ fn decorate_rows(
                 widget,
             });
             line += covered;
+        } else if rule_lines.contains(&line) {
+            let range = cx.line(line);
+            let selection_overlaps =
+                !selection.is_empty() && selection.start < range.end && range.start < selection.end;
+            if line != caret_line && !selection_overlaps {
+                let key = hash_of(&format!("rule {line} {}", metrics.line_height));
+                rows.push(Row::Block {
+                    lines: 1,
+                    style: None,
+                    widget: Widget::new(key, move || horizontal_rule_view(metrics)),
+                });
+            } else {
+                rows.push(Row::Line(Rc::new(looks[line].clone())));
+            }
+            line += 1;
         } else {
             rows.push(Row::Line(Rc::new(looks[line].clone())));
             line += 1;
@@ -9488,7 +9578,7 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_and_table_cells_use_the_wide_accent_caret() {
+    fn the_editor_and_table_cells_use_the_accent_caret() {
         let proof = Proof::new();
         proof
             .source
@@ -9504,8 +9594,8 @@ mod tests {
             assert_eq!(d.nodes[field].computed.caret_color, Some(CARET));
             assert_eq!(
                 anti_webui::core::paint::caret_width(d),
-                2,
-                "the caret is two physical pixels wide at this scale"
+                1,
+                "the caret is one physical pixel wide at this scale"
             );
         });
     }
@@ -13556,6 +13646,81 @@ mod tests {
             assert!(top > 0.0, "{label} has room above: {top}");
             assert!(bottom > 0.0, "{label} has room below: {bottom}");
         }
+    }
+
+    #[test]
+    fn a_standalone_rule_line_draws_a_quiet_line_until_the_caret_reaches_it() {
+        let proof = Proof::new();
+        let source = "intro\n---\n  ---  \n----\nafter\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let rows = displayed_rows(&proof);
+        assert_eq!(rows[1], "<block>", "a lone --- line becomes a rule");
+        assert_eq!(
+            rows[2], "<block>",
+            "surrounding whitespace is allowed around a rule"
+        );
+        assert_eq!(rows[3], "----", "four dashes are not a rule");
+        assert!(
+            row_has_background(&proof, 1, HAIRLINE_STRONG),
+            "the rule is drawn in the quiet border colour"
+        );
+        let before = row_rect(&proof, 1);
+
+        // The caret line shows the source instead of the rule.
+        let rule_start = source.find("---\n").expect("first rule");
+        proof.editor.select(rule_start + 1, rule_start + 1);
+        ui.update();
+        assert_eq!(displayed_rows(&proof)[1], "---");
+        assert_eq!(
+            row_rect(&proof, 1),
+            before,
+            "revealing the source keeps the rule row's height"
+        );
+
+        // A selection overlapping the line also reveals the raw source.
+        let second = source.find("  ---  ").expect("second rule");
+        proof.editor.select(0, second + 2);
+        ui.update();
+        let rows = displayed_rows(&proof);
+        assert_eq!(rows[1], "---");
+        assert_eq!(rows[2].trim(), "---");
+    }
+
+    #[test]
+    fn rule_lines_skip_code_fences_and_frontmatter_delimiters() {
+        let proof = Proof::new();
+        let source = "---\nuser.status: active\n---\n\nintro\n\n---\n\n```\n---\n```\n\n---\n";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        let intro = source.find("intro").expect("intro");
+        proof.editor.select(intro, intro);
+        ui.update();
+
+        let rows = displayed_rows(&proof);
+        assert_eq!(
+            rows[0], "---",
+            "the opening frontmatter delimiter stays source"
+        );
+        assert_eq!(rows[1], "user.status: active");
+        assert_eq!(
+            rows[2], "---",
+            "the closing frontmatter delimiter stays source"
+        );
+        assert_eq!(rows[6], "<block>", "a rule after frontmatter renders");
+        assert!(
+            row_has_background(&proof, 6, HAIRLINE_STRONG),
+            "the rendered rule has the quiet line"
+        );
+        assert_eq!(rows[8], "<block>", "the opening fence is code chrome");
+        assert_eq!(rows[9], "---", "--- inside a code fence stays code");
+        assert_eq!(rows[10], "<block>", "the closing fence is code chrome");
+        assert_eq!(rows[12], "<block>", "a later rule still renders");
     }
 
     #[test]

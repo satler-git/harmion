@@ -848,10 +848,9 @@ pub fn edit_text_origin(doc: &Document, id: NodeId) -> PointI {
     PointI::new(content.x - edit.scroll.x, y)
 }
 
-/// Caret width in physical pixels: two logical pixels, so the caret stays a
-/// solid bar next to Japanese glyphs instead of thinning into a hairline.
+/// Caret width in physical pixels: one logical pixel.
 pub fn caret_width(doc: &Document) -> i32 {
-    doc.scale.px_min1(2.0)
+    doc.scale.px_min1(1.0)
 }
 
 /// The parts of a node's painting, chunked separately so that a change in one (a blinking caret,
@@ -2296,12 +2295,12 @@ mod tests {
     }
 
     #[test]
-    fn the_caret_is_two_logical_pixels_wide() {
+    fn the_caret_is_one_logical_pixel_wide() {
         let mut doc = Document::default();
         for (scale, expected) in [
-            (Scale::ONE, 2),
-            (Scale(180), 3), // 1.5x
-            (Scale(240), 4), // 2x
+            (Scale::ONE, 1),
+            (Scale(180), 2), // 1.5x
+            (Scale(240), 2), // 2x
         ] {
             doc.scale = scale;
             assert_eq!(
