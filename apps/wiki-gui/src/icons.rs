@@ -23,30 +23,6 @@ pub(crate) const ADD: &Symbol = &Symbol {
     ch: '\u{e13d}',
 };
 
-/// Lucide `rows-2-plus-bottom` for adding a table row.
-pub(crate) const ROW_ADD: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e891}',
-};
-/// Lucide `list-minus` for deleting a table row.
-pub(crate) const ROW_DELETE: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e23e}',
-};
-/// Lucide `columns-2-plus-right` for adding a table column.
-pub(crate) const COLUMN_ADD: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e88b}',
-};
-/// Lucide `list-x` for deleting a table column.
-pub(crate) const COLUMN_DELETE: &Symbol = &Symbol {
-    font: LUCIDE_FONT,
-    family: FAMILY,
-    ch: '\u{e240}',
-};
 /// Lucide `code` for toggling Markdown source editing.
 pub(crate) const SOURCE: &Symbol = &Symbol {
     font: LUCIDE_FONT,

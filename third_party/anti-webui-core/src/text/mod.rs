@@ -1007,8 +1007,24 @@ impl TextLayout {
         let cursor = Cursor::from_byte_index(&self.layout, index.min(len), affinity);
         let bb = cursor.geometry(&self.layout, width as f32);
         let x = bb.x0.round() as i32;
-        let y0 = bb.y0.round() as i32;
-        let y1 = bb.y1.round() as i32;
+        let mut y0 = bb.y0.round() as i32;
+        let mut y1 = bb.y1.round() as i32;
+        // The caret hugs the font's typographic ascent/descent for its line
+        // instead of the full line-height box (which includes leading and
+        // makes the caret look far taller than the glyphs).
+        let middle = ((bb.y0 + bb.y1) * 0.5) as f32;
+        for line in self.layout.lines() {
+            let m = line.metrics();
+            if middle >= m.block_min_coord - 0.5 && middle <= m.block_max_coord + 0.5 {
+                let top = m.content_block_min_coord.round() as i32;
+                let bottom = m.content_block_max_coord.round() as i32;
+                if bottom > top {
+                    y0 = top;
+                    y1 = bottom;
+                }
+                break;
+            }
+        }
         RectI::new(x, y0, width, (y1 - y0).max(1))
     }
 
@@ -1143,6 +1159,40 @@ mod tests {
         let lines: Vec<_> = layout.layout.lines().collect();
         assert!(lines.len() > 1);
         assert!(lines.iter().all(|line| line.metrics().indent == 0.0));
+    }
+
+    #[test]
+    fn caret_height_follows_glyph_extent_not_the_line_box() {
+        let mut ts = japanese();
+        let style = ShapeStyle {
+            family: FontFamily::default(),
+            size: 15.0,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+            axes: FontAxes::default(),
+            optical_size: 15.0,
+            line_height: Some(40),
+            letter_spacing: 0.0,
+            wrap: true,
+        };
+        let mut layout = TextLayout::default();
+        layout.shape(&mut ts, "日本語 Ag", 1, &style);
+        layout.break_lines(None);
+        let line = layout.layout.lines().next().expect("one line");
+        let metrics = *line.metrics();
+        let caret = layout.caret_rect(0, Affinity::Downstream, 2);
+        assert!(
+            metrics.block_max_coord - metrics.block_min_coord >= 39.0,
+            "the line box includes the tall leading"
+        );
+        let content_top = metrics.content_block_min_coord.round() as i32;
+        let content_bottom = metrics.content_block_max_coord.round() as i32;
+        assert_eq!(caret.y, content_top);
+        assert_eq!(caret.y + caret.height, content_bottom);
+        assert!(
+            caret.height < (metrics.block_max_coord - metrics.block_min_coord).round() as i32,
+            "the caret does not use the full line height: {caret:?}"
+        );
     }
 
     #[test]

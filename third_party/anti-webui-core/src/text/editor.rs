@@ -1077,11 +1077,11 @@ impl EditorData {
         if i == start {
             return i.saturating_sub(1);
         }
-        self.text[start..i]
-            .split_word_bound_indices()
+        word_tokens(&self.text[start..i])
+            .into_iter()
             .rev()
-            .find(|(_, w)| w.chars().any(char::is_alphanumeric))
-            .map_or(start, |(j, _)| start + j)
+            .find(|(_, _, class)| *class != WordClass::Whitespace)
+            .map_or(start, |(j, _, _)| start + j)
     }
 
     /// The end of the word after `i`, in its line; at the end of a line, the start of the next.
@@ -1090,19 +1090,19 @@ impl EditorData {
         if i == end {
             return (i + 1).min(self.text.len());
         }
-        self.text[i..end]
-            .split_word_bound_indices()
-            .find(|(_, w)| w.chars().any(char::is_alphanumeric))
-            .map_or(end, |(j, w)| i + j + w.len())
+        word_tokens(&self.text[i..end])
+            .into_iter()
+            .find(|(_, _, class)| *class != WordClass::Whitespace)
+            .map_or(end, |(_, j, _)| i + j)
     }
 
     /// The word at `i`, or what else is there between word boundaries.
     pub fn word_at(&self, i: usize) -> (usize, usize) {
         let line = self.line(self.line_of(i));
         let mut found = (i, i);
-        for (j, w) in self.text[line.clone()].split_word_bound_indices() {
-            let (a, b) = (line.start + j, line.start + j + w.len());
-            if a <= i && i < b {
+        for (start, end, class) in word_tokens(&self.text[line.clone()]) {
+            let (a, b) = (line.start + start, line.start + end);
+            if class != WordClass::Whitespace && a <= i && i < b {
                 return (a, b);
             }
             if b == i {
@@ -2976,6 +2976,104 @@ pub(crate) fn pointer_drag(doc: &mut Document, host: NodeId, p: PointF) -> bool 
     moved
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WordClass {
+    Whitespace,
+    Symbol,
+    Alnum,
+    Hiragana,
+    Katakana,
+    Kanji,
+}
+
+fn base_word_class(ch: char) -> WordClass {
+    if ch.is_whitespace() {
+        return WordClass::Whitespace;
+    }
+    if ch == '々' {
+        return WordClass::Kanji;
+    }
+    if ch == 'ー' || ch == '・' || ch == '･' {
+        return WordClass::Symbol;
+    }
+    if ch.is_ascii_alphanumeric()
+        || ch == '_'
+        || matches!(ch, '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}' | '\u{FF3F}')
+    {
+        return WordClass::Alnum;
+    }
+    if matches!(ch, '\u{3041}'..='\u{309F}') {
+        return WordClass::Hiragana;
+    }
+    if matches!(ch, '\u{30A1}'..='\u{30FF}' | '\u{FF61}'..='\u{FF9F}') {
+        return WordClass::Katakana;
+    }
+    if matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2EBEF}'
+    ) {
+        return WordClass::Kanji;
+    }
+    WordClass::Symbol
+}
+
+/// Neovim's `utf_class_buf` style class. The long vowel mark `ー` takes the
+/// class of its adjacent hiragana/katakana so `カーソル` and `あーあ` are one
+/// word each. When there is no previous character, the next one is used.
+fn word_class_at(chars: &[char], index: usize) -> WordClass {
+    if chars[index] != 'ー' {
+        return base_word_class(chars[index]);
+    }
+    let mut before = index;
+    while before > 0 {
+        before -= 1;
+        if chars[before] == 'ー' {
+            continue;
+        }
+        let class = base_word_class(chars[before]);
+        return match class {
+            WordClass::Hiragana | WordClass::Katakana => class,
+            _ => WordClass::Symbol,
+        };
+    }
+    for &next in &chars[index + 1..] {
+        if next == 'ー' {
+            continue;
+        }
+        let class = base_word_class(next);
+        if matches!(class, WordClass::Hiragana | WordClass::Katakana) {
+            return class;
+        }
+        break;
+    }
+    WordClass::Symbol
+}
+
+/// Consecutive same-class characters on one line. Byte offsets are relative
+/// to `text`. Every returned class is a stopping point for word motion and
+/// deletion; whitespace is skipped by the motion helpers.
+fn word_tokens(text: &str) -> Vec<(usize, usize, WordClass)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let code_points: Vec<char> = chars.iter().map(|(_, ch)| *ch).collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let class = word_class_at(&code_points, index);
+        let start = chars[index].0;
+        let mut next = index + 1;
+        while next < chars.len() && word_class_at(&code_points, next) == class {
+            next += 1;
+        }
+        let end = chars.get(next).map_or(text.len(), |(at, _)| *at);
+        tokens.push((start, end, class));
+        index = next;
+    }
+    tokens
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3047,6 +3145,76 @@ mod tests {
         assert_eq!(e.word_right(7), 8);
         assert_eq!(e.word_right(8), 13);
         assert_eq!(e.word_at(5), (4, 7));
+    }
+
+    #[test]
+    fn japanese_word_classes_stop_on_character_class_boundaries() {
+        let e = editor("漢字とひらがな abc、DEF 人々 カーソル あーあ");
+        let hira = "漢字とひらがな".len();
+        assert_eq!(e.word_right(0), "漢字".len());
+        assert_eq!(e.word_right("漢字".len()), hira);
+        assert_eq!(e.word_left(hira), "漢字".len());
+        assert_eq!(e.word_left("漢字".len()), 0);
+
+        let abc = "漢字とひらがな ".len();
+        assert_eq!(e.word_right(abc), abc + "abc".len());
+        assert_eq!(
+            e.word_right(abc + "abc".len()),
+            abc + "abc、".len(),
+            "a punctuation run is one stop"
+        );
+        assert_eq!(e.word_right(abc + "abc、".len()), abc + "abc、DEF".len());
+        assert_eq!(e.word_left(abc + "abc、DEF".len()), abc + "abc、".len());
+        assert_eq!(e.word_left(abc + "abc、".len()), abc + "abc".len());
+        assert_eq!(e.word_left(abc + "abc".len()), abc);
+
+        let people = e.text.find("人々").unwrap();
+        assert_eq!(e.word_at(people + 3), (people, people + "人々".len()));
+        assert_eq!(
+            e.word_right(people),
+            people + "人々".len(),
+            "the iteration mark 々 belongs to the kanji class"
+        );
+        let cursor = e.text.find("カーソル").unwrap();
+        assert_eq!(
+            e.word_right(cursor),
+            cursor + "カーソル".len(),
+            "the long vowel mark joins the preceding katakana"
+        );
+        assert_eq!(e.word_left(cursor + "カーソル".len()), cursor);
+        let aah = e.text.find("あーあ").unwrap();
+        assert_eq!(
+            e.word_right(aah),
+            aah + "あーあ".len(),
+            "the long vowel mark joins the preceding hiragana"
+        );
+        assert_eq!(e.word_left(aah + "あーあ".len()), aah);
+    }
+
+    #[test]
+    fn word_delete_and_selection_use_the_japanese_classes() {
+        let mut e = editor("漢字とabc");
+        e.select(e.text.len(), e.text.len());
+        e.delete(false, true);
+        assert_eq!(*e.text, "漢字と");
+        e.delete(false, true);
+        assert_eq!(*e.text, "漢字");
+
+        let mut e = editor("漢字　ひらがな");
+        let fullwidth_space = "漢字".len();
+        let hira = "漢字　".len();
+        assert_eq!(e.word_right(0), fullwidth_space);
+        assert_eq!(e.word_right(fullwidth_space), "漢字　ひらがな".len());
+        assert_eq!(e.word_left("漢字　ひらがな".len()), hira);
+        e.select(0, 0);
+        e.move_in_text(Motion::WordRight, true);
+        assert_eq!(e.selection_range(), (0, fullwidth_space));
+        e.move_in_text(Motion::WordRight, true);
+        assert_eq!(
+            e.selection_range(),
+            (0, "漢字　ひらがな".len()),
+            "Ctrl+Shift+Right extends over one character class at a time"
+        );
     }
 
     #[test]

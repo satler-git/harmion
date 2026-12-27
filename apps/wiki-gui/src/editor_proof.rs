@@ -1714,7 +1714,7 @@ fn apply_edit_rules(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) -> 
     true
 }
 
-/// Types around the selection: `*`, `` ` `` and `[` wrap it instead of replacing it, and
+/// Types around the selection: `*`, `` ` ``, `~` and `[` wrap it instead of replacing it, and
 /// `Ctrl+B` makes the selection bold. Only the focused main editor wraps; keys in a table cell
 /// (or another editor descendant) leave the main editor's selection alone.
 fn auto_surround(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) {
@@ -1736,26 +1736,41 @@ fn auto_surround(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) {
         match event.text.as_deref() {
             Some("*") => ("*", "*"),
             Some("`") => ("`", "`"),
+            Some("~") => ("~", "~"),
             Some("[") => ("[[", "]]"),
             _ => return,
         }
     };
-    let Some((range, replacement, caret)) = editor
+    let Some((range, replacement, anchor, focus)) = editor
         .with(|e| {
             if e.read_only || !e.has_selection() {
                 return None;
             }
             let (start, end) = e.selection_range();
             let selected = &e.text[start..end];
-            let caret = start + open.len() + selected.len();
-            Some((start..end, format!("{open}{selected}{close}"), caret))
+            let inner_start = start + open.len();
+            let inner_end = inner_start + selected.len();
+            // Symmetric markers keep the inner text selected so pressing the
+            // same marker again nests it (`*a*` -> `**a**`, `~a~` -> `~~a~~`).
+            // The bracket pair is a complete link and collapses inside it.
+            let (anchor, focus) = if open == close {
+                (inner_start, inner_end)
+            } else {
+                (inner_end, inner_end)
+            };
+            Some((
+                start..end,
+                format!("{open}{selected}{close}"),
+                anchor,
+                focus,
+            ))
         })
         .flatten()
     else {
         return;
     };
     event.prevent_default();
-    editor.replace_and_select(range, &replacement, caret, caret);
+    editor.replace_and_select(range, &replacement, anchor, focus);
 }
 
 /// The inline controls derive their line box from the body text size and
@@ -6549,6 +6564,40 @@ const TABLE_CELL_PAD_X: f32 = 24.0;
 const TABLE_CELL_LINE: f32 = 1.5;
 const TABLE_SOURCE_LINE: f32 = 1.65;
 const TABLE_SCROLLBAR_HEIGHT: f32 = 8.0;
+const TABLE_TOOLBAR_HEIGHT: f32 = 32.0;
+const TABLE_TOOLBAR_GAP: f32 = 6.0;
+
+#[derive(Clone, Copy)]
+enum TableToolIcon {
+    RowAdd,
+    RowDelete,
+    ColumnAdd,
+    ColumnDelete,
+    Source,
+}
+
+/// The row/column tool icons match the SVGs in `mockups/folio-desktop/assets/icons`:
+/// rows are horizontal bands and columns are vertical bands, with the same
+/// plus/minus arm in each orientation.
+fn table_tool_icon_paths(icon: TableToolIcon) -> &'static [&'static str] {
+    match icon {
+        TableToolIcon::RowAdd => &[
+            "M2 4h13v5H2z",
+            "M2 11h13v5H2z",
+            "M18 5h2v10h-2z",
+            "M14 9h10v2H14z",
+        ],
+        TableToolIcon::RowDelete => &["M2 4h13v5H2z", "M2 11h13v5H2z", "M14 9h10v2H14z"],
+        TableToolIcon::ColumnAdd => &[
+            "M4 2h5v12H4z",
+            "M11 2h5v12h-5z",
+            "M17 13h2v10h-2z",
+            "M13 17h10v2H13z",
+        ],
+        TableToolIcon::ColumnDelete => &["M4 2h5v12H4z", "M11 2h5v12h-5z", "M13 17h10v2H13z"],
+        TableToolIcon::Source => &[],
+    }
+}
 
 /// View-local state of one table block, keyed by its start byte and shared
 /// across its widget rebuilds.
@@ -7089,7 +7138,7 @@ fn ensure_cell_visible(state: &TableUiState, reference: NodeRef) {
 }
 
 fn table_tool_button(
-    symbol: &'static icons::Symbol,
+    tool_icon: TableToolIcon,
     label: &'static str,
     enabled: bool,
     active: bool,
@@ -7138,26 +7187,35 @@ fn table_tool_button(
             }
         });
     }
-    let icon_color = if active {
-        ACCENT
-    } else if hovered.get_untracked() && enabled {
-        TEXT
-    } else {
-        TEXT_MUTED
+    let icon_color = move || {
+        if active {
+            ACCENT
+        } else if hovered.get() && enabled {
+            TEXT
+        } else {
+            TEXT_MUTED
+        }
     };
-    button = button.child(
-        icon(symbol, 14.0_f32)
-            .dyn_style(move |style| {
-                style.text_color(if active {
-                    ACCENT
-                } else if hovered.get() && enabled {
-                    TEXT
-                } else {
-                    TEXT_MUTED
-                })
-            })
-            .text_color(icon_color),
-    );
+    let icon_view = if matches!(tool_icon, TableToolIcon::Source) {
+        icon(icons::SOURCE, 14.0_f32)
+            .dyn_style(move |style| style.text_color(icon_color()))
+            .into_view()
+    } else {
+        let paths = table_tool_icon_paths(tool_icon);
+        svg()
+            .view_box(0.0, 0.0, 24.0, 24.0)
+            .w(14.0_f32)
+            .h(14.0_f32)
+            .flex_none()
+            .dyn_style(move |style| style.fill(SvgPaint::CurrentColor).text_color(icon_color()))
+            .children(
+                paths
+                    .iter()
+                    .map(|path| anti_webui::core::svg::path(*path).fill(SvgPaint::CurrentColor)),
+            )
+            .into_view()
+    };
+    button = button.child(icon_view);
     let tooltip = dyn_view(move || {
         if !hovered.get() {
             return div().into_view();
@@ -7226,7 +7284,7 @@ fn table_toolbar_row(ctx: &TableContext, columns: usize) -> View {
             .border_color(CONTROL_BORDER)
             .rounded(RADIUS_CONTROL)
             .child(table_tool_button(
-                icons::ROW_ADD,
+                TableToolIcon::RowAdd,
                 "行を追加",
                 row_enabled,
                 false,
@@ -7238,7 +7296,7 @@ fn table_toolbar_row(ctx: &TableContext, columns: usize) -> View {
                 },
             ))
             .child(table_tool_button(
-                icons::ROW_DELETE,
+                TableToolIcon::RowDelete,
                 "行を削除",
                 delete_row_enabled,
                 false,
@@ -7251,7 +7309,7 @@ fn table_toolbar_row(ctx: &TableContext, columns: usize) -> View {
             ))
             .child(div().w(1.0_f32).h(16.0_f32).flex_none().bg(CONTROL_BORDER))
             .child(table_tool_button(
-                icons::COLUMN_ADD,
+                TableToolIcon::ColumnAdd,
                 "列を追加",
                 row_enabled,
                 false,
@@ -7263,7 +7321,7 @@ fn table_toolbar_row(ctx: &TableContext, columns: usize) -> View {
                 },
             ))
             .child(table_tool_button(
-                icons::COLUMN_DELETE,
+                TableToolIcon::ColumnDelete,
                 "列を削除",
                 delete_column_enabled,
                 false,
@@ -7276,7 +7334,7 @@ fn table_toolbar_row(ctx: &TableContext, columns: usize) -> View {
             ))
             .child(div().w(1.0_f32).h(16.0_f32).flex_none().bg(CONTROL_BORDER))
             .child(table_tool_button(
-                icons::SOURCE,
+                TableToolIcon::Source,
                 "Markdown ソース",
                 true,
                 source_mode,
@@ -7284,14 +7342,17 @@ fn table_toolbar_row(ctx: &TableContext, columns: usize) -> View {
                 move || ctx_source.toggle_source(),
             ));
         div()
-            .w_full()
-            .h(32.0_f32)
-            .flex_none()
+            .absolute()
+            .left(0.0_f32)
+            .right(0.0_f32)
+            .top(-(TABLE_TOOLBAR_HEIGHT + TABLE_TOOLBAR_GAP))
+            .h(TABLE_TOOLBAR_HEIGHT)
             .flex()
             .items_center()
             .justify_end()
-            .mb(6.0_f32)
-            .child(toolbar)
+            .z_index(40)
+            .pointer_events_none()
+            .child(toolbar.pointer_events_auto())
             .into_view()
     })
 }
@@ -7403,12 +7464,12 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
         let viewport_width = state.viewport_width.get();
         let content_width = state.width_total.get();
         let available = (viewport_width - 2.0_f32).max(0.0);
-        if content_width <= available + 0.5 {
+        if content_width <= available + 0.5 || viewport_width <= 0.0 {
             return div().into_view();
         }
         let max_scroll = (content_width - available).max(0.0);
         let scroll = state.scroll_x.get().clamp(0.0, max_scroll);
-        let thumb_width = (viewport_width * viewport_width / content_width)
+        let thumb_width = (viewport_width * available / content_width)
             .max(24.0_f32)
             .min(viewport_width);
         let thumb_left = if max_scroll > 0.0 {
@@ -7416,8 +7477,16 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
         } else {
             0.0
         };
-        let click_state = state.clone();
-        let viewport = state.viewport;
+        let drag = Rc::new(Cell::new(None::<f32>));
+        let down_state = state.clone();
+        let down_viewport = state.viewport;
+        let down_drag = drag.clone();
+        let move_state = state.clone();
+        let move_viewport = state.viewport;
+        let move_drag = drag.clone();
+        let up_drag = drag.clone();
+        let wheel_state = state.clone();
+        let wheel_viewport = state.viewport;
         div()
             .relative()
             .w_full()
@@ -7426,21 +7495,79 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
             .mt(6.0_f32)
             .rounded(4.0_f32)
             .bg(HAIRLINE)
-            .on_click(move |event| {
-                let fraction = if event.rect.width > 0 {
-                    (event.local.x / event.rect.width as f32).clamp(0.0, 1.0)
+            .cursor(CursorIcon::Pointer)
+            .on_scroll(move |event| {
+                let delta = if event.delta_x.abs() > 0.0 {
+                    event.delta_x
+                } else {
+                    event.delta_y
+                };
+                if delta == 0.0 {
+                    return;
+                }
+                let available = (wheel_state.viewport_width.get() - 2.0_f32).max(0.0);
+                let max = (wheel_state.width_total.get() - available).max(0.0);
+                let current = wheel_viewport.scroll_offset().x;
+                let target = (current + delta).clamp(0.0, max);
+                wheel_viewport.scroll_to(target, 0.0);
+                wheel_state.scroll_x.set(target);
+                event.stop_propagation();
+            })
+            .on_pointer_down(move |event| {
+                if event.button != Some(PointerButton::Primary) {
+                    return;
+                }
+                event.stop_propagation();
+                let track = event.rect.width as f32;
+                if track <= 0.0 {
+                    return;
+                }
+                let local = event.local.x.clamp(0.0, track);
+                let available = (down_state.viewport_width.get() - 2.0_f32).max(0.0);
+                let max = (down_state.width_total.get() - available).max(0.0);
+                let thumb = (track * available / down_state.width_total.get().max(1.0))
+                    .max(24.0_f32)
+                    .min(track);
+                let usable = (track - thumb).max(0.0);
+                let grab = if local >= thumb_left && local <= thumb_left + thumb {
+                    local - thumb_left
+                } else {
+                    let desired = (local - thumb * 0.5).clamp(0.0, usable);
+                    let target = if usable > 0.0 {
+                        desired / usable * max
+                    } else {
+                        0.0
+                    };
+                    down_viewport.scroll_to(target, 0.0);
+                    down_state.scroll_x.set(target);
+                    local - desired
+                };
+                down_drag.set(Some(grab));
+            })
+            .on_pointer_move(move |event| {
+                let Some(grab) = move_drag.get() else {
+                    return;
+                };
+                let track = event.rect.width as f32;
+                if track <= 0.0 {
+                    return;
+                }
+                let local = event.local.x.clamp(0.0, track);
+                let available = (move_state.viewport_width.get() - 2.0_f32).max(0.0);
+                let max = (move_state.width_total.get() - available).max(0.0);
+                let thumb = (track * available / move_state.width_total.get().max(1.0))
+                    .max(24.0_f32)
+                    .min(track);
+                let usable = (track - thumb).max(0.0);
+                let target = if usable > 0.0 {
+                    ((local - grab).clamp(0.0, usable) / usable * max).clamp(0.0, max)
                 } else {
                     0.0
                 };
-                let max = (click_state.width_total.get()
-                    - (click_state.viewport_width.get() - 2.0).max(0.0))
-                .max(0.0);
-                let target = (fraction * click_state.width_total.get()
-                    - (click_state.viewport_width.get() - 2.0) / 2.0)
-                    .clamp(0.0, max);
-                viewport.scroll_to(target, 0.0);
-                click_state.scroll_x.set(target);
+                move_viewport.scroll_to(target, 0.0);
+                move_state.scroll_x.set(target);
             })
+            .on_pointer_up(move |_| up_drag.set(None))
             .child(
                 div()
                     .absolute()
@@ -7553,6 +7680,7 @@ fn cell_field(
         .node_ref(reference)
         .select_text()
         .w_full()
+        .h_full()
         .px(12.0_f32)
         .py(8.0_f32)
         .bg(Color::TRANSPARENT)
@@ -8078,7 +8206,12 @@ mod tests {
             ("ascii", "before word after", "word"),
             ("japanese", "前 日本語 後", "日本語"),
         ] {
-            for (typed, open, close) in [("*", "*", "*"), ("`", "`", "`"), ("[", "[[", "]]")] {
+            for (typed, open, close) in [
+                ("*", "*", "*"),
+                ("`", "`", "`"),
+                ("~", "~", "~"),
+                ("[", "[[", "]]"),
+            ] {
                 let proof = Proof::new();
                 proof.source.set(source.to_owned());
                 let mut ui = mount(proof.clone());
@@ -8101,10 +8234,15 @@ mod tests {
                     "{label}: typing {typed:?} wraps the selection"
                 );
                 let caret = start + open.len() + selected.len();
+                let expected_selection = if open == close {
+                    (start + open.len(), start + open.len() + selected.len())
+                } else {
+                    (caret, caret)
+                };
                 assert_eq!(
                     selection(&proof),
-                    (caret, caret),
-                    "{label}: the caret collapses inside the closing marker(s)"
+                    expected_selection,
+                    "{label}: typing {typed:?} keeps the right inner range"
                 );
                 let text = proof.source.get_untracked();
                 assert!(text[..caret].ends_with(selected), "{label}: {text}");
@@ -8160,8 +8298,71 @@ mod tests {
             Modifiers::PRIMARY,
         );
         assert_eq!(proof.source.get_untracked(), "before *word* after");
-        let caret = start + 1 + "word".len();
-        assert_eq!(selection(&proof), (caret, caret));
+        assert_eq!(selection(&proof), (start + 1, start + 1 + "word".len()));
+    }
+
+    #[test]
+    fn typing_tilde_twice_wraps_a_selected_link_and_undoes() {
+        let proof = Proof::new();
+        let source = "前 [[honyahonya]] 後";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        let start = source.find("[[honyahonya]]").unwrap();
+        let end = start + "[[honyahonya]]".len();
+        proof.host.focus();
+        proof.editor.select(start, end);
+        ui.update();
+
+        typ(&mut ui, "~");
+        assert_eq!(
+            proof.source.get_untracked(),
+            "前 ~[[honyahonya]]~ 後",
+            "the first tilde wraps the selection instead of replacing it"
+        );
+        assert_eq!(
+            selection(&proof),
+            (start + 1, end + 1),
+            "the inner link stays selected for the second tilde"
+        );
+
+        typ(&mut ui, "~");
+        assert_eq!(proof.source.get_untracked(), "前 ~~[[honyahonya]]~~ 後");
+        assert_eq!(selection(&proof), (start + 2, end + 2));
+
+        key(
+            &mut ui,
+            Key::Character("z".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(proof.source.get_untracked(), "前 ~[[honyahonya]]~ 後");
+        key(
+            &mut ui,
+            Key::Character("z".into()),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(proof.source.get_untracked(), source);
+    }
+
+    #[test]
+    fn pressing_star_twice_nests_bold_around_the_selection() {
+        let proof = Proof::new();
+        let source = "before word after";
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        let start = source.find("word").unwrap();
+        let end = start + "word".len();
+        proof.host.focus();
+        proof.editor.select(start, end);
+        ui.update();
+
+        typ(&mut ui, "*");
+        assert_eq!(proof.source.get_untracked(), "before *word* after");
+        assert_eq!(selection(&proof), (start + 1, end + 1));
+        typ(&mut ui, "*");
+        assert_eq!(proof.source.get_untracked(), "before **word** after");
+        assert_eq!(selection(&proof), (start + 2, end + 2));
     }
 
     #[test]
@@ -8550,6 +8751,170 @@ mod tests {
         let after = proof.source.get_untracked();
         assert!(after.contains("| x\\|y | 空 |"), "{after}");
         assert!(after.contains("| 名前 | 本文 |"), "{after}");
+    }
+
+    #[test]
+    fn showing_the_table_toolbar_does_not_move_the_table_or_caret() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("| 左 | 右 |\n| :--- | :--- |\n| a | b |\n".to_owned());
+        let mut ui = mount(proof.clone());
+        ui.update();
+        let before = proof.cells.borrow()[2].rect().expect("body cell laid out");
+
+        click(&mut ui, cell_center(&proof, 2), 0);
+        ui.update();
+
+        let after = proof.cells.borrow()[2].rect().expect("body cell laid out");
+        assert_eq!(
+            after.y, before.y,
+            "the floating toolbar must not shift the table or its caret"
+        );
+        assert_eq!(after.height, before.height);
+        let toolbar_visible = with_doc(|d| {
+            d.nodes
+                .values()
+                .any(|node| node.visible && matches!(node.kind, NodeKind::Svg(_)))
+        });
+        assert!(
+            toolbar_visible,
+            "focusing a cell shows the floating toolbar"
+        );
+    }
+
+    #[test]
+    fn wide_tables_scroll_to_the_far_end_by_wheel_and_drag() {
+        let long = "長い列のテキスト".repeat(30);
+        let source = format!(
+            "| A | B | C | D | E |\n| :--- | :--- | :--- | :--- | :--- |\n| {long} | {long} | {long} | {long} | {long} |\n"
+        );
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        ui.update();
+        let center = cell_center(&proof, 0);
+        let (scroll_node, max_scroll) = with_doc(|d| {
+            let (id, node) = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.computed.overflow_x == Overflow::Scroll
+                        && !matches!(node.kind, NodeKind::Edit(_))
+                        && node.content_size.width > node.padding_abs().width
+                })
+                .expect("horizontal table scroller");
+            (id, node.content_size.width - node.padding_abs().width)
+        });
+        assert!(max_scroll > 0, "the table is wider than its viewport");
+
+        ui.handle_event(WindowEvent::Scroll {
+            position: center,
+            delta_x: 100_000.0,
+            delta_y: 0.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Wheel,
+            phase: ScrollPhase::Single,
+            time: 0,
+        });
+        ui.update();
+        with_doc(|d| {
+            assert_eq!(
+                d.nodes[scroll_node].scroll.x, max_scroll,
+                "a horizontal wheel reaches the far right edge"
+            );
+        });
+
+        // Reset to the left, then drag the custom scrollbar thumb to the end.
+        ui.handle_event(WindowEvent::Scroll {
+            position: center,
+            delta_x: -100_000.0,
+            delta_y: 0.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Wheel,
+            phase: ScrollPhase::Single,
+            time: 10,
+        });
+        ui.update();
+        let track = with_doc(|d| {
+            let found = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.visible
+                        && node.computed.background == HAIRLINE
+                        && node.rect.width > 100
+                        && node.rect.height >= 6
+                        && node.rect.height <= 12
+                })
+                .map(|(id, _)| d.window_rect(id).expect("scrollbar track laid out"));
+            found.unwrap_or_else(|| {
+                let candidates = d
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| node.visible && node.rect.height <= 16)
+                    .map(|(id, node)| {
+                        format!(
+                            "{id:?} h={} w={} bg={:?} rect={:?}",
+                            node.rect.height,
+                            node.rect.width,
+                            node.computed.background,
+                            d.window_rect(id)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                panic!("custom table scrollbar: {candidates:?}")
+            })
+        });
+        let y = track.y as f32 + track.height as f32 * 0.5;
+        let start = PointF::new(track.x as f32 + 2.0, y);
+        let end = PointF::new(track.right() as f32 - 1.0, y);
+        press(&mut ui, start, 20);
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: end,
+            modifiers: Modifiers::default(),
+        });
+        release(&mut ui, end, 25);
+        ui.update();
+        with_doc(|d| {
+            assert_eq!(
+                d.nodes[scroll_node].scroll.x, max_scroll,
+                "dragging the thumb reaches the far right edge"
+            );
+        });
+    }
+
+    #[test]
+    fn an_editing_cell_stretches_to_a_wrapped_row_height() {
+        let long = "折り返すセルの長いテキストを何度も繰り返す。".repeat(12);
+        let proof = Proof::new();
+        proof
+            .source
+            .set(format!("| 左 | 右 |\n| :--- | :--- |\n| 短い | {long} |\n"));
+        let mut ui = mount(proof.clone());
+        ui.update();
+        click(&mut ui, cell_center(&proof, 2), 0);
+        ui.update();
+        let field = proof.cells.borrow()[2].get().expect("editing cell");
+        with_doc(|d| {
+            let wrapper = d.nodes[field].parent.expect("cell wrapper");
+            let row = d.nodes[wrapper].parent.expect("table row");
+            let field_rect = d.window_rect(field).expect("field laid out");
+            let wrapper_rect = d.window_rect(wrapper).expect("wrapper laid out");
+            let row_rect = d.window_rect(row).expect("row laid out");
+            assert!(
+                row_rect.height > (TYPE_SMALL * TABLE_CELL_LINE).ceil() as i32 + 4,
+                "the neighboring cell wrapped: {row_rect:?}"
+            );
+            assert_eq!(
+                field_rect.height, wrapper_rect.height,
+                "the edit field fills its cell wrapper"
+            );
+            assert!(
+                (field_rect.height - row_rect.height).abs() <= 1,
+                "the edit field matches the wrapped row height: {field_rect:?} in {row_rect:?}"
+            );
+        });
     }
 
     #[test]
@@ -12369,6 +12734,129 @@ mod tests {
         let (_, focus) = selection(&proof);
         assert!(focus < 7, "Ctrl+Left still moves by word");
         assert_eq!(proof.source.get_untracked(), "one two");
+    }
+
+    #[test]
+    fn japanese_mixed_text_uses_character_class_word_motion_and_deletion() {
+        let source = "漢字とひらがな、カタカナ、カーソル、人々、abc_123、[[リンク]] 終わり";
+        let proof = Proof::new();
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        let selected_range = || {
+            let (anchor, focus) = selection(&proof);
+            (anchor.min(focus), anchor.max(focus))
+        };
+        let cursor_start = source.find("カーソル").unwrap();
+        let cursor_end = cursor_start + "カーソル".len();
+
+        proof.editor.select(cursor_end, cursor_end);
+        ui.update();
+        key(
+            &mut ui,
+            Key::Named(NamedKey::ArrowLeft),
+            None,
+            Modifiers::PRIMARY,
+        );
+        assert_eq!(selection(&proof), (cursor_start, cursor_start));
+
+        proof.editor.select(cursor_start, cursor_start);
+        ui.update();
+        key(
+            &mut ui,
+            Key::Named(NamedKey::ArrowLeft),
+            None,
+            Modifiers {
+                shift: true,
+                ..Modifiers::PRIMARY
+            },
+        );
+        let punct_start = cursor_start - "、".len();
+        assert_eq!(
+            selected_range(),
+            (punct_start, cursor_start),
+            "Ctrl+Shift+Left stops after the punctuation run"
+        );
+        key(
+            &mut ui,
+            Key::Named(NamedKey::ArrowLeft),
+            None,
+            Modifiers {
+                shift: true,
+                ..Modifiers::PRIMARY
+            },
+        );
+        assert_eq!(
+            selected_range(),
+            (source.find("カタカナ").unwrap(), cursor_start),
+            "the next stop is the katakana word before the punctuation"
+        );
+
+        let link_start = source.find("[[リンク]]").unwrap();
+        proof.editor.select(link_start, link_start);
+        ui.update();
+        key(
+            &mut ui,
+            Key::Named(NamedKey::ArrowRight),
+            None,
+            Modifiers {
+                shift: true,
+                ..Modifiers::PRIMARY
+            },
+        );
+        assert_eq!(selected_range(), (link_start, link_start + 2));
+        key(
+            &mut ui,
+            Key::Named(NamedKey::ArrowRight),
+            None,
+            Modifiers {
+                shift: true,
+                ..Modifiers::PRIMARY
+            },
+        );
+        assert_eq!(
+            selected_range(),
+            (link_start, link_start + "[[リンク".len())
+        );
+        key(
+            &mut ui,
+            Key::Named(NamedKey::ArrowRight),
+            None,
+            Modifiers {
+                shift: true,
+                ..Modifiers::PRIMARY
+            },
+        );
+        assert_eq!(
+            selected_range(),
+            (link_start, link_start + "[[リンク]]".len()),
+            "the closing brackets are their own punctuation run"
+        );
+
+        let people_start = source.find("人々").unwrap();
+        let people_end = people_start + "人々".len();
+        proof.editor.select(people_end, people_end);
+        ui.update();
+        named(&mut ui, NamedKey::Backspace, Modifiers::PRIMARY);
+        assert_eq!(
+            proof.source.get_untracked(),
+            source.replace("人々", ""),
+            "Ctrl+Backspace deletes the whole kanji word with 々"
+        );
+
+        let proof = Proof::new();
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        let abc_start = source.find("abc_123").unwrap();
+        proof.editor.select(abc_start, abc_start);
+        ui.update();
+        named(&mut ui, NamedKey::Delete, Modifiers::PRIMARY);
+        assert_eq!(
+            proof.source.get_untracked(),
+            source.replace("abc_123", ""),
+            "Ctrl+Delete removes the ASCII alphanumeric word"
+        );
     }
 
     #[test]

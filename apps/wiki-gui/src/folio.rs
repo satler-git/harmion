@@ -31876,7 +31876,49 @@ mod tests {
         );
     }
 
+    const TABLE_ROW_ADD: char = '\u{e000}';
+    const TABLE_ROW_DELETE: char = '\u{e001}';
+    const TABLE_COLUMN_ADD: char = '\u{e002}';
+    const TABLE_COLUMN_DELETE: char = '\u{e003}';
+
     fn table_button(glyph: char) -> NodeId {
+        if glyph != icons::SOURCE.ch {
+            let order = if glyph == TABLE_ROW_ADD {
+                0
+            } else if glyph == TABLE_ROW_DELETE {
+                1
+            } else if glyph == TABLE_COLUMN_ADD {
+                2
+            } else if glyph == TABLE_COLUMN_DELETE {
+                3
+            } else {
+                panic!("unknown table control icon {glyph:?}");
+            };
+            let svgs = with_doc(|document| {
+                let mut found: Vec<(NodeId, i32)> = Vec::new();
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    let node = &document.nodes[id];
+                    if node.visible
+                        && matches!(node.kind, NodeKind::Svg(_))
+                        && let Some(rect) = document.window_rect(id)
+                    {
+                        found.push((id, rect.x));
+                    }
+                    stack.extend(node.children.iter().copied());
+                }
+                found.sort_by_key(|(_, x)| *x);
+                found
+            });
+            let svg = svgs.get(order).unwrap_or_else(|| {
+                panic!("table control icon {glyph:?} drawn: {svgs:?}");
+            });
+            return with_doc(|document| {
+                document.nodes[svg.0]
+                    .parent
+                    .expect("svg icon has its button parent")
+            });
+        }
         let icon_node = find_text_node(&glyph.to_string()).expect("table control icon drawn");
         with_doc(|document| {
             let icon = document.nodes[icon_node].parent.expect("icon wrapper");
@@ -31946,10 +31988,15 @@ mod tests {
         // The description cell wraps onto multiple lines.
         let description = cells.get(7).copied().expect("description cell");
         let (_, _, _, height) = logical_rect(description);
-        let (_, _, _, single_height) = logical_rect(cells[6]);
+        let (_, _, _, single_height) = logical_rect(cells[0]);
         assert!(
             height > single_height + 10.0,
             "wrapped cell grows: {height} vs single row {single_height}"
+        );
+        assert_eq!(
+            logical_rect(cells[6]).3,
+            height,
+            "the short cell in the same row stretches to the wrapped row height"
         );
 
         // Inline decoration is rendered on the non-editing cell overlay.
@@ -32038,10 +32085,10 @@ mod tests {
 
         // Every icon button has a single-line tooltip on hover.
         for (glyph, label) in [
-            (icons::ROW_ADD.ch, "行を追加"),
-            (icons::ROW_DELETE.ch, "行を削除"),
-            (icons::COLUMN_ADD.ch, "列を追加"),
-            (icons::COLUMN_DELETE.ch, "列を削除"),
+            (TABLE_ROW_ADD, "行を追加"),
+            (TABLE_ROW_DELETE, "行を削除"),
+            (TABLE_COLUMN_ADD, "列を追加"),
+            (TABLE_COLUMN_DELETE, "列を削除"),
             (icons::SOURCE.ch, "Markdown ソース"),
         ] {
             let button = table_button(glyph);
@@ -32057,7 +32104,7 @@ mod tests {
         }
 
         // Add a row below the active data row and focus the new cell.
-        click_table_control(&mut ui, icons::ROW_ADD.ch);
+        click_table_control(&mut ui, TABLE_ROW_ADD);
         assert_eq!(
             buffer.text.get_untracked(),
             "| A | B |\n| --- | --- |\n| 1 | 2 |\n|  |  |\n| 3 | 4 |\n"
@@ -32075,10 +32122,10 @@ mod tests {
         // Add then delete a column.
         let cell = buffer.cells.borrow()[2].get().expect("row 1 col 0");
         click_node(&mut ui, cell);
-        click_table_control(&mut ui, icons::COLUMN_ADD.ch);
+        click_table_control(&mut ui, TABLE_COLUMN_ADD);
         let after_add = buffer.text.get_untracked();
         assert!(after_add.contains("| A |  | B |"), "{after_add}");
-        click_table_control(&mut ui, icons::COLUMN_DELETE.ch);
+        click_table_control(&mut ui, TABLE_COLUMN_DELETE);
         // The inserted column keeps focus, so deleting removes that column again.
         assert_eq!(buffer.text.get_untracked(), body);
         shortcut(&mut ui, "z");
@@ -32092,19 +32139,19 @@ mod tests {
         // Delete a data row; deleting the last data row leaves header only.
         let cell = buffer.cells.borrow()[2].get().expect("row 1 col 0");
         click_node(&mut ui, cell);
-        click_table_control(&mut ui, icons::ROW_DELETE.ch);
+        click_table_control(&mut ui, TABLE_ROW_DELETE);
         assert_eq!(
             buffer.text.get_untracked(),
             "| A | B |\n| --- | --- |\n| 3 | 4 |\n"
         );
         let remaining = buffer.cells.borrow()[2].get().expect("last data row");
         click_node(&mut ui, remaining);
-        let delete_button = table_button(icons::ROW_DELETE.ch);
+        let delete_button = table_button(TABLE_ROW_DELETE);
         assert!(
             with_doc(|document| document.nodes[delete_button].computed.opacity) > 0.9,
             "a data row delete stays enabled even when it is the last data row"
         );
-        click_table_control(&mut ui, icons::ROW_DELETE.ch);
+        click_table_control(&mut ui, TABLE_ROW_DELETE);
         assert_eq!(buffer.text.get_untracked(), "| A | B |\n| --- | --- |\n");
         assert_eq!(
             focused_node(),
@@ -32115,10 +32162,10 @@ mod tests {
         // Header row delete is disabled.
         let header = buffer.cells.borrow()[0].get().expect("header");
         click_node(&mut ui, header);
-        let delete_button = table_button(icons::ROW_DELETE.ch);
+        let delete_button = table_button(TABLE_ROW_DELETE);
         let opacity = with_doc(|document| document.nodes[delete_button].computed.opacity);
         assert!(opacity <= 0.46, "header row delete is disabled: {opacity}");
-        click_table_control(&mut ui, icons::ROW_DELETE.ch);
+        click_table_control(&mut ui, TABLE_ROW_DELETE);
         assert_eq!(buffer.text.get_untracked(), "| A | B |\n| --- | --- |\n");
     }
 
@@ -32154,10 +32201,10 @@ mod tests {
         ui.update();
         let single = buffer.cells.borrow()[1].get().expect("single column cell");
         click_node(&mut ui, single);
-        let delete_column = table_button(icons::COLUMN_DELETE.ch);
+        let delete_column = table_button(TABLE_COLUMN_DELETE);
         let opacity = with_doc(|document| document.nodes[delete_column].computed.opacity);
         assert!(opacity <= 0.46, "single column delete disabled: {opacity}");
-        click_table_control(&mut ui, icons::COLUMN_DELETE.ch);
+        click_table_control(&mut ui, TABLE_COLUMN_DELETE);
         assert_eq!(
             buffer.text.get_untracked(),
             "| A |\n| --- |\n| 1 |\n| 2 |\n"
@@ -32229,10 +32276,10 @@ mod tests {
             assert_eq!(document.nodes[source_button].computed.border_color, ACCENT);
         });
         for glyph in [
-            icons::ROW_ADD.ch,
-            icons::ROW_DELETE.ch,
-            icons::COLUMN_ADD.ch,
-            icons::COLUMN_DELETE.ch,
+            TABLE_ROW_ADD,
+            TABLE_ROW_DELETE,
+            TABLE_COLUMN_ADD,
+            TABLE_COLUMN_DELETE,
         ] {
             let button = table_button(glyph);
             let opacity = with_doc(|document| document.nodes[button].computed.opacity);
@@ -32240,7 +32287,7 @@ mod tests {
         }
         // Pressing a disabled control neither edits the source nor keeps focus
         // away from the source editor.
-        click_table_control(&mut ui, icons::ROW_ADD.ch);
+        click_table_control(&mut ui, TABLE_ROW_ADD);
         assert_eq!(focused_node(), source_editor);
         assert!(buffer.text.get_untracked().contains("| 3 | 4 |"));
 
@@ -32335,7 +32382,7 @@ mod tests {
         let cell = buffer.cells.borrow()[2].get().expect("cell");
         click_node(&mut ui, cell);
         type_text(&mut ui, "改");
-        click_table_control(&mut ui, icons::ROW_ADD.ch);
+        click_table_control(&mut ui, TABLE_ROW_ADD);
         assert_eq!(
             buffer.text.get_untracked(),
             "| A | B |\n| --- | --- |\n| 1改 | 2 |\n|  |  |\n| 3 | 4 |\n"

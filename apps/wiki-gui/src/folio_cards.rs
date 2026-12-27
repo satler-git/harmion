@@ -25,9 +25,9 @@
 use super::*;
 use crate::editor_proof::{LinkGesture, link_gesture};
 use crate::folio_theme::{
-    ACCENT_QUIET, HAIRLINE, LINE_EXCERPT, LINE_TITLE, MISSING, RADIUS_PANEL, SURFACE,
-    SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_CARD_EXCERPT,
-    TYPE_CARD_TITLE,
+    ACCENT, ACCENT_QUIET, HAIRLINE, HAIRLINE_STRONG, LINE_EXCERPT, LINE_TITLE, MISSING,
+    RADIUS_PANEL, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED,
+    TYPE_CARD_EXCERPT, TYPE_CARD_TITLE,
 };
 use harmion_wiki_core::{CardExcerptLine, CardMarker, structured_card_excerpt_with};
 
@@ -435,6 +435,7 @@ pub(crate) fn encode_card_excerpt(raw: &str, resolve: &dyn Fn(&str) -> Option<St
             CardMarker::Bullet(_) => "2".to_owned(),
             CardMarker::Ordered { .. } => "3".to_owned(),
             CardMarker::Quote => "4".to_owned(),
+            CardMarker::Task { checked } => format!("5:{}", usize::from(checked)),
         };
         out.push_str(&marker);
         out.push('\u{1f}');
@@ -472,6 +473,13 @@ fn decode_card_excerpt(raw: &str) -> Vec<CardExcerptLine> {
             }
         } else if marker_code == "4" {
             CardMarker::Quote
+        } else if let Some(checked) = marker_code
+            .strip_prefix("5:")
+            .and_then(|value| value.parse::<u8>().ok())
+        {
+            CardMarker::Task {
+                checked: checked != 0,
+            }
         } else if let Some(level) = marker_code
             .strip_prefix("1:")
             .and_then(|value| value.parse::<u8>().ok())
@@ -551,7 +559,8 @@ fn excerpt_lines_view(lines: &[CardExcerptLine]) -> Div {
     let mut list = div().w_full().flex().flex_col();
     for line in lines {
         let bullet = matches!(line.marker, CardMarker::Bullet(_));
-        let indent = if bullet {
+        let task = matches!(line.marker, CardMarker::Task { .. });
+        let indent = if bullet || task {
             line.depth.min(3) as f32 * 9.0
         } else {
             0.0
@@ -575,6 +584,33 @@ fn excerpt_lines_view(lines: &[CardExcerptLine]) -> Div {
                         .flex_none(),
                 )
                 .child(div().w(4.0_f32).flex_none());
+        } else if let CardMarker::Task { checked } = line.marker {
+            let mut box_view = div()
+                .size(9.0_f32)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(2.0_f32);
+            if checked {
+                box_view = box_view
+                    .bg(ACCENT_QUIET)
+                    .border(1.0_f32)
+                    .border_color(ACCENT)
+                    .child(icon(icons::CHECK, 7.0_f32).text_color(ACCENT));
+            } else {
+                box_view = box_view.border(1.2_f32).border_color(HAIRLINE_STRONG);
+            }
+            row = row
+                .child(
+                    div()
+                        .w(9.0_f32)
+                        .h(EXCERPT_SIZE * LINE_EXCERPT)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(box_view),
+                )
+                .child(div().w(3.0_f32).flex_none());
         }
         row = row.child(
             text(line.text.clone())
@@ -1510,6 +1546,51 @@ mod tests {
             assert_eq!(
                 d.nodes[bullet].computed.color, TEXT_FAINT,
                 "the bullet uses the quiet text-faint tone"
+            );
+        });
+    }
+
+    #[test]
+    fn card_tasks_render_quiet_checkboxes_and_drop_the_source_markers() {
+        let _ui = mount(vec![card("タスク", "- [ ] todo\n- [x] done\n- plain")]);
+        let all = texts();
+        for expected in ["todo", "done", "plain"] {
+            assert!(all.iter().any(|text| text == expected), "{all:?}");
+        }
+        assert!(
+            !all.iter()
+                .any(|text| text.contains("[ ]") || text.contains("[x]")),
+            "the checkbox marker is removed from the line text: {all:?}"
+        );
+        assert_eq!(
+            all.iter().filter(|text| text.as_str() == "•").count(),
+            1,
+            "only the plain bullet keeps the bullet dot"
+        );
+        let task_box = |label: &str| {
+            let text = find_text(label);
+            let row = with_doc(|d| d.nodes[text].parent.expect("task row"));
+            let slot = children(row)[0];
+            children(slot)[0]
+        };
+        let unchecked = task_box("todo");
+        with_doc(|d| {
+            assert_eq!(
+                d.nodes[unchecked].computed.border_color, HAIRLINE_STRONG,
+                "the open task draws a quiet outline"
+            );
+            assert!(d.nodes[unchecked].computed.border_left_width > 0.0);
+            assert!(d.nodes[unchecked].computed.background.is_transparent());
+        });
+        let checked = task_box("done");
+        with_doc(|d| {
+            assert_eq!(
+                d.nodes[checked].computed.background, ACCENT_QUIET,
+                "the completed task uses the quiet accent face"
+            );
+            assert!(
+                !d.nodes[checked].children.is_empty(),
+                "the completed task draws its check"
             );
         });
     }

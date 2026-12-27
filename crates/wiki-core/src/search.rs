@@ -170,7 +170,15 @@ pub enum CardMarker {
     None,
     Heading(u8),
     Bullet(char),
-    Ordered { number: u32, delimiter: char },
+    /// A GFM task item (`- [ ]` / `- [x]` / `- [X]`), with the checkbox
+    /// removed from the resolved text.
+    Task {
+        checked: bool,
+    },
+    Ordered {
+        number: u32,
+        delimiter: char,
+    },
     Quote,
 }
 
@@ -245,16 +253,22 @@ pub fn structured_card_excerpt_with(
             if let Some((level, heading)) = crate::document::heading(line) {
                 (CardMarker::Heading(level), heading, 0)
             } else if let Some(item) = crate::parse_list_item(line) {
-                let marker = if item.ordered {
-                    CardMarker::Ordered {
+                let depth = crate::document::indent_columns(&item.indent) / 2;
+                if let Some((checked, content)) = (!item.ordered)
+                    .then(|| card_task_content(&item.content))
+                    .flatten()
+                {
+                    (CardMarker::Task { checked }, content, depth)
+                } else if item.ordered {
+                    let marker = CardMarker::Ordered {
                         number: item.number.unwrap_or(1),
                         delimiter: item.delimiter,
-                    }
+                    };
+                    (marker, item.content, depth)
                 } else {
-                    CardMarker::Bullet(item.marker.chars().next().unwrap_or('-'))
-                };
-                let depth = crate::document::indent_columns(&item.indent) / 2;
-                (marker, item.content, depth)
+                    let marker = CardMarker::Bullet(item.marker.chars().next().unwrap_or('-'));
+                    (marker, item.content, depth)
+                }
             } else if let Some(rest) = line.trim_start().strip_prefix('>') {
                 let content = rest.strip_prefix(' ').unwrap_or(rest).to_owned();
                 (CardMarker::Quote, content, indent)
@@ -270,6 +284,25 @@ pub fn structured_card_excerpt_with(
         }
     }
     lines
+}
+
+/// Splits a GFM task checkbox off a bullet's content, returning its checked
+/// state and the remaining text with the marker's trailing whitespace removed.
+fn card_task_content(content: &str) -> Option<(bool, String)> {
+    let rest = content.trim_start_matches([' ', '\t']);
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'[')
+        || bytes.get(2) != Some(&b']')
+        || !matches!(bytes.get(1), Some(b' ' | b'x' | b'X'))
+    {
+        return None;
+    }
+    let checked = bytes[1] != b' ';
+    let text = &rest[3..];
+    if !text.is_empty() && !text.starts_with([' ', '\t']) {
+        return None;
+    }
+    Some((checked, text.trim_start_matches([' ', '\t']).to_owned()))
 }
 
 fn clean_card_text(text: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
@@ -690,6 +723,42 @@ mod tests {
         let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
         assert_eq!(texts, ["fn x() {}", "after"]);
         assert!(lines.iter().all(|line| line.marker == CardMarker::None));
+    }
+
+    #[test]
+    fn structured_excerpt_parses_task_items_and_removes_the_checkbox() {
+        let body = "- [ ] todo\n  - [x] done\n- [X] DONE\n- plain\n- [ ]not a task";
+        let lines = structured_card_excerpt(body, 10, 80);
+        assert_eq!(
+            lines,
+            vec![
+                CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::Task { checked: false },
+                    text: "todo".to_owned(),
+                },
+                CardExcerptLine {
+                    depth: 1,
+                    marker: CardMarker::Task { checked: true },
+                    text: "done".to_owned(),
+                },
+                CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::Task { checked: true },
+                    text: "DONE".to_owned(),
+                },
+                CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::Bullet('-'),
+                    text: "plain".to_owned(),
+                },
+                CardExcerptLine {
+                    depth: 0,
+                    marker: CardMarker::Bullet('-'),
+                    text: "[ ]not a task".to_owned(),
+                },
+            ]
+        );
     }
 
     #[test]
