@@ -1195,9 +1195,8 @@ impl Ui {
 
         // Listeners see the press before focus or the caret moves, so one that
         // claims it (a link, a task checkbox) can keep the editor untouched.
-        let prevented = target.is_some_and(|t| {
-            self.dispatch_pointer(PointerKind::Down, t, p, Some(button), clicks)
-        });
+        let prevented = target
+            .is_some_and(|t| self.dispatch_pointer(PointerKind::Down, t, p, Some(button), clicks));
 
         // Focus follows the nearest focusable ancestor; clicking elsewhere blurs. What opened a
         // popup keeps the focus when pressing in it, unless there's something else to focus.
@@ -1207,7 +1206,7 @@ impl Ui {
                     .into_iter()
                     .take_while(|id| Some(*id) != popup.and_then(|p| d.get(p)?.parent))
                     .find(|id| d.get(*id).is_some_and(|n| n.focusable && !n.is_disabled()))
-                })
+            })
         });
         if !prevented
             && button != PointerButton::Secondary
@@ -2680,6 +2679,7 @@ pub(crate) fn scrollbar_hit(
         let pad = n.padding_abs();
         if n.computed.overflow_y == Overflow::Scroll
             && n.content_size.height > pad.height
+            && !n.computed.scrollbar_color.is_transparent()
             && p.x >= pad.right() as f32 - grab_width
             && pad.contains(p)
         {
@@ -2689,6 +2689,7 @@ pub(crate) fn scrollbar_hit(
         }
         if n.computed.overflow_x == Overflow::Scroll
             && n.content_size.width > pad.width
+            && !n.computed.scrollbar_color.is_transparent()
             && p.y >= pad.bottom() as f32 - grab_width
             && pad.contains(p)
         {

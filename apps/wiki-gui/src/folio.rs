@@ -12302,6 +12302,7 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
             .text_size(TYPE_DISPLAY)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(TEXT)
+            .caret_color(CARET)
             .line_height(LineHeight::Relative(1.3))
             .on_key_down(move |event| {
                 if event.key == Key::Named(NamedKey::Enter)
@@ -13204,6 +13205,7 @@ fn find_bar(state: &FolioState, window_width: Signal<f32>) -> View {
         .font_family(sans())
         .text_size(TYPE_SMALL)
         .text_color(TEXT)
+        .caret_color(CARET)
         .placeholder("検索")
         .on_input(move |text| query_state.set_find_query(text.to_owned()))
         .on_key_down(move |event| find_input_key(&search_key_state, event, false))
@@ -13290,6 +13292,7 @@ fn find_bar(state: &FolioState, window_width: Signal<f32>) -> View {
         .font_family(sans())
         .text_size(TYPE_SMALL)
         .text_color(TEXT)
+        .caret_color(CARET)
         .placeholder("置換")
         .on_input(move |text| replace_state.set_find_replace(text.to_owned()))
         .on_key_down(move |event| find_input_key(&replace_key_state, event, true))
@@ -13544,6 +13547,7 @@ fn info_view(state: &FolioState) -> View {
                     .font_family(sans())
                     .text_size(TYPE_SMALL)
                     .text_color(TEXT)
+                    .caret_color(CARET)
                     .on_key_down(move |event| {
                         if focused_editor_in_preedit() {
                             return;
@@ -13685,6 +13689,7 @@ fn info_view(state: &FolioState) -> View {
         .font_family(sans())
         .text_size(TYPE_DETAIL)
         .text_color(TEXT)
+        .caret_color(CARET)
         .placeholder("名前")
         .on_input(move |_| {
             if key_input_error.get_untracked().is_some() {
@@ -13718,6 +13723,7 @@ fn info_view(state: &FolioState) -> View {
         .font_family(sans())
         .text_size(TYPE_DETAIL)
         .text_color(TEXT)
+        .caret_color(CARET)
         .placeholder("値")
         .on_input(move |_| {
             if value_input_error.get_untracked().is_some() {
@@ -14274,6 +14280,7 @@ fn palette_view(state: &FolioState) -> View {
         .font_family(sans())
         .text_size(TYPE_BODY)
         .text_color(TEXT)
+        .caret_color(CARET)
         .on_input(move |text| input_state.set_palette_query(text))
         .on_key_down(move |event| palette_handle_key(&input_key_state, event));
     let results_state = state.clone();

@@ -15,7 +15,7 @@
 //! default since 2026-12-24) shares `editor_view` and this module's widgets.
 
 use crate::folio_theme::{
-    ACCENT, ACCENT_QUIET, BG, BLOCK_RADIUS, CODE_BG, CONTROL_BORDER, DANGER, ELEVATED,
+    ACCENT, ACCENT_QUIET, BG, BLOCK_RADIUS, CARET, CODE_BG, CONTROL_BORDER, DANGER, ELEVATED,
     EMBED_BODY_LINE_GAP, EMBED_BODY_PAD_BOTTOM, EMBED_BODY_PAD_TOP, EMBED_BRACKET,
     EMBED_BRACKET_FOCUS, EMBED_BRACKET_GUTTER, EMBED_BRACKET_PITCH, EMBED_BRACKET_RETURN,
     EMBED_BRACKET_WIDTH, EMBED_CAP_HEIGHT, EMBED_CAP_HEIGHT_READ_ONLY, EMBED_TITLE_GAP,
@@ -1271,6 +1271,7 @@ pub(crate) fn editor_view(
         .font_family(body_font.as_str())
         .text_size(body_size)
         .text_color(TEXT)
+        .caret_color(CARET)
         .line_height(LineHeight::Relative(body_height))
         .select_text()
         .w_full();
@@ -6644,9 +6645,14 @@ struct TableUiState {
     root: NodeRef,
     active: Signal<Option<TableCellPos>>,
     viewport: NodeRef,
+    /// The rendered outer width of the table viewport, in logical pixels.
     viewport_width: Signal<f32>,
+    /// Every column width plus the viewport's 1px frame on both sides.
+    content_width: Signal<f32>,
+    /// The native horizontal scroll offset mirrored for painting the scrollbar.
     scroll_x: Signal<f32>,
-    width_total: Signal<f32>,
+    /// Fraction of the scrollbar track under the pointer while dragging.
+    scrollbar_drag: Cell<Option<f32>>,
     cell_drafts: RefCell<HashMap<usize, Signal<String>>>,
     cell_focus: RefCell<HashMap<usize, Signal<bool>>>,
     cell_refs: RefCell<HashMap<usize, NodeRef>>,
@@ -6671,8 +6677,9 @@ impl TableUiState {
             active: owned_value(owner, || signal(None)),
             viewport: owned_value(owner, node_ref),
             viewport_width: owned_value(owner, || signal(800.0_f32)),
+            content_width: owned_value(owner, || signal(800.0_f32)),
             scroll_x: owned_value(owner, || signal(0.0_f32)),
-            width_total: owned_value(owner, || signal(800.0_f32)),
+            scrollbar_drag: Cell::new(None),
             cell_drafts: RefCell::new(HashMap::new()),
             cell_focus: RefCell::new(HashMap::new()),
             cell_refs: RefCell::new(HashMap::new()),
@@ -7146,31 +7153,6 @@ fn table_cell_rich(cell_text: &str, header: bool, titles: &TitleSet) -> View {
         .into_view()
 }
 
-fn ensure_cell_visible(state: &TableUiState, reference: NodeRef) {
-    let Some(view) = state.viewport.logical_rect() else {
-        return;
-    };
-    let Some(cell) = reference.logical_rect() else {
-        return;
-    };
-    let border = 1.0_f32;
-    let view_left = view.x + border;
-    let view_right = view.right() - border;
-    let current = state.viewport.scroll_offset().x;
-    let max = (state.width_total.get() - (view.width - border * 2.0)).max(0.0);
-    let mut next = current;
-    if cell.right() > view_right {
-        next += cell.right() - view_right;
-    } else if cell.x < view_left {
-        next -= view_left - cell.x;
-    }
-    next = next.clamp(0.0, max);
-    if (next - current).abs() > 0.5 {
-        state.viewport.scroll_to(next, 0.0);
-        state.scroll_x.set(next);
-    }
-}
-
 fn table_tool_button(
     tool_icon: TableToolIcon,
     label: &'static str,
@@ -7416,6 +7398,7 @@ fn table_source_view(ctx: &TableContext) -> View {
                 .text_size(TYPE_DETAIL)
                 .line_height(LineHeight::Relative(TABLE_SOURCE_LINE))
                 .text_color(TEXT)
+                .caret_color(CARET)
                 .select_text(),
         )
         .into_view()
@@ -7423,14 +7406,44 @@ fn table_source_view(ctx: &TableContext) -> View {
 
 fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
     let (sans, _) = super::fonts();
+    let scale = window_scale();
     let viewport_width = ctx.state.viewport_width.get();
     let available = (viewport_width - 2.0_f32).max(1.0_f32);
     let widths = table_column_widths(table, available, sans.as_str());
     let columns = widths.len().max(1);
-    let total_width: f32 = widths.iter().sum();
-    ctx.state.width_total.set_if_changed(total_width);
-    let widths = Rc::new(widths);
-    let mut grid = div().flex().flex_col().flex_none().w(total_width);
+    let widths_total: f32 = widths.iter().sum();
+    let border = scale.px_min1(1.0);
+    let mut physical: Vec<i32> = widths.iter().map(|width| scale.px_min1(*width)).collect();
+    if widths_total <= available + 0.001 {
+        // When the table fits, distribute the physical rounding remainder so
+        // the columns fill the viewport exactly instead of showing a sliver
+        // of scrollable overflow.
+        let outer = scale.px(viewport_width);
+        let inner = (outer - border * 2).max(1);
+        let mut diff = inner - physical.iter().sum::<i32>();
+        let mut index = physical.len();
+        let mut guard = physical.len() * 8;
+        while diff != 0 && guard > 0 && !physical.is_empty() {
+            guard -= 1;
+            index = (index + physical.len() - 1) % physical.len();
+            if diff > 0 {
+                physical[index] += 1;
+                diff -= 1;
+            } else if physical[index] > 1 {
+                physical[index] -= 1;
+                diff += 1;
+            }
+        }
+    }
+    let total_physical: i32 = physical.iter().sum();
+    let content_width = scale.to_logical((total_physical + border * 2) as f32);
+    ctx.state.content_width.set_if_changed(content_width);
+    let widths = Rc::new(physical);
+    let mut grid = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(Length::Device(total_physical));
     for (row_index, row) in table.rows.iter().enumerate() {
         let mut row_div = div().flex().flex_row().w_full().flex_none();
         if row_index > 0 {
@@ -7457,11 +7470,14 @@ fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
                     column > 0,
                 ));
             } else {
-                let mut empty = div().w(width).flex_none().bg(if row_index == 0 {
-                    SURFACE_RAISED
-                } else {
-                    Color::TRANSPARENT
-                });
+                let mut empty = div()
+                    .w(Length::Device(width))
+                    .flex_none()
+                    .bg(if row_index == 0 {
+                        SURFACE_RAISED
+                    } else {
+                        Color::TRANSPARENT
+                    });
                 if column > 0 {
                     empty = empty.border_l(1.0_f32).border_color(HAIRLINE);
                 }
@@ -7472,7 +7488,14 @@ fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
     }
     let scroll_state = ctx.state.clone();
     let scroll_x_set = move |offset: PointF| {
-        scroll_state.scroll_x.set(offset.x.max(0.0));
+        let max = (scroll_state.content_width.get_untracked()
+            - scroll_state.viewport_width.get_untracked())
+        .max(0.0);
+        scroll_state.scroll_x.set(offset.x.clamp(0.0, max));
+    };
+    let resize_state = ctx.state.clone();
+    let resize = move |width: f32, _: f32| {
+        resize_state.viewport_width.set_if_changed(width);
     };
     div()
         .w_full()
@@ -7483,138 +7506,136 @@ fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
         .border_color(HAIRLINE)
         .bg(BG)
         .node_ref(ctx.state.viewport)
+        .on_resized(resize)
         .on_scrolled(scroll_x_set)
         .child(grid)
         .into_view()
 }
 
+fn table_thumb_width(viewport_width: f32, content_width: f32) -> f32 {
+    if viewport_width <= 0.0 || content_width <= 0.0 {
+        return 0.0;
+    }
+    (viewport_width * viewport_width / content_width)
+        .max(24.0_f32.min(viewport_width))
+        .min(viewport_width)
+}
+
+fn table_thumb_fraction(viewport_width: f32, content_width: f32) -> f32 {
+    if viewport_width <= 0.0 {
+        return 1.0;
+    }
+    (table_thumb_width(viewport_width, content_width) / viewport_width).clamp(0.0, 1.0)
+}
+
+fn table_scroll_for_left(left: f32, thumb: f32, max_scroll: f32) -> f32 {
+    let travel = (1.0 - thumb).max(0.0);
+    if travel <= 0.0 || max_scroll <= 0.0 {
+        return 0.0;
+    }
+    (left.clamp(0.0, travel) / travel * max_scroll).clamp(0.0, max_scroll)
+}
+
 fn table_scrollbar_view(ctx: &TableContext) -> View {
-    let ctx = ctx.clone();
-    dyn_view(move || {
-        let state = &ctx.state;
-        if state.source_mode.get() {
-            return div().into_view();
-        }
-        let viewport_width = state.viewport_width.get();
-        let content_width = state.width_total.get();
-        let available = (viewport_width - 2.0_f32).max(0.0);
-        if content_width <= available + 0.5 || viewport_width <= 0.0 {
-            return div().into_view();
-        }
-        let max_scroll = (content_width - available).max(0.0);
-        let scroll = state.scroll_x.get().clamp(0.0, max_scroll);
-        let thumb_width = (viewport_width * available / content_width)
-            .max(24.0_f32)
-            .min(viewport_width);
-        let thumb_left = if max_scroll > 0.0 {
-            (viewport_width - thumb_width) * (scroll / max_scroll)
-        } else {
-            0.0
-        };
-        let drag = Rc::new(Cell::new(None::<f32>));
-        let down_state = state.clone();
-        let down_viewport = state.viewport;
-        let down_drag = drag.clone();
-        let move_state = state.clone();
-        let move_viewport = state.viewport;
-        let move_drag = drag.clone();
-        let up_drag = drag.clone();
-        let wheel_state = state.clone();
-        let wheel_viewport = state.viewport;
-        div()
-            .relative()
-            .w_full()
-            .h(TABLE_SCROLLBAR_HEIGHT)
-            .flex_none()
-            .mt(6.0_f32)
-            .rounded(4.0_f32)
-            .bg(HAIRLINE)
-            .cursor(CursorIcon::Pointer)
-            .on_scroll(move |event| {
-                let delta = if event.delta_x.abs() > 0.0 {
-                    event.delta_x
-                } else {
-                    event.delta_y
-                };
-                if delta == 0.0 {
-                    return;
-                }
-                let available = (wheel_state.viewport_width.get() - 2.0_f32).max(0.0);
-                let max = (wheel_state.width_total.get() - available).max(0.0);
-                let current = wheel_viewport.scroll_offset().x;
-                let target = (current + delta).clamp(0.0, max);
-                wheel_viewport.scroll_to(target, 0.0);
-                wheel_state.scroll_x.set(target);
-                event.stop_propagation();
-            })
-            .on_pointer_down(move |event| {
-                if event.button != Some(PointerButton::Primary) {
-                    return;
-                }
-                event.stop_propagation();
-                let track = event.rect.width as f32;
-                if track <= 0.0 {
-                    return;
-                }
-                let local = event.local.x.clamp(0.0, track);
-                let available = (down_state.viewport_width.get() - 2.0_f32).max(0.0);
-                let max = (down_state.width_total.get() - available).max(0.0);
-                let thumb = (track * available / down_state.width_total.get().max(1.0))
-                    .max(24.0_f32)
-                    .min(track);
-                let usable = (track - thumb).max(0.0);
-                let grab = if local >= thumb_left && local <= thumb_left + thumb {
-                    local - thumb_left
-                } else {
-                    let desired = (local - thumb * 0.5).clamp(0.0, usable);
-                    let target = if usable > 0.0 {
-                        desired / usable * max
+    let state = ctx.state.clone();
+    let down_state = state.clone();
+    let down_viewport = state.viewport;
+    let move_state = state.clone();
+    let move_viewport = state.viewport;
+    let up_state = state.clone();
+    let bar_state = state.clone();
+    let thumb_state = state;
+    div()
+        .relative()
+        .w_full()
+        .h(TABLE_SCROLLBAR_HEIGHT)
+        .flex_none()
+        .mt(6.0_f32)
+        .rounded(4.0_f32)
+        .bg(HAIRLINE)
+        .cursor(CursorIcon::Pointer)
+        .dyn_style(move |mut style| {
+            let viewport_width = bar_state.viewport_width.get();
+            let content_width = bar_state.content_width.get();
+            let overflows = viewport_width > 0.0 && content_width > viewport_width + 0.01;
+            style.display = Some(if overflows && !bar_state.source_mode.get() {
+                Display::Block
+            } else {
+                Display::None
+            });
+            style
+        })
+        .on_pointer_down(move |event| {
+            if event.button != Some(PointerButton::Primary) {
+                return;
+            }
+            event.stop_propagation();
+            let viewport_width = down_state.viewport_width.get_untracked();
+            let content_width = down_state.content_width.get_untracked();
+            let max_scroll = (content_width - viewport_width).max(0.0);
+            let track = event.rect.width as f32;
+            if max_scroll <= 0.0 || track <= 0.0 {
+                return;
+            }
+            let pointer = (event.local.x / track).clamp(0.0, 1.0);
+            let thumb = table_thumb_fraction(viewport_width, content_width);
+            let current = down_viewport.scroll_offset().x.clamp(0.0, max_scroll);
+            let left = (1.0 - thumb) * (current / max_scroll);
+            let grab = if pointer >= left && pointer <= left + thumb {
+                pointer - left
+            } else {
+                let desired = (pointer - thumb * 0.5).clamp(0.0, (1.0 - thumb).max(0.0));
+                let target = table_scroll_for_left(desired, thumb, max_scroll);
+                down_viewport.scroll_to(target, 0.0);
+                pointer - desired
+            };
+            down_state.scrollbar_drag.set(Some(grab));
+        })
+        .on_pointer_move(move |event| {
+            let Some(grab) = move_state.scrollbar_drag.get() else {
+                return;
+            };
+            let viewport_width = move_state.viewport_width.get_untracked();
+            let content_width = move_state.content_width.get_untracked();
+            let max_scroll = (content_width - viewport_width).max(0.0);
+            let track = event.rect.width as f32;
+            if max_scroll <= 0.0 || track <= 0.0 {
+                return;
+            }
+            let pointer = (event.local.x / track).clamp(0.0, 1.0);
+            let thumb = table_thumb_fraction(viewport_width, content_width);
+            let target = table_scroll_for_left(pointer - grab, thumb, max_scroll);
+            move_viewport.scroll_to(target, 0.0);
+        })
+        .on_pointer_up(move |event| {
+            event.stop_propagation();
+            up_state.scrollbar_drag.set(None);
+        })
+        .child(
+            div()
+                .absolute()
+                .top(0.0_f32)
+                .h(TABLE_SCROLLBAR_HEIGHT)
+                .rounded(4.0_f32)
+                .bg(CONTROL_BORDER)
+                .pointer_events_none()
+                .dyn_style(move |mut style| {
+                    let viewport_width = thumb_state.viewport_width.get();
+                    let content_width = thumb_state.content_width.get();
+                    let max_scroll = (content_width - viewport_width).max(0.0);
+                    let scroll = thumb_state.scroll_x.get().clamp(0.0, max_scroll);
+                    let thumb_width = table_thumb_width(viewport_width, content_width);
+                    let left = if max_scroll > 0.0 {
+                        (viewport_width - thumb_width).max(0.0) * (scroll / max_scroll)
                     } else {
                         0.0
                     };
-                    down_viewport.scroll_to(target, 0.0);
-                    down_state.scroll_x.set(target);
-                    local - desired
-                };
-                down_drag.set(Some(grab));
-            })
-            .on_pointer_move(move |event| {
-                let Some(grab) = move_drag.get() else {
-                    return;
-                };
-                let track = event.rect.width as f32;
-                if track <= 0.0 {
-                    return;
-                }
-                let local = event.local.x.clamp(0.0, track);
-                let available = (move_state.viewport_width.get() - 2.0_f32).max(0.0);
-                let max = (move_state.width_total.get() - available).max(0.0);
-                let thumb = (track * available / move_state.width_total.get().max(1.0))
-                    .max(24.0_f32)
-                    .min(track);
-                let usable = (track - thumb).max(0.0);
-                let target = if usable > 0.0 {
-                    ((local - grab).clamp(0.0, usable) / usable * max).clamp(0.0, max)
-                } else {
-                    0.0
-                };
-                move_viewport.scroll_to(target, 0.0);
-                move_state.scroll_x.set(target);
-            })
-            .on_pointer_up(move |_| up_drag.set(None))
-            .child(
-                div()
-                    .absolute()
-                    .left(thumb_left)
-                    .top(0.0_f32)
-                    .w(thumb_width)
-                    .h(TABLE_SCROLLBAR_HEIGHT)
-                    .rounded(4.0_f32)
-                    .bg(CONTROL_BORDER)
-                    .pointer_events_none(),
-            )
-            .into_view()
-    })
+                    style.inset_left = Some(Length::Px(left));
+                    style.width = Some(Length::Px(thumb_width));
+                    style
+                }),
+        )
+        .into_view()
 }
 
 fn table_widget(
@@ -7647,7 +7668,6 @@ fn table_widget(
             .max()
             .unwrap_or(0)
             .max(1);
-        let resize_state = state.clone();
         let toolbar = table_toolbar_row(&ctx, columns);
         let body_ctx = ctx.clone();
         let body_table = table.clone();
@@ -7667,9 +7687,6 @@ fn table_widget(
             .flex_col()
             .items_start()
             .node_ref(state.root)
-            .on_resized(move |width, _| {
-                resize_state.viewport_width.set_if_changed(width);
-            })
             .child(toolbar)
             .child(body)
             .child(scrollbar)
@@ -7684,7 +7701,7 @@ fn cell_field(
     header: bool,
     position: TableCellPos,
     index: usize,
-    width: f32,
+    width: i32,
     separated_left: bool,
 ) -> View {
     let reference = ctx.state.cell_ref(index);
@@ -7722,6 +7739,7 @@ fn cell_field(
         .text_size(TYPE_SMALL)
         .line_height(LineHeight::Relative(TABLE_CELL_LINE))
         .text_color(TEXT_MUTED)
+        .caret_color(CARET)
         .rounded(3.0_f32)
         .on_submit(move |text| {
             submit_ctx.commit_cell_text(position, &submit_expected, text, Some(position));
@@ -7857,8 +7875,7 @@ fn cell_field(
                         reference.focus();
                     }
                 }
-                let state = focus_ctx.state.clone();
-                after_layout(move || ensure_cell_visible(&state, reference));
+                after_layout(move || reference.scroll_into_view());
             } else {
                 focused.set(false);
                 let inside = focus_is_inside(focus_ctx.state.root);
@@ -7891,11 +7908,15 @@ fn cell_field(
             }
             focus_ctx.focus.sync_subtree_focus();
         });
-    let mut wrapper = div().relative().w(width).flex_none().bg(if header {
-        SURFACE_RAISED
-    } else {
-        Color::TRANSPARENT
-    });
+    let mut wrapper = div()
+        .relative()
+        .w(Length::Device(width))
+        .flex_none()
+        .bg(if header {
+            SURFACE_RAISED
+        } else {
+            Color::TRANSPARENT
+        });
     if separated_left {
         wrapper = wrapper.border_l(1.0_f32).border_color(HAIRLINE);
     }
@@ -8858,6 +8879,15 @@ mod tests {
                 "a horizontal wheel reaches the far right edge"
             );
         });
+        let rightmost = proof.cells.borrow()[9].rect().expect("rightmost cell");
+        with_doc(|d| {
+            let node = &d.nodes[scroll_node];
+            let pad = d.rect_to_window(node, node.padding_abs());
+            assert!(
+                rightmost.right() <= pad.right() + 1,
+                "the far-right cell is fully reachable: {rightmost:?} in {pad:?}"
+            );
+        });
 
         // Reset to the left, then drag the custom scrollbar thumb to the end.
         ui.handle_event(WindowEvent::Scroll {
@@ -8868,6 +8898,40 @@ mod tests {
             source: ScrollSource::Wheel,
             phase: ScrollPhase::Single,
             time: 10,
+        });
+        ui.update();
+        with_doc(|d| {
+            assert_eq!(d.nodes[scroll_node].scroll.x, 0, "the wheel resets left");
+        });
+
+        // Shift turns a vertical wheel into horizontal scrolling over the table.
+        ui.handle_event(WindowEvent::Scroll {
+            position: center,
+            delta_x: 0.0,
+            delta_y: 100_000.0,
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            source: ScrollSource::Wheel,
+            phase: ScrollPhase::Single,
+            time: 15,
+        });
+        ui.update();
+        with_doc(|d| {
+            assert_eq!(
+                d.nodes[scroll_node].scroll.x, max_scroll,
+                "Shift+wheel scrolls the table horizontally"
+            );
+        });
+        ui.handle_event(WindowEvent::Scroll {
+            position: center,
+            delta_x: -100_000.0,
+            delta_y: 0.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Wheel,
+            phase: ScrollPhase::Single,
+            time: 18,
         });
         ui.update();
         let track = with_doc(|d| {
@@ -8901,19 +8965,206 @@ mod tests {
             })
         });
         let y = track.y as f32 + track.height as f32 * 0.5;
-        let start = PointF::new(track.x as f32 + 2.0, y);
+
+        // Clicking the track past the thumb jumps to the end and updates the
+        // native scroll offset the table paints and hit-tests with.
+        let click_x = track.right() as f32 - 1.0;
+        click(&mut ui, PointF::new(click_x, y), 20);
+        ui.update();
+        with_doc(|d| {
+            assert_eq!(
+                d.nodes[scroll_node].scroll.x, max_scroll,
+                "a scrollbar track click past the thumb reaches the end"
+            );
+        });
+        let thumb = with_doc(|d| {
+            let bar = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.visible
+                        && node.computed.background == HAIRLINE
+                        && node.rect.width > 100
+                        && node.rect.height >= 6
+                        && node.rect.height <= 12
+                })
+                .map(|(id, _)| id)
+                .expect("scrollbar track");
+            let thumb = d.nodes[bar]
+                .children
+                .iter()
+                .copied()
+                .find(|&child| d.nodes[child].computed.background == CONTROL_BORDER)
+                .expect("scrollbar thumb");
+            d.window_rect(thumb).expect("thumb laid out")
+        });
+        assert!(
+            (thumb.right() as f32 - track.right() as f32).abs() <= 2.0,
+            "the thumb reaches the right end after the track click: {thumb:?} in {track:?}"
+        );
+
+        // Reset left, then drag the thumb to the far right.
+        ui.handle_event(WindowEvent::Scroll {
+            position: center,
+            delta_x: -100_000.0,
+            delta_y: 0.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Wheel,
+            phase: ScrollPhase::Single,
+            time: 25,
+        });
+        ui.update();
+        let thumb = with_doc(|d| {
+            let bar = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.visible
+                        && node.computed.background == HAIRLINE
+                        && node.rect.width > 100
+                        && node.rect.height >= 6
+                        && node.rect.height <= 12
+                })
+                .map(|(id, _)| id)
+                .expect("scrollbar track");
+            let thumb = d.nodes[bar]
+                .children
+                .iter()
+                .copied()
+                .find(|&child| d.nodes[child].computed.background == CONTROL_BORDER)
+                .expect("scrollbar thumb");
+            d.window_rect(thumb).expect("thumb laid out")
+        });
+        let thumb_center = thumb.x as f32 + thumb.width as f32 * 0.5;
+        let start = PointF::new(thumb_center, y);
         let end = PointF::new(track.right() as f32 - 1.0, y);
-        press(&mut ui, start, 20);
+        press(&mut ui, start, 30);
         ui.handle_event(WindowEvent::PointerMoved {
             position: end,
             modifiers: Modifiers::default(),
         });
-        release(&mut ui, end, 25);
+        release(&mut ui, end, 35);
         ui.update();
         with_doc(|d| {
             assert_eq!(
                 d.nodes[scroll_node].scroll.x, max_scroll,
                 "dragging the thumb reaches the far right edge"
+            );
+        });
+    }
+
+    #[test]
+    fn scrolled_table_cells_hit_test_where_they_are_painted_and_hide_the_bar_when_narrow() {
+        let long = "長い列のテキスト".repeat(30);
+        let source = format!(
+            "| A | B | C | D | E |\n| :--- | :--- | :--- | :--- | :--- |\n| {long} | {long} | {long} | {long} | 末尾 |\n"
+        );
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        ui.update();
+        let (scroll_node, max_scroll) = with_doc(|d| {
+            let (id, node) = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.computed.overflow_x == Overflow::Scroll
+                        && !matches!(node.kind, NodeKind::Edit(_))
+                        && node.content_size.width > node.padding_abs().width
+                })
+                .expect("horizontal table scroller");
+            (id, node.content_size.width - node.padding_abs().width)
+        });
+        ui.handle_event(WindowEvent::Scroll {
+            position: cell_center(&proof, 0),
+            delta_x: 100_000.0,
+            delta_y: 0.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Wheel,
+            phase: ScrollPhase::Single,
+            time: 0,
+        });
+        ui.update();
+        with_doc(|d| {
+            assert_eq!(d.nodes[scroll_node].scroll.x, max_scroll);
+        });
+
+        // Click the bottom-right corner of the last cell, inside the hidden
+        // native scrollbar's grab zone: the click still places the caret at
+        // the end of that cell's text.
+        let cell = proof.cells.borrow()[9].rect().expect("last cell");
+        let point = PointF::new(cell.right() as f32 - 4.0, cell.bottom() as f32 - 3.0);
+        click(&mut ui, point, 10);
+        let field = proof.cells.borrow()[9].get().expect("last cell field");
+        with_doc(|d| {
+            assert_eq!(d.state.focused, Some(field), "the clicked cell has focus");
+            let caret = d.nodes[field].edit().expect("cell edit").selection_range();
+            assert_eq!(caret.0, caret.1, "the click collapses the selection");
+            assert!(
+                caret.0 > 0,
+                "the caret lands at the clicked end of the cell text"
+            );
+        });
+        typ(&mut ui, "Z");
+        named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        let after = proof.source.get_untracked();
+        assert!(
+            after.contains("末尾Z |"),
+            "the edited cell commits: {after}"
+        );
+
+        let narrow = Proof::new();
+        narrow
+            .source
+            .set("| 左 | 右 |\n| :--- | :--- |\n| a | b |\n".to_owned());
+        let _ui = mount(narrow.clone());
+        with_doc(|d| {
+            let scroller = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.computed.overflow_x == Overflow::Scroll
+                        && !matches!(node.kind, NodeKind::Edit(_))
+                })
+                .map(|(_, node)| node)
+                .expect("table viewport");
+            assert!(
+                scroller.content_size.width <= scroller.padding_abs().width,
+                "the narrow table fits its viewport"
+            );
+            assert!(
+                !d.nodes.iter().any(|(_, node)| {
+                    node.visible
+                        && node.computed.background == HAIRLINE
+                        && node.rect.width > 100
+                        && node.rect.height >= 6
+                        && node.rect.height <= 12
+                }),
+                "no scrollbar is shown when the columns fit"
+            );
+        });
+    }
+
+    #[test]
+    fn the_editor_and_table_cells_use_the_wide_accent_caret() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("| 左 | 右 |\n| :--- | :--- |\n| a | b |\n".to_owned());
+        let mut ui = mount(proof.clone());
+        ui.update();
+        proof.host.focus();
+        ui.update();
+        with_doc(|d| {
+            let host = proof.host.get().expect("editor host");
+            assert_eq!(d.nodes[host].computed.caret_color, Some(CARET));
+            let field = proof.cells.borrow()[2].get().expect("cell field");
+            assert_eq!(d.nodes[field].computed.caret_color, Some(CARET));
+            assert_eq!(
+                anti_webui::core::paint::caret_width(d),
+                2,
+                "the caret is two physical pixels wide at this scale"
             );
         });
     }

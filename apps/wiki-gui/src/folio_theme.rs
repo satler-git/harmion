@@ -29,6 +29,9 @@ pub(crate) const TEXT_MUTED: Color = Color::from_rgb(0x9d9ea5);
 pub(crate) const TEXT_FAINT: Color = Color::from_rgb(0x707177);
 pub(crate) const ACCENT: Color = Color::from_rgb(0xa3a6da);
 pub(crate) const ACCENT_QUIET: Color = Color::from_rgb(0x1e1f2f);
+/// Caret color: a bright accent tint that separates the caret from body text
+/// while keeping it quieter than pure white.
+pub(crate) const CARET: Color = Color::from_rgb(0xd6d8ff);
 pub(crate) const MISSING: Color = Color::from_rgb(0x878892);
 /// Unresolved body links sit closer to the body color than the link-panel
 /// grey so they read as quiet text rather than an error.

@@ -848,9 +848,10 @@ pub fn edit_text_origin(doc: &Document, id: NodeId) -> PointI {
     PointI::new(content.x - edit.scroll.x, y)
 }
 
-/// Caret width in physical pixels.
+/// Caret width in physical pixels: two logical pixels, so the caret stays a
+/// solid bar next to Japanese glyphs instead of thinning into a hairline.
 pub fn caret_width(doc: &Document) -> i32 {
-    doc.scale.px_min1(1.0)
+    doc.scale.px_min1(2.0)
 }
 
 /// The parts of a node's painting, chunked separately so that a change in one (a blinking caret,
@@ -2281,6 +2282,7 @@ fn dashed_runs(x0: i32, x1: i32, scale: f32) -> Vec<(i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::Scale;
 
     #[test]
     fn a_dashed_underline_has_two_on_and_three_off_logical_pixels() {
@@ -2291,5 +2293,22 @@ mod tests {
         assert_eq!(dashed_runs(0, 20, 2.0), vec![(0, 4), (10, 14)]);
         // A small scale still leaves at least a pixel on and off.
         assert_eq!(dashed_runs(0, 4, 0.1), vec![(0, 1), (2, 3)]);
+    }
+
+    #[test]
+    fn the_caret_is_two_logical_pixels_wide() {
+        let mut doc = Document::default();
+        for (scale, expected) in [
+            (Scale::ONE, 2),
+            (Scale(180), 3), // 1.5x
+            (Scale(240), 4), // 2x
+        ] {
+            doc.scale = scale;
+            assert_eq!(
+                caret_width(&doc),
+                expected,
+                "caret width at scale {scale:?}"
+            );
+        }
     }
 }

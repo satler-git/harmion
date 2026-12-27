@@ -25,9 +25,9 @@
 use super::*;
 use crate::editor_proof::{LinkGesture, link_gesture};
 use crate::folio_theme::{
-    ACCENT, ACCENT_QUIET, HAIRLINE, HAIRLINE_STRONG, LINE_EXCERPT, LINE_TITLE, MISSING,
-    RADIUS_PANEL, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT, TEXT_MUTED,
-    TYPE_CARD_EXCERPT, TYPE_CARD_TITLE,
+    ACCENT, ACCENT_QUIET, BG, CONTROL_BORDER, HAIRLINE, LINE_EXCERPT, LINE_TITLE, MISSING,
+    RADIUS_PANEL, RADIUS_ROUND, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT,
+    TEXT_MUTED, TYPE_CARD_EXCERPT, TYPE_CARD_TITLE,
 };
 use harmion_wiki_core::{CardExcerptLine, CardMarker, structured_card_excerpt_with};
 
@@ -65,6 +65,9 @@ const IMAGE_HEIGHT: f32 = 128.0;
 /// never shrinks below this.
 const IMAGE_MIN_HEIGHT: f32 = 96.0;
 const IMAGE_ICON: f32 = 24.0;
+const TASK_BOX_SIZE: f32 = 12.0;
+const TASK_GAP: f32 = 6.0;
+const TASK_CHECK_SIZE: f32 = 9.0;
 
 type CardClick = Rc<dyn Fn(LinkGesture)>;
 type IndexOpener = Rc<dyn Fn(usize, LinkGesture)>;
@@ -556,6 +559,7 @@ fn excerpt_area(
 
 fn excerpt_lines_view(lines: &[CardExcerptLine]) -> Div {
     let (sans, _) = super::fonts();
+    let text_center = excerpt_text_center(sans.as_str());
     let mut list = div().w_full().flex().flex_col();
     for line in lines {
         let bullet = matches!(line.marker, CardMarker::Bullet(_));
@@ -586,44 +590,75 @@ fn excerpt_lines_view(lines: &[CardExcerptLine]) -> Div {
                 .child(div().w(4.0_f32).flex_none());
         } else if let CardMarker::Task { checked } = line.marker {
             let mut box_view = div()
-                .size(9.0_f32)
+                .size(TASK_BOX_SIZE)
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(2.0_f32);
+                .rounded(RADIUS_ROUND);
             if checked {
-                box_view = box_view
-                    .bg(ACCENT_QUIET)
-                    .border(1.0_f32)
-                    .border_color(ACCENT)
-                    .child(icon(icons::CHECK, 7.0_f32).text_color(ACCENT));
+                box_view = box_view.bg(ACCENT).child(
+                    icon(icons::CHECK, TASK_CHECK_SIZE)
+                        .text_color(BG)
+                        .text_stroke(0.25_f32, BG),
+                );
             } else {
-                box_view = box_view.border(1.2_f32).border_color(HAIRLINE_STRONG);
+                box_view = box_view
+                    .bg(Color::TRANSPARENT)
+                    .border(1.0_f32)
+                    .border_color(CONTROL_BORDER);
             }
+            let box_top = (text_center - TASK_BOX_SIZE * 0.5).max(0.0);
             row = row
                 .child(
                     div()
-                        .w(9.0_f32)
+                        .w(TASK_BOX_SIZE)
                         .h(EXCERPT_SIZE * LINE_EXCERPT)
                         .flex_none()
                         .flex()
-                        .items_center()
-                        .child(box_view),
+                        .items_start()
+                        .justify_center()
+                        .child(box_view.mt(box_top)),
                 )
-                .child(div().w(3.0_f32).flex_none());
+                .child(div().w(TASK_GAP).flex_none());
         }
+        let checked = matches!(line.marker, CardMarker::Task { checked: true });
         row = row.child(
             text(line.text.clone())
                 .font_family(sans.as_str())
                 .text_size(EXCERPT_SIZE)
                 .line_height(LineHeight::Relative(LINE_EXCERPT))
-                .text_color(TEXT_MUTED)
+                .text_color(if checked { TEXT_FAINT } else { TEXT_MUTED })
                 .flex_1()
                 .min_w(0.0_f32),
         );
         list = list.child(row);
     }
     list
+}
+
+/// The vertical centre of the excerpt font's glyphs on one line, measured
+/// from the top of its line box. A task checkbox puts its centre here so it
+/// sits on the first text line instead of on the full line box's centre.
+fn excerpt_text_center(font: &str) -> f32 {
+    let line_height = EXCERPT_SIZE * LINE_EXCERPT;
+    let style = Style::default()
+        .font_family(font)
+        .text_size(EXCERPT_SIZE)
+        .line_height(LineHeight::Relative(LINE_EXCERPT));
+    let mut computed = ComputedStyle::default();
+    style.apply_to(&mut computed);
+    let shape = anti_webui::core::text::ShapeStyle::from_computed(&computed, Scale::ONE);
+    anti_webui::core::text::with_text(|ts| {
+        let mut layout = anti_webui::core::text::TextLayout::default();
+        layout.shape(ts, "あAg", 1, &shape);
+        layout.break_lines(None);
+        let Some(line) = layout.layout.lines().next() else {
+            return line_height * 0.5;
+        };
+        let metrics = line.metrics();
+        (metrics.content_block_min_coord + metrics.content_block_max_coord) * 0.5
+    })
 }
 
 /// The shared card chrome: fixed size, rounded, `SURFACE` that lifts to
@@ -1574,23 +1609,72 @@ mod tests {
             children(slot)[0]
         };
         let unchecked = task_box("todo");
+        let checked = task_box("done");
+        let todo = find_text("todo");
+        let done = find_text("done");
+        let rect = |id| {
+            with_doc(|d| {
+                let r = d.window_rect(id).expect("laid out");
+                (r.x, r.y, r.width, r.height)
+            })
+        };
         with_doc(|d| {
+            let node = &d.nodes[unchecked];
             assert_eq!(
-                d.nodes[unchecked].computed.border_color, HAIRLINE_STRONG,
+                node.computed.border_color, CONTROL_BORDER,
                 "the open task draws a quiet outline"
             );
-            assert!(d.nodes[unchecked].computed.border_left_width > 0.0);
-            assert!(d.nodes[unchecked].computed.background.is_transparent());
+            assert_eq!(node.computed.border_left_width, 1.0);
+            assert!(node.computed.background.is_transparent());
+            assert_eq!(node.computed.radius_top_left, RADIUS_ROUND);
         });
-        let checked = task_box("done");
+        with_doc(|d| {
+            let node = &d.nodes[checked];
+            assert_eq!(
+                node.computed.background, ACCENT,
+                "the completed task uses the accent face"
+            );
+            assert_eq!(node.computed.radius_top_left, RADIUS_ROUND);
+            let check = d
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| match &node.kind {
+                    NodeKind::Text(text) if text.text == icons::CHECK.ch.to_string() => {
+                        Some(node.computed.color)
+                    }
+                    _ => None,
+                })
+                .next();
+            assert_eq!(check, Some(BG), "the completed task draws its check");
+        });
+        let box_rect = rect(unchecked);
+        let checked_rect = rect(checked);
+        assert_eq!((box_rect.2, box_rect.3), (12, 12), "12px check box");
+        assert_eq!(
+            (checked_rect.2, checked_rect.3),
+            (12, 12),
+            "the completed box keeps the same size"
+        );
+        let todo_rect = rect(todo);
+        let gap = todo_rect.0 - (box_rect.0 + box_rect.2);
+        assert!(
+            (gap - 6).abs() <= 1,
+            "the checkbox sits 6px before the text: {gap}"
+        );
+        let box_center = box_rect.1 as f32 + box_rect.3 as f32 * 0.5;
+        let text_center = todo_rect.1 as f32 + todo_rect.3 as f32 * 0.5;
+        assert!(
+            (box_center - text_center).abs() <= 1.5,
+            "the box centers on the first text line: box {box_center}, text {text_center}"
+        );
         with_doc(|d| {
             assert_eq!(
-                d.nodes[checked].computed.background, ACCENT_QUIET,
-                "the completed task uses the quiet accent face"
+                d.nodes[todo].computed.color, TEXT_MUTED,
+                "an open task keeps the normal excerpt tone"
             );
-            assert!(
-                !d.nodes[checked].children.is_empty(),
-                "the completed task draws its check"
+            assert_eq!(
+                d.nodes[done].computed.color, TEXT_FAINT,
+                "a completed task mutes its text"
             );
         });
     }
