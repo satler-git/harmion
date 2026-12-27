@@ -150,6 +150,9 @@ fn current_template_label(state: &FolioState, field: TemplateField) -> (Option<S
                 .find(|(template_id, _)| template_id == id)
                 .map(|(_, title)| title.clone())
         })
+        // Keep a saved value visible while its template Content is still being
+        // loaded instead of falling back to "なし" for a real setting.
+        .or_else(|| current.clone())
         .unwrap_or_else(|| "なし".to_owned());
     (current, label)
 }

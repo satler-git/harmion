@@ -5702,17 +5702,7 @@ impl FolioState {
     /// falls back to the default daily body.
     fn daily_template(&self) -> Option<(String, harmion_wiki_core::TemplateContent)> {
         let summaries = self.summaries.get_untracked();
-        let settings = summaries
-            .iter()
-            .find(|summary| summary.kinds.iter().any(|kind| kind == "folio-settings"))
-            .or_else(|| {
-                summaries
-                    .iter()
-                    .find(|summary| summary.is_page() && summary.title == "設定")
-            })?;
-        let template_id = attribute_string(&settings.attributes, "user", "daily-template")
-            .or_else(|| attribute_string(&settings.attributes, "wiki", "daily-template"))?;
-        let template_id = template_id.trim().to_owned();
+        let template_id = settings_attribute_string(&summaries, "daily-template")?;
         if template_id.is_empty() || !summaries.iter().any(|summary| summary.id == template_id) {
             return None;
         }
@@ -5723,30 +5713,14 @@ impl FolioState {
         ))
     }
 
-    fn settings_summary(&self) -> Option<Summary> {
-        let summaries = self.summaries.get_untracked();
-        summaries
-            .iter()
-            .find(|summary| summary.kinds.iter().any(|kind| kind == "folio-settings"))
-            .or_else(|| {
-                summaries
-                    .iter()
-                    .find(|summary| summary.is_page() && summary.title == "設定")
-            })
-            .cloned()
-    }
-
     /// The configured new-page default template (`user.new-page-template`).
     /// A missing setting, missing target or failed read yields `None`.
     fn new_page_template(&self) -> Option<harmion_wiki_core::TemplateContent> {
-        let settings = self.settings_summary()?;
-        let template_id = attribute_string(&settings.attributes, "user", "new-page-template")?
-            .trim()
-            .to_owned();
+        let summaries = self.summaries.get_untracked();
+        let template_id = settings_attribute_string(&summaries, "new-page-template")?;
         if template_id.is_empty() {
             return None;
         }
-        let summaries = self.summaries.get_untracked();
         if !summaries.iter().any(|summary| summary.id == template_id) {
             return None;
         }
@@ -5902,21 +5876,7 @@ impl FolioState {
     /// `wiki.daily-template` remains readable for the daily template.
     pub(crate) fn settings_value(&self, key: &str) -> Option<String> {
         let summaries = self.summaries.get();
-        let summary = summaries
-            .iter()
-            .find(|summary| summary.kinds.iter().any(|kind| kind == "folio-settings"))
-            .or_else(|| {
-                summaries
-                    .iter()
-                    .find(|summary| summary.is_page() && summary.title == "設定")
-            })?;
-        let value = attribute_string(&summary.attributes, "user", key).or_else(|| {
-            (key == "daily-template")
-                .then(|| attribute_string(&summary.attributes, "wiki", key))
-                .flatten()
-        })?;
-        let value = value.trim();
-        (!value.is_empty()).then(|| value.to_owned())
+        settings_attribute_string(&summaries, key)
     }
 
     /// Template pages (`kind=template`) in title order for the settings picker.
@@ -5939,9 +5899,48 @@ impl FolioState {
     }
 
     pub(crate) fn open_settings(&self) {
+        self.refresh_settings_data();
         self.settings.close_picker();
         self.settings.error.set(None);
         self.settings.open.set(true);
+    }
+
+    /// Loads the latest settings list and attributes before the modal renders.
+    /// The initial list may be an offline cache, and a template referenced by a
+    /// saved value may be missing until its Content is read; resolving the
+    /// picker's label before either arrives would show `なし` for a real value.
+    fn refresh_settings_data(&self) {
+        if let Ok(summaries) = self.source.refresh() {
+            self.summaries.set(summaries);
+            self.rebuild_titles();
+        } else {
+            self.status.set(self.source.status());
+        }
+        let candidates: Vec<String> = settings_summaries(&self.summaries.get_untracked())
+            .into_iter()
+            .map(|summary| summary.id.clone())
+            .collect();
+        for id in candidates {
+            if let Ok(workspace) = self.source.workspace(&id) {
+                self.upsert_summary(Summary::from(&workspace.page));
+            }
+        }
+        for key in ["daily-template", "new-page-template"] {
+            let summaries = self.summaries.get_untracked();
+            let Some(template_id) = settings_attribute_string(&summaries, key) else {
+                continue;
+            };
+            let known = summaries.iter().any(|summary| {
+                summary.id == template_id
+                    && summary.is_page()
+                    && summary.kinds.iter().any(|kind| kind == "template")
+            });
+            if !known && let Ok(workspace) = self.source.workspace(&template_id) {
+                self.upsert_summary(Summary::from(&workspace.page));
+            }
+        }
+        self.rebuild_titles();
+        self.status.set(self.source.status());
     }
 
     pub(crate) fn close_settings(&self) {
@@ -5954,7 +5953,11 @@ impl FolioState {
     /// Persist one `user.*` settings key immediately, creating the
     /// `folio-settings` Content on first use. Non-user attributes are kept.
     pub(crate) fn set_user_setting(&self, key: &str, value: Option<&str>) -> Result<(), String> {
-        let existing = self.settings_summary();
+        let candidates: Vec<Summary> = settings_summaries(&self.summaries.get_untracked())
+            .into_iter()
+            .cloned()
+            .collect();
+        let existing = candidates.first().cloned();
         let mut attributes = existing
             .as_ref()
             .map(|summary| summary.attributes.clone())
@@ -5974,13 +5977,9 @@ impl FolioState {
             attributes.retain(|attribute| !(attribute.namespace == "user" && attribute.key == key));
         }
         if let Some(summary) = existing {
-            if summary.attributes == attributes {
-                if key == "home-sort" {
-                    self.home_sort.set(home_sort_from_value(value));
-                }
-                return Ok(());
+            if summary.attributes != attributes {
+                self.save_page_attributes(&summary.id, summary.rev, &attributes)?;
             }
-            self.save_page_attributes(&summary.id, summary.rev, &attributes)?;
         } else {
             let content = match self.source.create_page_with(
                 "Folio 設定",
@@ -5998,6 +5997,22 @@ impl FolioState {
             self.upsert_summary(Summary::from(&content));
             self.rebuild_titles();
             self.status.set(self.source.status());
+        }
+        // Removing a setting must remove it from older duplicate settings
+        // Contents too; otherwise the read merge would bring it back.
+        if value.is_none() {
+            for other in candidates.iter().skip(1) {
+                if !other
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.namespace == "user" && attribute.key == key)
+                {
+                    continue;
+                }
+                let mut others = other.attributes.clone();
+                others.retain(|attribute| !(attribute.namespace == "user" && attribute.key == key));
+                self.save_page_attributes(&other.id, other.rev, &others)?;
+            }
         }
         if key == "home-sort" {
             self.home_sort.set(home_sort_from_value(value));
@@ -8323,17 +8338,59 @@ fn parse_iso_date(value: &str) -> Option<Date> {
 }
 
 /// `user.daily-day-start-hour` from the settings Content in `summaries`.
-fn daily_start_hour_for_summaries(summaries: &[Summary]) -> u8 {
-    let settings = summaries
+/// Every Content that can carry Folio settings, in read priority order:
+/// `kind=folio-settings` first (newest write first, then Content ID), then the
+/// older title-`設定` pages (newest first). Several of these can exist after a
+/// migration or when both Android and Desktop created one; reads merge them
+/// key by key in this order and writes go to the first one.
+fn settings_summaries(summaries: &[Summary]) -> Vec<&Summary> {
+    let mut tagged: Vec<&Summary> = summaries
         .iter()
-        .find(|summary| summary.kinds.iter().any(|kind| kind == "folio-settings"))
-        .or_else(|| {
-            summaries
-                .iter()
-                .find(|summary| summary.is_page() && summary.title == "設定")
+        .filter(|summary| summary.kinds.iter().any(|kind| kind == "folio-settings"))
+        .collect();
+    tagged.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut legacy: Vec<&Summary> = summaries
+        .iter()
+        .filter(|summary| {
+            !summary.kinds.iter().any(|kind| kind == "folio-settings")
+                && summary.is_page()
+                && summary.title == "設定"
+        })
+        .collect();
+    legacy.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    tagged.extend(legacy);
+    tagged
+}
+
+/// One `user.*` setting merged over every settings candidate. The legacy
+/// `wiki.daily-template` is still accepted for the daily template.
+fn settings_attribute_string(summaries: &[Summary], key: &str) -> Option<String> {
+    for summary in settings_summaries(summaries) {
+        let value = attribute_string(&summary.attributes, "user", key).or_else(|| {
+            (key == "daily-template")
+                .then(|| attribute_string(&summary.attributes, "wiki", key))
+                .flatten()
         });
-    let value = settings
-        .and_then(|summary| attribute_string(&summary.attributes, "user", "daily-day-start-hour"));
+        if let Some(value) = value {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn daily_start_hour_for_summaries(summaries: &[Summary]) -> u8 {
+    let value = settings_attribute_string(summaries, "daily-day-start-hour");
     daily_start_hour(value.as_deref())
 }
 
@@ -33309,6 +33366,165 @@ mod tests {
             attribute(&attrs, "wiki", "schema"),
             Some(&json!("1")),
             "Android's existing attributes are preserved"
+        );
+    }
+
+    #[test]
+    fn duplicate_settings_contents_merge_on_read_and_remove_from_all() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        seed_template(&source, "tpl1", "Daily Tpl", "{title}", &[]);
+        source.seed_page(
+            "set-old",
+            "設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[("wiki", "schema", "1"), ("user", "daily-template", "tpl1")],
+        );
+        source.seed_page(
+            "set-new",
+            "Folio 設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[("user", "home-sort", "linked")],
+        );
+        for summary in source.summaries.borrow_mut().iter_mut() {
+            summary.updated_at = match summary.id.as_str() {
+                "set-old" => 100,
+                "set-new" => 300,
+                _ => summary.updated_at,
+            };
+        }
+        for (id, updated_at) in [("set-old", 100), ("set-new", 300)] {
+            if let Some(workspace) = source.workspaces.borrow_mut().get_mut(id) {
+                workspace.page.updated_at = updated_at;
+            }
+        }
+        // Put the older duplicate first in the list so the sort, not the
+        // input order, has to pick the primary settings Content.
+        source
+            .summaries
+            .borrow_mut()
+            .sort_by(|a, b| b.id.cmp(&a.id));
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+        ui.update();
+        assert_eq!(
+            state.settings_value("daily-template").as_deref(),
+            Some("tpl1"),
+            "a value stored in an older duplicate is still read"
+        );
+        assert_eq!(
+            state.settings_value("home-sort").as_deref(),
+            Some("linked"),
+            "a value stored in the newer duplicate is read"
+        );
+        assert!(
+            visible_text().contains("Daily Tpl"),
+            "the saved template resolves to its title: {}",
+            visible_text()
+        );
+
+        state
+            .set_user_setting("new-page-template", Some("tpl1"))
+            .expect("write the newer settings Content");
+        {
+            let workspaces = source.workspaces.borrow();
+            let newer = &workspaces.get("set-new").expect("new").page.attributes;
+            let older = &workspaces.get("set-old").expect("old").page.attributes;
+            assert_eq!(
+                attribute_string(newer, "user", "new-page-template").as_deref(),
+                Some("tpl1")
+            );
+            assert_eq!(
+                attribute_string(newer, "user", "home-sort").as_deref(),
+                Some("linked")
+            );
+            assert_eq!(attribute_string(older, "user", "new-page-template"), None);
+            assert_eq!(
+                attribute_string(older, "user", "daily-template").as_deref(),
+                Some("tpl1"),
+                "writing the primary keeps the older duplicate intact"
+            );
+        }
+
+        state
+            .set_user_setting("daily-template", None)
+            .expect("remove from every duplicate");
+        {
+            let workspaces = source.workspaces.borrow();
+            for id in ["set-new", "set-old"] {
+                let attributes = &workspaces.get(id).expect(id).page.attributes;
+                assert_eq!(
+                    attribute_string(attributes, "user", "daily-template"),
+                    None,
+                    "{id} must not resurrect the removed setting"
+                );
+            }
+        }
+        assert_eq!(state.settings_value("daily-template"), None);
+    }
+
+    #[test]
+    fn opening_settings_loads_stale_attributes_and_referenced_templates_first() {
+        let source = FakeSource::new(&[("p1", "One", "body")]);
+        source.seed_page(
+            "tpl-late",
+            "Late Tpl",
+            "{title}",
+            &["wiki", "template"],
+            &[],
+        );
+        source.seed_page(
+            "set1",
+            "Folio 設定",
+            "",
+            &["wiki", "folio-settings"],
+            &[
+                ("user", "daily-template", "tpl-late"),
+                ("user", "home-sort", "orphan"),
+            ],
+        );
+        // Model a stale startup list: the settings summary has lost its
+        // attributes and the referenced template is not in the list yet.
+        source
+            .summaries
+            .borrow_mut()
+            .retain(|summary| summary.id != "tpl-late");
+        for summary in source.summaries.borrow_mut().iter_mut() {
+            if summary.id == "set1" {
+                summary.attributes.clear();
+            }
+        }
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        assert_eq!(
+            state.settings_value("daily-template"),
+            None,
+            "the stale list has no saved attribute yet"
+        );
+
+        shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+        ui.update();
+
+        assert_eq!(
+            state.settings_value("daily-template").as_deref(),
+            Some("tpl-late"),
+            "opening the modal reloads the latest attributes"
+        );
+        assert_eq!(state.settings_value("home-sort").as_deref(), Some("orphan"));
+        assert!(
+            state
+                .settings_template_options()
+                .iter()
+                .any(|(id, title)| id == "tpl-late" && title == "Late Tpl"),
+            "the referenced template is loaded into the picker before labels resolve"
+        );
+        let text = visible_text();
+        assert!(
+            text.contains("Late Tpl"),
+            "the saved template shows its title, not なし: {text}"
         );
     }
 
