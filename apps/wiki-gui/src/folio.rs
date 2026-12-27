@@ -441,6 +441,10 @@ struct DocumentBuffer {
     /// basis refresh finish. Keeping it here serializes title and body writes
     /// against one revision instead of racing them into a self-conflict.
     pending_title: RefCell<Option<PendingTitle>>,
+    /// Set while `update_meta` for the title is in flight. A title change that
+    /// arrives during that call joins the same pending queue instead of using
+    /// the revision the response is about to return.
+    title_in_flight: Cell<bool>,
     /// Bumped on every edit. A save applies its result only when this still
     /// matches the value captured before the request, so an older response
     /// never overwrites newer edits.
@@ -530,6 +534,7 @@ impl DocumentBuffer {
             title_draft: signal(String::new()),
             title_error: signal(None),
             pending_title: RefCell::new(None),
+            title_in_flight: Cell::new(false),
             save_generation: Cell::new(0),
             basis: RefCell::new(WriteBasis::default()),
             pending_write: RefCell::new(None),
@@ -1244,11 +1249,12 @@ struct RenamePending {
 #[derive(Clone)]
 struct PendingTitle {
     title: String,
-    /// Old body when this commit rewrote the body's leading `# <title>`
-    /// heading. A failed heading save restores it before reporting the failure.
+    /// Old body before the first heading rewrite in this rename chain. A
+    /// failed heading save restores it before reporting the failure.
     heading_old_body: Option<String>,
-    /// The rewritten body the heading save is expected to store.
-    rewritten_body: Option<String>,
+    /// The title the body's leading `# <title>` heading currently shows, when
+    /// this chain has rewritten it. A newer queued title rewrites it again.
+    heading_title: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1305,8 +1311,13 @@ pub(crate) struct FolioState {
     rename_prompt: Signal<Option<RenamePrompt>>,
     /// A short failure notice keyed by the renamed page id.
     rename_notice: Signal<Option<(String, String)>>,
+    /// While the backlink update is running: disables the prompt's button and
+    /// switches its label to `更新中…`.
+    rename_updating: Signal<bool>,
+    /// A quiet transient status line after the backlink update finishes.
+    rename_toast: Signal<Option<String>>,
     /// Pages whose backlink rewrite is still waiting for its save to settle.
-    rename_pending: RefCell<Option<RenamePending>>,
+    rename_pending: Rc<RefCell<Option<RenamePending>>>,
     /// The tab right-click menu, anchored at the pointer's window position.
     tab_menu: Signal<Option<TabMenu>>,
     /// The body link's right-click menu, anchored at the pointer.
@@ -1643,7 +1654,9 @@ impl FolioState {
             palette_input: node_ref(),
             rename_prompt: signal(None),
             rename_notice: signal(None),
-            rename_pending: RefCell::new(None),
+            rename_updating: signal(false),
+            rename_toast: signal(None),
+            rename_pending: Rc::new(RefCell::new(None)),
             tab_menu: signal(None),
             link_menu: signal(None),
             palette_search_token: Rc::new(Cell::new(0)),
@@ -2271,6 +2284,7 @@ impl FolioState {
         buffer.title_error.set(None);
         buffer.title_draft.set(page.title.clone());
         buffer.pending_title.borrow_mut().take();
+        buffer.title_in_flight.set(false);
         self.clear_save_problem(id);
         if update_summary_counts {
             self.update_summary_counts(id, &links);
@@ -3338,6 +3352,7 @@ impl FolioState {
         buffer.deleted.set(true);
         buffer.pending_workspace.borrow_mut().take();
         buffer.pending_title.borrow_mut().take();
+        buffer.title_in_flight.set(false);
         buffer.conflict.set(None);
         buffer.save_error.set(Some("削除されました".to_owned()));
         buffer.title_error.set(None);
@@ -4277,6 +4292,7 @@ impl FolioState {
         // Not a save failure: the server answered, and Folio does not resolve.
         buffer.save_error.set(None);
         buffer.title_error.set(None);
+        buffer.title_in_flight.set(false);
         buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
         buffer.conflict.set(Some(conflict.clone()));
         self.clear_save_problem(id);
@@ -7184,6 +7200,7 @@ impl FolioState {
         if self.rename_pending.borrow().is_some() {
             return;
         }
+        self.rename_updating.set(true);
         // Keep the temporary buffers opened for this batch alive until the
         // pending poll inspects their save results; a clean receipt would
         // otherwise release an unreferenced buffer before it is checked.
@@ -7258,11 +7275,14 @@ impl FolioState {
         pending.remaining = still;
         if !pending.remaining.is_empty() {
             *self.rename_pending.borrow_mut() = Some(pending);
+            self.rename_updating.set(true);
             return;
         }
+        self.rename_updating.set(false);
         for id in release {
             self.release_buffer_if_unused(&id);
         }
+        let total = pending.prompt.pages.len();
         if self.rename_prompt.get_untracked().is_some_and(|prompt| {
             prompt.source_id == pending.prompt.source_id
                 && prompt.old_title == pending.prompt.old_title
@@ -7274,7 +7294,21 @@ impl FolioState {
                 pending.prompt.source_id.clone(),
                 format!("{} ページを更新できませんでした", pending.failed),
             )));
+        } else if total > 0 {
+            self.show_rename_toast(format!("他 {total} ページの参照を更新しました"));
         }
+    }
+
+    /// Shows the quiet status line after the backlink update finishes and
+    /// clears it after a moment, unless a newer notice replaced it.
+    fn show_rename_toast(&self, message: String) {
+        self.rename_toast.set(Some(message.clone()));
+        let state = self.clone();
+        set_timeout(Duration::from_millis(2_500), move || {
+            if state.rename_toast.get_untracked().as_deref() == Some(message.as_str()) {
+                state.rename_toast.set(None);
+            }
+        });
     }
 
     /// Commits an in-place title edit (FR-09). An empty title is rejected; a
@@ -7308,11 +7342,18 @@ impl FolioState {
             buffer.title_draft.set(title.to_owned());
             return;
         }
-        // A previous title commit is waiting for this Content's body write.
-        // Keep the newest title and let the save pump finish it after the body.
-        if buffer.pending_title.borrow().is_some() {
+        // A previous title commit is waiting for this Content's body write or
+        // for its `update_meta` response. Keep the newest title and let the
+        // queue finish it with the revision/basis that response carries.
+        if buffer.pending_title.borrow().is_some() || buffer.title_in_flight.get() {
             if let Some(pending) = buffer.pending_title.borrow_mut().as_mut() {
                 pending.title = title.to_owned();
+            } else {
+                *buffer.pending_title.borrow_mut() = Some(PendingTitle {
+                    title: title.to_owned(),
+                    heading_old_body: None,
+                    heading_title: None,
+                });
             }
             return;
         }
@@ -7353,7 +7394,7 @@ impl FolioState {
                     *buffer.pending_title.borrow_mut() = Some(PendingTitle {
                         title: title.to_owned(),
                         heading_old_body: Some(body),
-                        rewritten_body: Some(renamed),
+                        heading_title: Some(title.to_owned()),
                     });
                     return;
                 }
@@ -7376,7 +7417,7 @@ impl FolioState {
             *buffer.pending_title.borrow_mut() = Some(PendingTitle {
                 title: title.to_owned(),
                 heading_old_body: None,
-                rewritten_body: None,
+                heading_title: None,
             });
             return;
         }
@@ -7423,9 +7464,12 @@ impl FolioState {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
-        let Some(pending) = buffer.pending_title.borrow().clone() else {
+        let Some(mut pending) = buffer.pending_title.borrow().clone() else {
             return;
         };
+        if buffer.title_in_flight.get() {
+            return;
+        }
         if self.pending_write(id).is_some() || self.pending_basis(id) {
             return;
         }
@@ -7435,20 +7479,75 @@ impl FolioState {
             *buffer.pending_title.borrow_mut() = None;
             return;
         }
-        if let Some(rewritten) = &pending.rewritten_body {
-            if buffer.deleted.get()
-                || buffer.load_error.get_untracked().is_some()
-                || buffer.save_error.get_untracked().is_some()
+        if buffer.deleted.get()
+            || buffer.load_error.get_untracked().is_some()
+            || buffer.save_error.get_untracked().is_some()
+        {
+            *buffer.pending_title.borrow_mut() = None;
+            self.revert_heading_rewrite(id, pending.heading_old_body.as_deref());
+            return;
+        }
+        if buffer.dirty.get() {
+            // Newer input arrived while the previous plan was running; the
+            // heading must be on the server before `update_meta`.
+            self.save_document_inner(id, false);
+            if buffer
+                .pending_title
+                .borrow()
+                .as_ref()
+                .is_none_or(|current| {
+                    current.title != pending.title || current.heading_title != pending.heading_title
+                })
             {
+                // The nested pump pass already finished (or replaced) this
+                // pending title.
+                return;
+            }
+            if buffer.conflict.get_untracked().is_some() {
+                *buffer.pending_title.borrow_mut() = None;
+                return;
+            }
+            if self.pending_write(id).is_some() || self.pending_basis(id) {
+                return;
+            }
+            if buffer.save_error.get_untracked().is_some() {
                 *buffer.pending_title.borrow_mut() = None;
                 self.revert_heading_rewrite(id, pending.heading_old_body.as_deref());
                 return;
             }
-            if !bodies_match(&buffer.saved_body.borrow(), rewritten) {
-                if buffer.dirty.get() {
-                    // The heading change has not been stored yet (newer input
-                    // kept it dirty or the first plan was for an older body).
+        }
+        // Keep the leading `# <title>` heading in step with the newest queued
+        // title. This also repairs a title change queued while an earlier
+        // `update_meta` was in flight.
+        let body_now = buffer.text.get_untracked();
+        let saved_title = buffer.saved_title.borrow().clone();
+        let heading_from = pending.heading_title.clone().or_else(|| {
+            (leading_title_heading(&body_now).as_deref() == Some(saved_title.as_str()))
+                .then(|| saved_title.clone())
+        });
+        if let Some(from) = heading_from {
+            if from != pending.title {
+                if let Some(rewritten) = sync_title_heading(&body_now, &from, &pending.title) {
+                    if pending.heading_old_body.is_none() {
+                        pending.heading_old_body = Some(body_now);
+                    }
+                    pending.heading_title = Some(pending.title.clone());
+                    *buffer.pending_title.borrow_mut() = Some(pending.clone());
+                    buffer.text.set(rewritten.clone());
+                    self.on_buffer_change(id, &rewritten);
                     self.save_document_inner(id, false);
+                    if buffer
+                        .pending_title
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|current| {
+                            current.title != pending.title
+                                || current.heading_title != pending.heading_title
+                        })
+                    {
+                        // The nested pump pass already applied this title.
+                        return;
+                    }
                     if buffer.conflict.get_untracked().is_some() {
                         *buffer.pending_title.borrow_mut() = None;
                         return;
@@ -7461,14 +7560,13 @@ impl FolioState {
                         self.revert_heading_rewrite(id, pending.heading_old_body.as_deref());
                         return;
                     }
+                } else {
+                    pending.heading_title = None;
+                    *buffer.pending_title.borrow_mut() = Some(pending.clone());
                 }
-                if buffer.text.get_untracked() == *rewritten
-                    && !bodies_match(&buffer.saved_body.borrow(), rewritten)
-                {
-                    *buffer.pending_title.borrow_mut() = None;
-                    self.revert_heading_rewrite(id, pending.heading_old_body.as_deref());
-                    return;
-                }
+            } else {
+                pending.heading_title = Some(from);
+                *buffer.pending_title.borrow_mut() = Some(pending.clone());
             }
         }
         *buffer.pending_title.borrow_mut() = None;
@@ -7490,13 +7588,19 @@ impl FolioState {
         } else {
             Vec::new()
         };
-        match self.source.update_title(id, rev, title) {
+        buffer.title_in_flight.set(true);
+        let result = self.source.update_title(id, rev, title);
+        buffer.title_in_flight.set(false);
+        match result {
             Ok(content) => {
                 {
                     let identity = self.source.identity();
                     let mut log = self.write_log.borrow_mut();
                     log.record_body(&identity, id, &content.body);
                     log.record_version(&identity, id, &content.update_id);
+                    if let Some(body_update_id) = &content.body_update_id {
+                        log.record_version(&identity, id, body_update_id);
+                    }
                 }
                 // update_meta bumps the revision even though the body is unchanged.
                 buffer.rev.set(content.rev);
@@ -7540,9 +7644,19 @@ impl FolioState {
                 {
                     self.rename_prompt.set(None);
                 }
+                // A title change may have arrived while this `update_meta`
+                // was in flight; it now runs against the response's basis.
+                self.continue_pending_title(id);
                 self.release_buffer_if_unused(id);
             }
             Err(error) => {
+                if let Some(buffer) = self.buffer(id)
+                    && let Some(pending) = buffer.pending_title.borrow_mut().take()
+                {
+                    // A newer title was typed while the failed update was in
+                    // flight; keep it in the draft instead of reverting it.
+                    buffer.title_draft.set(pending.title);
+                }
                 if let Some(conflict) = error.conflict() {
                     // Same path as a body conflict: the title draft stays and
                     // the notice takes over from the inline title error.
@@ -8151,6 +8265,19 @@ fn sync_title_heading(body: &str, old: &str, new: &str) -> Option<String> {
     None
 }
 
+/// The title in the body's leading `# <title>` heading, when the first
+/// non-empty line is one.
+fn leading_title_heading(body: &str) -> Option<String> {
+    for line in body.split_inclusive('\n') {
+        let content = line.trim_end_matches('\n').trim_end_matches('\r');
+        if content.trim().is_empty() {
+            continue;
+        }
+        return content.strip_prefix("# ").map(str::to_owned);
+    }
+    None
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -8588,11 +8715,10 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .font_family(sans.as_str())
         .on_key_down(move |event| handle_key(&key_state, event))
         .on_click(move |_event| {
-            // An outside click closes the non-modal status popover and the
-            // rename prompt without preventing the click that landed on the
-            // page behind it.
+            // An outside click closes the non-modal status popover without
+            // preventing the click that landed on the page behind it. The
+            // rename prompt stays until its explicit dismissals.
             status_click_state.dismiss_menus();
-            status_click_state.close_rename_prompt();
             if status_click_state.status_open.get_untracked() {
                 status_click_state.close_status();
             }
@@ -8625,6 +8751,38 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             move || find_bar(&state, find_width)
         }))
         .child(status_trigger(state))
+        .child(dyn_view({
+            let state = state.clone();
+            move || {
+                let Some(message) = state.rename_toast.get() else {
+                    return div().into_view();
+                };
+                div()
+                    .absolute()
+                    .left(0.0_f32)
+                    .right(0.0_f32)
+                    .bottom(24.0_f32)
+                    .flex()
+                    .justify_center()
+                    .pointer_events_none()
+                    .child(
+                        div()
+                            .px(14.0_f32)
+                            .py(8.0_f32)
+                            .rounded(RADIUS_CONTROL)
+                            .bg(ELEVATED)
+                            .border(1.0_f32)
+                            .border_color(HAIRLINE)
+                            .child(
+                                text(message)
+                                    .font_family(sans.as_str())
+                                    .text_size(TYPE_CAPTION)
+                                    .text_color(TEXT_MUTED),
+                            ),
+                    )
+                    .into_view()
+            }
+        }))
         .child({
             let create_state = state.clone();
             let on_create: Rc<dyn Fn(&str)> =
@@ -12077,14 +12235,18 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
                 if prompt.source_id != prompt_id {
                     return div().into_view();
                 }
-                let updating = prompt_state.rename_pending.borrow().is_some();
+                let updating = prompt_state.rename_updating.get();
                 let update_state = prompt_state.clone();
                 let close_state = prompt_state.clone();
-                let update_label = text("更新".to_owned())
-                    .font_family(sans())
-                    .text_size(TYPE_CAPTION)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if updating { TEXT_FAINT } else { ACCENT });
+                let update_label = text(if updating {
+                    "更新中…".to_owned()
+                } else {
+                    "更新".to_owned()
+                })
+                .font_family(sans())
+                .text_size(TYPE_CAPTION)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if updating { TEXT_FAINT } else { ACCENT });
                 div()
                     .absolute()
                     .right(0.0_f32)
@@ -14700,12 +14862,6 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         }
         return;
     }
-    // Any key is an interaction outside the transient rename prompt. Enter is
-    // skipped because it is the key that commits the title and offers the
-    // prompt; that same bubbled event must not close it right away.
-    if event.key != Key::Named(NamedKey::Enter) {
-        state.close_rename_prompt();
-    }
     if state.palette_open.get_untracked() {
         // If focus fell outside the modal, keys bring focus back to its input
         // instead of being swallowed by the root branch.
@@ -14814,6 +14970,13 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     if state.find.open.get_untracked() && event.key == Key::Named(NamedKey::Escape) {
         event.prevent_default();
         state.close_find();
+        return;
+    }
+    // The rename prompt is dismissed explicitly: its × button, Escape, leaving
+    // the tab/page, or editing the title again. Other interactions keep it.
+    if event.key == Key::Named(NamedKey::Escape) && state.rename_prompt.get_untracked().is_some() {
+        event.prevent_default();
+        state.close_rename_prompt();
         return;
     }
     // If focus somehow fell out of the find inputs (for example onto the
@@ -15039,6 +15202,9 @@ mod tests {
         /// Runs while save_plan is inside the "network" call, to model local
         /// input arriving before the receipt returns.
         during_save: RefCell<Option<Box<dyn FnOnce()>>>,
+        /// Runs while update_title is inside the "network" call, to model a
+        /// newer title change arriving before the response is applied.
+        during_title_update: RefCell<Option<Box<dyn FnOnce()>>>,
         subscription_checkpoints: RefCell<BTreeMap<String, SubscriptionCheckpoint>>,
     }
 
@@ -15223,6 +15389,7 @@ mod tests {
                 conflicts_omitted: Cell::new(false),
                 save_missing_as_not_found: Cell::new(false),
                 during_save: RefCell::new(None),
+                during_title_update: RefCell::new(None),
                 subscription_checkpoints: RefCell::new(BTreeMap::new()),
             })
         }
@@ -15881,6 +16048,9 @@ mod tests {
             self.title_updates
                 .borrow_mut()
                 .push((id.to_owned(), rev, title.to_owned()));
+            if let Some(hook) = self.during_title_update.borrow_mut().take() {
+                hook();
+            }
             let mut workspaces = self.workspaces.borrow_mut();
             let workspace = workspaces
                 .get_mut(id)
@@ -19753,6 +19923,55 @@ mod tests {
     }
 
     #[test]
+    fn the_backlink_update_button_shows_progress_then_a_toast() {
+        let source = FakeSource::new(&[("p1", "Old", "body"), ("p2", "Other", "see [[Old]]")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source.clone(), true, runner.clone());
+        let mut ui = mount(state.clone());
+
+        submit_title(&mut ui, &state, "p1", "New");
+        ui.update();
+        assert!(visible_text().contains("他 1 ページの参照も更新"));
+        click_text_with(&mut ui, "更新", Modifiers::default());
+        ui.update();
+        assert!(
+            state.rename_updating.get_untracked(),
+            "the update is running until its save settles"
+        );
+        assert!(
+            visible_text().contains("更新中…"),
+            "the button shows its busy label: {}",
+            visible_text()
+        );
+        assert!(
+            state.rename_prompt.get_untracked().is_some(),
+            "the prompt stays open while the update runs"
+        );
+        let plan = runner
+            .plans
+            .borrow()
+            .iter()
+            .find(|plan| plan.operations[0].id == "p2")
+            .cloned()
+            .expect("the backlink save is planned");
+        let receipt = source.save_plan(&plan).expect("backlink save accepted");
+        runner.push(SaveEvent::Plan {
+            request_id: plan.request_id.clone(),
+            result: Ok(receipt),
+        });
+        state.pump_save_events();
+        ui.update();
+
+        assert!(!state.rename_updating.get_untracked());
+        assert!(state.rename_prompt.get_untracked().is_none());
+        assert_eq!(
+            state.rename_toast.get_untracked().as_deref(),
+            Some("他 1 ページの参照を更新しました")
+        );
+        assert!(visible_text().contains("他 1 ページの参照を更新しました"));
+    }
+
+    #[test]
     fn a_failed_backlink_update_reports_the_failed_count_and_closes_the_prompt() {
         let source = FakeSource::new(&[
             ("p1", "Old", "body"),
@@ -19796,7 +20015,8 @@ mod tests {
         ui.update();
         assert!(state.rename_prompt.get_untracked().is_none());
 
-        // Any other interaction (a click outside) closes it too.
+        // A click outside the prompt must not dismiss it: the update button
+        // would otherwise become unreachable after any stray click.
         state.rename_prompt.set(Some(RenamePrompt {
             source_id: "p1".to_owned(),
             old_title: "Old".to_owned(),
@@ -19805,7 +20025,11 @@ mod tests {
         }));
         ui.update();
         click_point(&mut ui, PointF::new(4.0, 4.0));
-        assert!(state.rename_prompt.get_untracked().is_none());
+        ui.update();
+        assert!(
+            state.rename_prompt.get_untracked().is_some(),
+            "an outside click keeps the rename prompt"
+        );
 
         // Editing the title again closes a newly offered prompt.
         state
@@ -20037,6 +20261,193 @@ mod tests {
         );
         assert!(buffer.dirty.get());
         assert_eq!(*buffer.saved_title.borrow(), "New");
+    }
+
+    #[test]
+    fn rapid_consecutive_title_renames_do_not_self_conflict() {
+        let source = FakeSource::new(&[("p1", "Old", "# Old\n\nbody")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        submit_title(&mut ui, &state, "p1", "Two");
+        ui.update();
+        submit_title(&mut ui, &state, "p1", "Three");
+        ui.update();
+        submit_title(&mut ui, &state, "p1", "Four");
+        ui.update();
+
+        let buffer = buffer_of(&state, "p1");
+        assert!(
+            buffer.conflict.get_untracked().is_none(),
+            "rapid renames are serialized instead of self-conflicting"
+        );
+        assert_eq!(buffer.saved_title.borrow().as_str(), "Four");
+        assert_eq!(buffer.text.get_untracked(), "# Four\n\nbody");
+        assert_eq!(state.tabs.get_untracked()[0].title, "Four");
+        let updates = source.title_updates.borrow();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|(_, _, title)| title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Two", "Three", "Four"]
+        );
+        assert!(
+            updates.windows(2).all(|pair| pair[0].1 < pair[1].1),
+            "each rename uses the revision returned by the previous write: {updates:?}"
+        );
+        assert!(
+            !visible_text().contains("別の端末で更新されました"),
+            "{}",
+            visible_text()
+        );
+    }
+
+    #[test]
+    fn queued_title_renames_keep_the_latest_heading_before_update_meta() {
+        let source = FakeSource::new(&[("p1", "Old", "# Old\n\nbody")]);
+        let runner = ManualRunner::new(true);
+        let state = FolioState::new_with_runner(source.clone(), true, runner.clone());
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+
+        submit_title(&mut ui, &state, "p1", "Two");
+        ui.update();
+        assert_eq!(runner.plans.borrow().len(), 1);
+        assert!(
+            source.title_updates.borrow().is_empty(),
+            "the title waits for the heading save receipt"
+        );
+        submit_title(&mut ui, &state, "p1", "Three");
+        ui.update();
+        submit_title(&mut ui, &state, "p1", "Four");
+        ui.update();
+        assert_eq!(
+            buffer
+                .pending_title
+                .borrow()
+                .as_ref()
+                .map(|pending| pending.title.as_str()),
+            Some("Four"),
+            "the queue keeps the newest title"
+        );
+
+        let first = runner.plans.borrow()[0].clone();
+        let receipt = source
+            .save_plan(&first)
+            .expect("first heading save accepted");
+        runner.push(SaveEvent::Plan {
+            request_id: first.request_id.clone(),
+            result: Ok(receipt),
+        });
+        state.pump_save_events();
+        ui.update();
+        assert_eq!(buffer.text.get_untracked(), "# Four\n\nbody");
+        assert_eq!(
+            runner.plans.borrow().len(),
+            2,
+            "the newest heading is saved before the metadata rename"
+        );
+        assert!(source.title_updates.borrow().is_empty());
+
+        let second = runner.plans.borrow()[1].clone();
+        let receipt = source
+            .save_plan(&second)
+            .expect("second heading save accepted");
+        runner.push(SaveEvent::Plan {
+            request_id: second.request_id.clone(),
+            result: Ok(receipt),
+        });
+        state.pump_save_events();
+        ui.update();
+        assert!(buffer.conflict.get_untracked().is_none());
+        assert_eq!(buffer.saved_title.borrow().as_str(), "Four");
+        assert_eq!(buffer.text.get_untracked(), "# Four\n\nbody");
+        assert_eq!(state.tabs.get_untracked()[0].title, "Four");
+        assert_eq!(source.title_updates.borrow().len(), 1);
+        assert_eq!(source.title_updates.borrow()[0].2, "Four");
+    }
+
+    #[test]
+    fn a_title_change_during_update_meta_uses_the_response_basis() {
+        let source = FakeSource::new(&[("p1", "Old", "# Old\n\nbody")]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let hook_state = state.clone();
+        *source.during_title_update.borrow_mut() = Some(Box::new(move || {
+            hook_state.commit_title("p1", "Third");
+        }));
+
+        submit_title(&mut ui, &state, "p1", "Second");
+        ui.update();
+
+        let buffer = buffer_of(&state, "p1");
+        assert!(buffer.conflict.get_untracked().is_none());
+        assert_eq!(state.tabs.get_untracked()[0].title, "Third");
+        assert_eq!(buffer.saved_title.borrow().as_str(), "Third");
+        assert_eq!(buffer.text.get_untracked(), "# Third\n\nbody");
+        let updates = source.title_updates.borrow();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|(_, _, title)| title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Second", "Third"],
+            "the queued title is sent after the in-flight response"
+        );
+        assert!(
+            updates.windows(2).all(|pair| pair[0].1 < pair[1].1),
+            "the queued title inherits the newer revision: {updates:?}"
+        );
+        assert!(
+            buffer.pending_title.borrow().as_ref().is_none(),
+            "the queue is drained"
+        );
+    }
+
+    #[test]
+    fn rapid_title_update_echoes_do_not_revert_or_conflict() {
+        let source = FakeSource::new(&[("p1", "Old", "body")]);
+        let subscription = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, subscription.clone());
+        let mut ui = mount(state.clone());
+
+        submit_title(&mut ui, &state, "p1", "Second");
+        ui.update();
+        let second = fake_content(&source, "p1");
+        submit_title(&mut ui, &state, "p1", "Third");
+        ui.update();
+        let third = fake_content(&source, "p1");
+        submit_title(&mut ui, &state, "p1", "Fourth");
+        ui.update();
+        let buffer = buffer_of(&state, "p1");
+        assert!(buffer.conflict.get_untracked().is_none());
+
+        for (sequence, content) in [(1, second), (2, third)] {
+            let summary = Summary::from(&content);
+            push_changes(
+                &subscription,
+                sequence,
+                vec![SubscriptionChange {
+                    id: "p1".to_owned(),
+                    deleted: false,
+                    content: Some(content),
+                    summary: None,
+                    kinds: Vec::new(),
+                }],
+                vec![summary],
+            );
+        }
+        state.pump_subscription_events();
+        ui.update();
+
+        assert!(
+            buffer.conflict.get_untracked().is_none(),
+            "own title echoes arriving late are recognized by the write log"
+        );
+        assert_eq!(buffer.saved_title.borrow().as_str(), "Fourth");
+        assert_eq!(state.tabs.get_untracked()[0].title, "Fourth");
     }
 
     #[test]
