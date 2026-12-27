@@ -1,0 +1,46 @@
+# cargo-mutants configuration for the Harmion workspace.
+#
+# Tier 1/2 logic crates (harmion-node, harmion-protocol, harmion-domain,
+# harmion-wiki-core, mote-core, harmion-store-sqlite and the pure runtime
+# scheduler) are examined by default. Tier 3 apps, FFI/network/host glue,
+# vendored code, tests, benches and examples are excluded so the report stays
+# focused on logic that can be mutated without process/UI/IO flakiness.
+
+test_tool = "nextest"
+additional_cargo_test_args = ["--locked"]
+
+exclude_globs = [
+  # Tier 3: apps (GUI, CLI/TUI, servers, migration CLI, import tools).
+  "apps/**",
+  # Tier 3: platform FFI, SDK/network hosts and local filesystem glue.
+  "crates/android/**",
+  "crates/client/**",
+  "crates/client-ffi/**",
+  "crates/folio-ffi/**",
+  "crates/local/**",
+  "crates/net-native/**",
+  "crates/worker/**",
+  # Tier 3: runtime process/host lifecycle and I/O around the pure scheduler.
+  "crates/runtime/src/config.rs",
+  "crates/runtime/src/initialize.rs",
+  "crates/runtime/src/runtime.rs",
+  "crates/runtime/src/status.rs",
+  "crates/runtime/src/storage.rs",
+  "crates/runtime/src/scheduler/runner.rs",
+  # Vendored code.
+  "third_party/**",
+  # Non-production test/bench/example code.
+  "**/tests/**",
+  "**/tests.rs",
+  "**/*_tests.rs",
+  "**/test_support.rs",
+  "**/fixtures.rs",
+  "**/benches/**",
+  "**/examples/**",
+]
+
+# Display/Debug implementations format diagnostics for humans; mutating them
+# mostly produces noise that says little about logic behavior.
+exclude_re = [
+  "(Debug|Display) for .*>::fmt",
+]

@@ -1,6 +1,9 @@
 /target/
 /result
 /result-*
+
+# cargo-mutants outputs
+/mutants.out*
 __pycache__/
 /node/
 /node-a/
