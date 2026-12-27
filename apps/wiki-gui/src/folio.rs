@@ -16593,14 +16593,7 @@ mod tests {
 
     /// Clicks `needle` in one editor row of `id`'s body. The point is found by
     /// scanning the line so it lands on the glyphs, not on the row's empty width.
-    fn click_editor_text(
-        ui: &mut Ui,
-        state: &FolioState,
-        id: &str,
-        row: usize,
-        needle: &str,
-        modifiers: Modifiers,
-    ) {
+    fn editor_text_point(state: &FolioState, id: &str, row: usize, needle: &str) -> PointF {
         let buffer = buffer_of(state, id);
         let host = buffer.host.get().expect("editor node");
         let text = buffer.text.get_untracked();
@@ -16632,6 +16625,18 @@ mod tests {
                 break;
             }
         }
+        point
+    }
+
+    fn click_editor_text(
+        ui: &mut Ui,
+        state: &FolioState,
+        id: &str,
+        row: usize,
+        needle: &str,
+        modifiers: Modifiers,
+    ) {
+        let point = editor_text_point(state, id, row, needle);
         for pressed in [true, false] {
             ui.handle_event(WindowEvent::PointerButton {
                 position: point,
@@ -19438,6 +19443,142 @@ mod tests {
         let active = state.active_id().expect("the created page is active");
         assert_ne!(active, "p1");
         assert!(state.completion.open.get_untracked().is_none());
+    }
+
+    #[test]
+    fn a_link_click_is_claimed_at_pointer_down_and_activates_on_release() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n[[Two|Label]] tail"),
+            ("p2", "Two", "two body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let editor = buffer.editor;
+        let end = buffer.text.get_untracked().len();
+        editor.select(end, end);
+        ui.update();
+        let before = editor.with(|e| (e.anchor, e.focus));
+        let point = editor_text_point(&state, "p1", 1, "Label");
+
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        ui.update();
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p1"),
+            "the press only records the pending link"
+        );
+        assert_eq!(
+            editor.with(|e| (e.anchor, e.focus)),
+            before,
+            "the press over a link does not move the editor caret"
+        );
+        assert_eq!(buffer.text.get_untracked(), "intro\n[[Two|Label]] tail");
+
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::default(),
+            time: 5,
+        });
+        ui.update();
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p2"),
+            "the release without a drag opens the link in one click"
+        );
+    }
+
+    #[test]
+    fn dragging_from_a_link_selects_text_instead_of_navigating() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n[[Two|Label]] tail"),
+            ("p2", "Two", "two body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let start = editor_text_point(&state, "p1", 1, "Label");
+        let end = PointF::new(start.x + 24.0, start.y);
+        ui.handle_event(WindowEvent::PointerButton {
+            position: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: end,
+            modifiers: Modifiers::default(),
+        });
+        ui.handle_event(WindowEvent::PointerButton {
+            position: end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::default(),
+            time: 50,
+        });
+        ui.update();
+
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p1"),
+            "a drag from a link is a selection, not a navigation"
+        );
+        let (anchor, focus) = buffer
+            .editor
+            .with(|e| (e.anchor, e.focus))
+            .expect("editor data");
+        assert_ne!(anchor, focus, "the drag selected text");
+    }
+
+    #[test]
+    fn a_link_drag_that_returns_to_the_press_point_does_not_navigate() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n[[Two|Label]] tail"),
+            ("p2", "Two", "two body"),
+        ]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let start = editor_text_point(&state, "p1", 1, "Label");
+        let far = PointF::new(start.x + 24.0, start.y);
+        let back = PointF::new(start.x + 1.0, start.y);
+        ui.handle_event(WindowEvent::PointerButton {
+            position: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: far,
+            modifiers: Modifiers::default(),
+        });
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: back,
+            modifiers: Modifiers::default(),
+        });
+        ui.handle_event(WindowEvent::PointerButton {
+            position: back,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::default(),
+            time: 50,
+        });
+        ui.update();
+
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p1"),
+            "a drag cancels the link even when it returns near the start"
+        );
     }
 
     #[test]

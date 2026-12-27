@@ -103,6 +103,14 @@ pub(crate) struct LinkActivation {
     pub(crate) click: Option<LinkClick>,
 }
 
+/// A link click claimed at `pointer_down`, before the editor places the caret.
+/// `pointer_up` without a drag activates it; a drag keeps the normal text
+/// selection gesture instead.
+struct PendingLinkClick {
+    activation: LinkActivation,
+    position: PointF,
+}
+
 /// Opens a body link. The activation carries the source buffer id and, for a
 /// host-body click, the clicked editor and link location, so the shell can
 /// normalize the link in the right buffer and editor.
@@ -1244,6 +1252,7 @@ pub(crate) fn editor_view(
         None => CellFocus::new(),
     };
     let click_links = links.clone();
+    let pending_link: Rc<RefCell<Option<PendingLinkClick>>> = Rc::new(RefCell::new(None));
     let source_id = source_id.to_owned();
     let context_source_id = source_id.clone();
     let (body_font, body_size, body_height) = if code {
@@ -1373,18 +1382,73 @@ pub(crate) fn editor_view(
                 )
             })
             // A plain click opens the link in the current tab; the primary modifier
-            // (Ctrl/Cmd) opens a background tab. The editor still places the caret.
+            // (Ctrl/Cmd) opens a background tab and Shift opens a new window.
+            // The link is found and claimed at `pointer_down`, before the
+            // editor can place a caret and reveal the line's source syntax,
+            // and activated at `pointer_up` only when it was a click rather
+            // than a text-selection drag.
             //
             // There is deliberately no middle-click binding: the editor handles a
             // middle press itself by pasting the X11 primary selection, before any
             // listener runs, and that built-in cannot be suppressed from here. A
             // middle-click navigation would therefore paste into the body as a side
             // effect, so middle click is left alone.
-            .on_click(move |event| {
-                let Some(activation) = link_at_click(editor, &source_id, event) else {
-                    return;
-                };
-                click_links(&activation);
+            .on_pointer_down({
+                let source_id = source_id.clone();
+                let pending_link = pending_link.clone();
+                move |event| {
+                    if event.button != Some(PointerButton::Primary) {
+                        return;
+                    }
+                    if event.modifiers.alt {
+                        pending_link.borrow_mut().take();
+                        return;
+                    }
+                    let Some(activation) = link_at_pointer(editor, &source_id, event) else {
+                        pending_link.borrow_mut().take();
+                        return;
+                    };
+                    *pending_link.borrow_mut() = Some(PendingLinkClick {
+                        activation,
+                        position: event.position,
+                    });
+                    event.prevent_default();
+                }
+            })
+            .on_pointer_up({
+                let pending_link = pending_link.clone();
+                move |event| {
+                    let Some(pending) = pending_link.borrow_mut().take() else {
+                        return;
+                    };
+                    if event.button != Some(PointerButton::Primary) {
+                        return;
+                    }
+                    let slop = anti_webui::core::tree::with_doc(|document| document.scale.pxf(4.0));
+                    if pending.position.distance(event.position) >= slop {
+                        // A drag selects text; it is not a link click.
+                        return;
+                    }
+                    click_links(&pending.activation);
+                }
+            })
+            .on_pointer_move({
+                let pending_link = pending_link.clone();
+                move |event| {
+                    let Some(position) = pending_link
+                        .borrow()
+                        .as_ref()
+                        .map(|pending| pending.position)
+                    else {
+                        return;
+                    };
+                    let slop = anti_webui::core::tree::with_doc(|document| document.scale.pxf(4.0));
+                    if position.distance(event.position) >= slop {
+                        // Any drag cancels the pending link, even if the
+                        // pointer later returns near the press point.
+                        pending_link.borrow_mut().take();
+                    }
+                }
             });
         if let Some(open_context) = link_context {
             let context_source = context_source_id.clone();
@@ -1555,44 +1619,6 @@ fn skip_fold_motion(
     event.prevent_default();
     editor.select(next_anchor, offset);
     true
-}
-
-/// The link under a pointer event, from the current text. Links inside a code
-/// or embed block are not activatable (requirements §5.2: コード/埋め込み内は
-/// 対象外), so a click there never opens a page or the chooser.
-fn link_at_click(
-    editor: EditorRef,
-    source_id: &str,
-    event: &PointerEvent,
-) -> Option<LinkActivation> {
-    let text = editor.text();
-    // A press places the caret before the click fires; that byte is the
-    // source position under the pointer even when revealing the caret line's
-    // raw syntax reflows the row under the pointer. Try it first so a plain
-    // single click navigates immediately instead of only placing the caret.
-    // A non-collapsed selection (double click) falls back to its endpoints.
-    let press = editor.with(|data| {
-        if data.anchor == data.focus {
-            vec![data.focus]
-        } else {
-            vec![data.anchor, data.focus.saturating_sub(1), data.focus]
-        }
-    });
-    let fallback = editor.offset_at(event.position);
-    for at in press.unwrap_or_default().into_iter().chain(fallback) {
-        if at > text.len() || link_is_in_code_or_embed(&text, at) {
-            continue;
-        }
-        if let Some(click) = link_hit_at(&text, at, editor) {
-            return Some(LinkActivation {
-                source_id: source_id.to_owned(),
-                target: click.target.clone(),
-                gesture: link_gesture(event.modifiers),
-                click: Some(click),
-            });
-        }
-    }
-    None
 }
 
 /// The link under a right-click, without touching the caret: the editor's
