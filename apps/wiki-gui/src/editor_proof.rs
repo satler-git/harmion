@@ -1948,7 +1948,15 @@ fn task_checkbox_view(
         box_view = box_view.border(1.5_f32).border_color(HAIRLINE_STRONG);
     }
     root = root.child(box_view);
-    root.on_click(move |_| {
+    root = root
+        // Toggling is data-only: claim the press so the editor does not take
+        // focus or restore the previous caret line (which reflows the row).
+        .on_pointer_down(move |event| {
+            event.prevent_default();
+            event.stop_propagation();
+        });
+    root.on_click(move |event| {
+        event.stop_propagation();
         let Some((text, anchor, focus)) = editor.with(|e| (e.text.to_string(), e.anchor, e.focus))
         else {
             return;
@@ -11580,6 +11588,50 @@ mod tests {
             "one undo restores the checkbox"
         );
         assert_eq!(selection(&proof), caret);
+    }
+
+    #[test]
+    fn clicking_a_task_checkbox_without_editor_focus_does_not_restore_focus_or_caret() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n- [ ] todo\n- [ ] second\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let caret = selection(&proof);
+        proof.host.blur();
+        ui.update();
+        assert_ne!(
+            with_doc(|document| document.state.focused),
+            proof.host.get(),
+            "the editor starts unfocused"
+        );
+
+        let checkbox = row_clickable_rect(&proof, 1).expect("task checkbox is clickable");
+        click(&mut ui, at(checkbox, 0.5, 0.5), 10);
+
+        assert_eq!(
+            proof.source.get_untracked(),
+            "intro\n- [x] todo\n- [ ] second\n"
+        );
+        assert_eq!(
+            selection(&proof),
+            caret,
+            "the previous caret is neither restored nor moved"
+        );
+        assert_ne!(
+            with_doc(|document| document.state.focused),
+            proof.host.get(),
+            "toggling a task must not focus the editor"
+        );
+        assert_eq!(
+            displayed_rows(&proof)[1],
+            "todo",
+            "the row stays in its rich state instead of revealing source syntax"
+        );
+        assert!(row_has_background(&proof, 1, ACCENT));
     }
 
     #[test]
