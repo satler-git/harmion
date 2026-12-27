@@ -3,7 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    crane.url = "github:ipetkov/crane";
+    crate2nix.url = "github:nix-community/crate2nix";
     fenix = {
       url = "github:nix-community/fenix";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -15,7 +15,7 @@
       self,
       nixpkgs,
       fenix,
-      crane,
+      crate2nix,
     }:
     let
       systems = [
@@ -104,6 +104,8 @@
             pkgs.cargo-about
             # CI の依存脆弱性チェック用。
             pkgs.cargo-audit
+            # Cargo.nix の生成。
+            crate2nix.packages.${system}.default
             # Inspecting node DBs during operation/recovery.
             pkgs.sqlite
             # AntiWebUI (Wiki M0): pkg-config metadata, fonts and Wayland.
@@ -222,7 +224,25 @@
               "rustc"
             ])
           ];
-          craneLib = (crane.mkLib pkgs).overrideToolchain rust;
+          buildRustCrateForPkgs =
+            p:
+            (crate2nix.lib.buildRustCrateForPkgs p).override {
+              rustc = rust;
+              cargo = rust;
+              defaultTargetCfgFromRustc = true;
+            };
+          defaultCrateOverrides = pkgs.defaultCrateOverrides // {
+            libsqlite3-sys =
+              attrs:
+              (pkgs.defaultCrateOverrides.libsqlite3-sys or (a: a)) attrs
+              // {
+                LIBSQLITE3_SYS_USE_PKG_CONFIG = "0";
+              };
+          };
+          cargoNix = import ./Cargo.nix {
+            inherit pkgs buildRustCrateForPkgs defaultCrateOverrides;
+            crate2nixLib = crate2nix.lib;
+          };
 
           hudFonts = pkgs.symlinkJoin {
             name = "mote-hud-fonts";
@@ -232,207 +252,6 @@
               pkgs.noto-fonts-cjk-sans
             ];
           };
-          outputHashes = {
-            "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#6908e3119db4ecf7080f57de59870e083f2cbc98" =
-              "sha256-PLR9jCkBfWKA69L4qtDE1qFHkVPU1UgFRk9OC3Oqsqo=";
-            "git+https://github.com/cbarrete/tree-sitter-ledger?rev=d5f3973cfe2d42f98819336ce6334ada75b7696f#d5f3973cfe2d42f98819336ce6334ada75b7696f" =
-              "sha256-+BgSLNGbtRsQZkw4gBe2K2pcGynDDv8bh9upN3lDPAg=";
-          };
-
-          rootCargo = builtins.fromTOML (builtins.readFile ./Cargo.toml);
-          expandMember =
-            pattern:
-            if lib.hasSuffix "/*" pattern then
-              let
-                dir = lib.removeSuffix "/*" pattern;
-                entries = builtins.readDir (./. + "/${dir}");
-              in
-              map (name: "${dir}/${name}") (
-                lib.filter (
-                  name: entries.${name} == "directory" && builtins.pathExists (./. + "/${dir}/${name}/Cargo.toml")
-                ) (builtins.attrNames entries)
-              )
-            else
-              [ pattern ];
-          workspaceMembers = lib.filter (
-            member: !(builtins.elem member (rootCargo.workspace.exclude or [ ]))
-          ) (lib.concatMap expandMember rootCargo.workspace.members);
-          workspaceDependencies = rootCargo.workspace.dependencies or { };
-          memberManifest = member: builtins.fromTOML (builtins.readFile (./. + "/${member}/Cargo.toml"));
-          memberPackageName = member: (memberManifest member).package.name;
-          packageToMember = lib.listToAttrs (
-            map (member: lib.nameValuePair (memberPackageName member) member) workspaceMembers
-          );
-
-          normalizePath =
-            path:
-            let
-              step =
-                acc: part:
-                if part == "" || part == "." then
-                  acc
-                else if part == ".." then
-                  lib.init acc
-                else
-                  acc ++ [ part ];
-            in
-            lib.concatStringsSep "/" (lib.foldl' step [ ] (lib.splitString "/" path));
-
-          dependencyTables =
-            manifest:
-            [
-              (manifest.dependencies or { })
-              (manifest.build-dependencies or { })
-            ]
-            ++ lib.concatMap (cfg: [
-              (cfg.dependencies or { })
-              (cfg.build-dependencies or { })
-            ]) (lib.attrValues (manifest.target or { }));
-
-          dependencyEntries =
-            manifest:
-            lib.concatMap (table: lib.mapAttrsToList (key: spec: { inherit key spec; }) table) (
-              dependencyTables manifest
-            );
-
-          resolveDependency =
-            member: entry:
-            let
-              spec = entry.spec;
-              workspaceSpec = workspaceDependencies.${entry.key} or null;
-            in
-            if lib.isAttrs spec && (spec.workspace or false) then
-              (
-                if lib.isAttrs workspaceSpec && workspaceSpec ? path then normalizePath workspaceSpec.path else null
-              )
-            else if lib.isAttrs spec && spec ? path then
-              normalizePath (member + "/" + spec.path)
-            else if lib.isAttrs spec && spec ? package then
-              packageToMember.${spec.package} or null
-            else
-              packageToMember.${entry.key} or null;
-
-          closureOf =
-            member:
-            let
-              direct = lib.filter (path: path != null) (
-                map (resolveDependency member) (dependencyEntries (memberManifest member))
-              );
-            in
-            lib.unique ([ member ] ++ lib.concatMap closureOf direct);
-
-          patchPaths = lib.unique (
-            lib.concatMap (
-              section:
-              lib.concatMap (
-                entry: if lib.isAttrs entry && entry ? path then [ (normalizePath entry.path) ] else [ ]
-              ) (lib.attrValues section)
-            ) (lib.attrValues (rootCargo.patch or { }))
-          );
-
-          # Each package only receives its own workspace dependency closure,
-          # the root manifests, and paths referenced by [patch]. Changes to an
-          # unrelated app or crate no longer invalidate this package's source.
-          packageSource =
-            package: extraPaths:
-            let
-              member = packageToMember.${package};
-              dirs = lib.unique (closureOf member ++ patchPaths ++ extraPaths);
-              actualSource = lib.fileset.toSource {
-                root = ./.;
-                fileset = lib.fileset.unions (
-                  [
-                    ./Cargo.toml
-                    ./Cargo.lock
-                  ]
-                  ++ map (dir: ./. + "/${dir}") dirs
-                );
-              };
-            in
-            # Keep the other workspace members as manifest-only stubs so Cargo
-            # still resolves the full workspace and the lock file stays valid
-            # with --locked, while their source edits do not invalidate this
-            # package.
-            pkgs.runCommand "source" { } ''
-              cp -a ${baseDummySrc}/. $out
-              chmod -R u+w $out
-              ${lib.concatMapStrings (dir: "rm -rf $out/${lib.escapeShellArg dir}\n") dirs}
-              cp -a ${actualSource}/. $out/
-              chmod -R u+w $out
-            '';
-
-          symlinkVendorDir = craneLib.vendorCargoDeps {
-            cargoLock = ./Cargo.lock;
-            inherit outputHashes;
-          };
-          # Crane vendors crates as symlinks to per-crate store paths. Some
-          # crates compute a path across `..` from the source file path
-          # (uniffi_bindgen resolves askama.toml this way), which breaks when a
-          # symlink sits in the middle. Dereference the vendor tree once.
-          cargoVendorDir = pkgs.runCommand "vendor-cargo-deps" { } ''
-            mkdir -p $out
-            cp -rL ${symlinkVendorDir}/. $out/
-            chmod -R u+w $out
-            sed -i "s|${symlinkVendorDir}|$out|g" $out/config.toml
-          '';
-
-          commonArgs = {
-            inherit cargoVendorDir;
-            strictDeps = true;
-            nativeBuildInputs = [
-              pkgs.pkg-config
-              pkgs.makeWrapper
-            ];
-            buildInputs = [
-              pkgs.sqlite
-              pkgs.fontconfig
-              pkgs.freetype
-              pkgs.wayland
-              pkgs.libxkbcommon
-              pkgs.vulkan-loader
-              pkgs.mesa
-              pkgs.libglvnd
-              pkgs.libxcb
-              pkgs.xcbutil
-              pkgs.xcbutilcursor
-              pkgs.xcbutilimage
-              pkgs.xcbutilkeysyms
-              pkgs.xcbutilrenderutil
-              pkgs.xcbutilwm
-              pkgs.xcbutilxrm
-              pkgs.libx11
-              pkgs.xkeyboardconfig
-            ];
-            WIKI_SANS_FONT = "${pkgs.ibm-plex.sans-jp}/share/fonts/opentype/IBMPlexSansJP-Regular.otf";
-            WIKI_SANS_SEMIBOLD_FONT = "${pkgs.ibm-plex.sans-jp}/share/fonts/opentype/IBMPlexSansJP-SemiBold.otf";
-            WIKI_MONO_FONT = "${pkgs.monaspace}/share/fonts/opentype/MonaspaceArgon-Regular.otf";
-          };
-
-          # Dummy out the workspace crates so dependency artifacts survive
-          # source edits, but keep real local [patch] crates (third_party):
-          # external crates from the same patched repository depend on their
-          # public APIs.
-          baseDummySrc = craneLib.mkDummySrc { src = ./.; };
-          patchSource = lib.fileset.toSource {
-            root = ./.;
-            fileset = lib.fileset.unions (map (dir: ./. + "/${dir}") patchPaths);
-          };
-          dummySrc = pkgs.runCommand "source" { } ''
-            cp -a ${baseDummySrc}/. $out
-            chmod -R u+w $out
-            ${lib.concatMapStrings (dir: "rm -rf $out/${lib.escapeShellArg dir}\n") patchPaths}
-            cp -a ${patchSource}/. $out/
-            chmod -R u+w $out
-          '';
-          cargoArtifacts = craneLib.buildDepsOnly (
-            commonArgs
-            // {
-              inherit dummySrc;
-              pname = "harmion-deps";
-              version = workspaceVersion;
-              doCheck = false;
-            }
-          );
 
           mkHarmion =
             {
@@ -440,23 +259,29 @@
               package,
               bins,
               extraInstall ? "",
-              extraSourcePaths ? [ ],
               extraAttrs ? { },
             }:
-            craneLib.buildPackage (
-              commonArgs
-              // {
+            let
+              crate = cargoNix.workspaceMembers.${package}.build;
+            in
+            pkgs.stdenvNoCC.mkDerivation (
+              {
                 inherit pname;
                 version = workspaceVersion;
-                src = packageSource package extraSourcePaths;
-                inherit cargoArtifacts;
-                cargoExtraArgs = "--locked --package ${package}";
+                dontUnpack = true;
+                dontConfigure = true;
+                dontBuild = true;
                 doCheck = false;
-                postInstall = ''
+                nativeBuildInputs = [ pkgs.makeWrapper ];
+                installPhase = ''
+                  runHook preInstall
+                  mkdir -p $out/bin
                   ${lib.concatMapStrings (bin: ''
-                    test -x "$out/bin/${bin}" || { echo "missing target binary: ${bin}" >&2; exit 1; }
+                    test -x ${crate}/bin/${bin} || { echo "missing target binary: ${bin}" >&2; exit 1; }
+                    install -m755 ${crate}/bin/${bin} $out/bin/${bin}
                   '') bins}
                   ${extraInstall}
+                  runHook postInstall
                 '';
               }
               // extraAttrs
@@ -470,8 +295,8 @@
               install -Dm644 ${./deploy/systemd}/harmion@.service $out/share/systemd/user/harmion@.service
               install -Dm644 ${./deploy/systemd}/harmion-backup@.service $out/share/systemd/user/harmion-backup@.service
               install -Dm644 ${./deploy/systemd}/harmion-backup@.timer $out/share/systemd/user/harmion-backup@.timer
-              install -Dm755 ${./deploy/backup/harmion-backup.sh} $out/share/harmion/harmion-backup.sh
-              install -Dm644 ${./licenses/harmiond/THIRD-PARTY-NOTICES.txt} $out/share/licenses/harmiond/THIRD-PARTY-NOTICES.txt
+              install -Dm755 ${./deploy/backup}/harmion-backup.sh $out/share/harmion/harmion-backup.sh
+              install -Dm644 ${./licenses/harmiond}/THIRD-PARTY-NOTICES.txt $out/share/licenses/harmiond/THIRD-PARTY-NOTICES.txt
             '';
           };
 
@@ -480,7 +305,7 @@
             package = "harmion-notes-import";
             bins = [ "notes-import" ];
             extraInstall = ''
-              install -Dm644 ${./licenses/notes-import/THIRD-PARTY-NOTICES.txt} $out/share/licenses/notes-import/THIRD-PARTY-NOTICES.txt
+              install -Dm644 ${./licenses/notes-import}/THIRD-PARTY-NOTICES.txt $out/share/licenses/notes-import/THIRD-PARTY-NOTICES.txt
             '';
           };
 
@@ -488,9 +313,8 @@
             pname = "harmion";
             package = "harmion";
             bins = [ "harmion" ];
-            extraSourcePaths = [ "licenses/harmion" ];
             extraInstall = ''
-              install -Dm644 ${./licenses/harmion/THIRD-PARTY-NOTICES.txt} $out/share/licenses/harmion/THIRD-PARTY-NOTICES.txt
+              install -Dm644 ${./licenses/harmion}/THIRD-PARTY-NOTICES.txt $out/share/licenses/harmion/THIRD-PARTY-NOTICES.txt
             '';
           };
 
@@ -499,7 +323,7 @@
             package = "mote";
             bins = [ "mote" ];
             extraInstall = ''
-              install -Dm644 ${./licenses/mote/THIRD-PARTY-NOTICES.txt} $out/share/licenses/mote/THIRD-PARTY-NOTICES.txt
+              install -Dm644 ${./licenses/mote}/THIRD-PARTY-NOTICES.txt $out/share/licenses/mote/THIRD-PARTY-NOTICES.txt
             '';
           };
 
@@ -529,7 +353,7 @@
                 --replace-fail 'Exec=mote-hud toggle' "Exec=$out/bin/mote-hud toggle"
               install -Dm644 ${./apps/mote-hud/assets}/mote-hud.svg \
                 $out/share/icons/hicolor/scalable/apps/mote-hud.svg
-              install -Dm644 ${./licenses/mote-hud/THIRD-PARTY-NOTICES.txt} $out/share/licenses/mote-hud/THIRD-PARTY-NOTICES.txt
+              install -Dm644 ${./licenses/mote-hud}/THIRD-PARTY-NOTICES.txt $out/share/licenses/mote-hud/THIRD-PARTY-NOTICES.txt
             '';
           };
 
@@ -537,7 +361,6 @@
             pname = "folio-desktop";
             package = "harmion-wiki-gui";
             bins = [ "wiki-gui" ];
-            extraSourcePaths = [ "licenses/wiki-gui" ];
             extraInstall = ''
               wrapProgram $out/bin/wiki-gui \
                 --prefix LD_LIBRARY_PATH : ${
@@ -554,7 +377,7 @@
                 --replace-fail 'Exec=folio-desktop' "Exec=$out/bin/folio-desktop"
               install -Dm644 ${./apps/wiki-gui/assets}/folio-desktop.svg \
                 $out/share/icons/hicolor/scalable/apps/folio-desktop.svg
-              install -Dm644 ${./licenses/wiki-gui/THIRD-PARTY-NOTICES.txt} $out/share/licenses/folio-desktop/THIRD-PARTY-NOTICES.txt
+              install -Dm644 ${./licenses/wiki-gui}/THIRD-PARTY-NOTICES.txt $out/share/licenses/folio-desktop/THIRD-PARTY-NOTICES.txt
             '';
           };
 

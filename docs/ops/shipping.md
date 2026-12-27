@@ -225,10 +225,11 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 **ビルド**
 
 - `nix build .#harmiond` などの純粋ビルドを正とする。
-- flake に `packages.<system>` を追加する。中身は crane (`crane.mkLib`) で fenix の stable toolchain を使い、共通の依存成果物を `cargoArtifacts = craneLib.buildDepsOnly` で一度だけ作る。
-- native package は `mkHarmion` で `cargoExtraArgs = "--locked --package <crate>"` とパッケージごとの fileset `src` を指定して作る（`harmiond` / `harmion` / `mote` / `mote-hud` / `folio-desktop` / `wiki-server` / `wiki-lsp` / `notes-import`）。各 `src` は、そのパッケージの workspace 依存 closure、root の `Cargo.toml` / `Cargo.lock`、`[patch]` が参照する `third_party`、必要なライセンスだけを含める。root の workspace は `members = ["crates/*", "apps/*"]` と `exclude` で列挙し、依存 closure 外のメンバーを source から外しても Cargo が解決できるようにする。`include_str!` / `include_bytes!` で読むルート配下のファイルは `extraSourcePaths` に追加する。Node/npm に依存する build script は無い。
+- flake に `packages.<system>` を追加する。中身は crate2nix で、fenix の stable toolchain と crate2nix の `buildRustCrate` を使う。`Cargo.nix` と `crate-hashes.json` は crate2nix で生成して追跡し、`Cargo.toml` / `Cargo.lock` を変えたら `nix develop --command crate2nix generate --no-embed-lib --no-crate2nix-lib-default` で再生成する。
+- `crate2nix-config.nix` に `baseConfig = "0.16"` とクレート別の設定を置く。`harmion` / `harmion-wiki-gui` はクレート外の `licenses/...` を `include_str!` するため `src` を fileset で広げ、`harmion-wiki-gui` にはフォントの環境変数を設定する。`wayland-sys` / `yeslogic-fontconfig-sys` / `xkbcommon` などのネイティブ依存と、bundled SQLite を使うための `libsqlite3-sys` の設定もここにある。
+- native package は `mkHarmion` が crate2nix の `workspaceMembers.<crate>.build` を包んで作る（`harmiond` / `harmion` / `mote` / `mote-hud` / `folio-desktop` / `wiki-server` / `wiki-lsp` / `notes-import`）。workspace の各クレートは個別の Nix derivation になり、外部クレートも feature セット単位で共有される。root の workspace は `members = ["crates/*", "apps/*"]` と `exclude` で列挙する。Node/npm に依存する build script は無い。
 - `folio-desktop` は `WIKI_SANS_FONT` / `WIKI_SANS_SEMIBOLD_FONT` / `WIKI_MONO_FONT` をビルド時に設定する。フォントは `include_bytes!` されるので実行時依存にはならない。パッケージは `wiki-gui` を `folio-desktop` としてインストールし、互換のため `wiki-gui` も残す。
-- `wiki-gui` の `anti-webui` は git 依存（rev 固定）。crane が `Cargo.lock` から vendoring する（`outputHashes` は source URL をキーにする）。ビルド時に git やネットワークは要らない。vendored crate を symlink のままにすると `..` を跨ぐパス計算が壊れるため、実体のコピーへ展開する。
+- `wiki-gui` の `anti-webui` は git 依存（rev 固定）。crate2nix が `crate-hashes.json` の hash で取得し、ビルド時に git やネットワークは要らない。`[patch]` で差し替える `third_party` のクレートは `Cargo.nix` の localCrate として扱われる。
 - version は `[workspace.package] version` に集約し、各 crate は `version.workspace = true` にする（現状は各 crate に `0.1.0` が散っている）。`--version` の出力がタグと一致することを release CI で確認する。
 
 **成果物**

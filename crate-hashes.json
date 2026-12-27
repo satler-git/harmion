@@ -1,0 +1,13 @@
+{
+  "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#anti-webui-internal@0.1.0": "1amjm9rhnkjg8q2limflaf8lg8fnqk8amy6jxf064z815667vd1w",
+  "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#anti-webui-macros@0.1.0": "1amjm9rhnkjg8q2limflaf8lg8fnqk8amy6jxf064z815667vd1w",
+  "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#anti-webui-style@0.1.0": "1amjm9rhnkjg8q2limflaf8lg8fnqk8amy6jxf064z815667vd1w",
+  "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#anti-webui-symbols-outlined@0.1.0": "1amjm9rhnkjg8q2limflaf8lg8fnqk8amy6jxf064z815667vd1w",
+  "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#anti-webui-wayland-shell@0.1.0": "1amjm9rhnkjg8q2limflaf8lg8fnqk8amy6jxf064z815667vd1w",
+  "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#anti-webui-wayland@0.1.0": "1amjm9rhnkjg8q2limflaf8lg8fnqk8amy6jxf064z815667vd1w",
+  "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#anti-webui-wgpu@0.1.0": "1amjm9rhnkjg8q2limflaf8lg8fnqk8amy6jxf064z815667vd1w",
+  "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#anti-webui-widgets@0.1.0": "1amjm9rhnkjg8q2limflaf8lg8fnqk8amy6jxf064z815667vd1w",
+  "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#anti-webui-x11@0.1.0": "1amjm9rhnkjg8q2limflaf8lg8fnqk8amy6jxf064z815667vd1w",
+  "git+https://github.com/bea4dev/AntiWebUI?rev=6908e3119db4ecf7080f57de59870e083f2cbc98#anti-webui@0.1.0": "1amjm9rhnkjg8q2limflaf8lg8fnqk8amy6jxf064z815667vd1w",
+  "git+https://github.com/cbarrete/tree-sitter-ledger?rev=d5f3973cfe2d42f98819336ce6334ada75b7696f#0.0.1": "021w8dwkgafvhwdzy3n354dmqsibnqbq0f2ccq81pdcvs4n1467q"
+}
