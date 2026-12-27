@@ -360,6 +360,7 @@ pub struct PointerEvent {
     pub click_count: u32,
     pub(crate) stopped: Cell<bool>,
     pub(crate) default_prevented: Cell<bool>,
+    pub(crate) drag_prevented: Cell<bool>,
 }
 
 impl PointerEvent {
@@ -372,6 +373,12 @@ impl PointerEvent {
     /// gesture itself.
     pub fn prevent_default(&self) {
         self.default_prevented.set(true);
+    }
+
+    /// Prevents a press claimed by a listener from starting a text selection
+    /// drag in an editor or text around it, for controls such as a scrollbar.
+    pub fn prevent_drag(&self) {
+        self.drag_prevented.set(true);
     }
 
     /// Whether a handler before this one has prevented the built-in behavior.

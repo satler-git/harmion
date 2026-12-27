@@ -76,6 +76,8 @@ pub struct TextData {
     pub text: String,
     pub version: u64,
     pub layout: TextLayout,
+    /// Break a word with no break opportunity anywhere when it doesn't fit.
+    pub break_words: bool,
     /// How much bigger it is than it says, from what is around it in an `svg`.
     pub zoom: f32,
     /// It is in an `svg`, where text is painted with `fill`.

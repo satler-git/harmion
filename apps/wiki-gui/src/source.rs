@@ -1602,7 +1602,9 @@ fn apply_subscription_cache(
 ) -> bool {
     let mut changed = false;
     for content in contents {
-        if let Some(workspace) = cache.workspaces.get_mut(&content.id) {
+        if let Some(workspace) = cache.workspaces.get_mut(&content.id)
+            && content.rev >= workspace.page.rev
+        {
             workspace.page = content.clone();
             changed = true;
         }
@@ -1632,7 +1634,9 @@ fn replace_subscription_snapshot_cache(
         .collect();
     cache.workspaces.retain(|id, workspace| {
         if let Some(content) = by_id.get(id.as_str()) {
-            workspace.page = (*content).clone();
+            if content.rev >= workspace.page.rev {
+                workspace.page = (*content).clone();
+            }
             true
         } else {
             false
@@ -1643,6 +1647,9 @@ fn replace_subscription_snapshot_cache(
     for summary in summaries {
         let mut item = summary.clone();
         if let Some(previous) = old.iter().find(|previous| previous.id == item.id) {
+            if item.rev > 0 && previous.rev > item.rev {
+                item = previous.clone();
+            }
             if item.outgoing_count.is_none() {
                 item.outgoing_count = previous.outgoing_count;
             }

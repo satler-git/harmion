@@ -213,6 +213,7 @@ pub struct RichText {
     runs: Vec<Run>,
     style: Style,
     dynamic: Vec<StyleFn>,
+    break_words: bool,
 }
 
 pub fn rich_text(runs: impl IntoRuns) -> RichText {
@@ -220,6 +221,7 @@ pub fn rich_text(runs: impl IntoRuns) -> RichText {
         runs: runs.into_runs(),
         style: Style::default(),
         dynamic: Vec::new(),
+        break_words: false,
     }
 }
 
@@ -227,6 +229,12 @@ impl RichText {
     /// A reactive style layer, recomputed whenever the signals it reads change.
     pub fn dyn_style(mut self, f: impl Fn(Style) -> Style + 'static) -> Self {
         self.dynamic.push(Box::new(f));
+        self
+    }
+
+    /// Breaks a word with no break opportunity anywhere when it would overflow the box.
+    pub fn break_words(mut self) -> Self {
+        self.break_words = true;
         self
     }
 }
@@ -276,6 +284,7 @@ impl IntoView for RichText {
             text,
             version: 0,
             layout: Default::default(),
+            break_words: self.break_words,
             zoom: 1.0,
             in_svg: false,
             rich: Some(Box::new(RichData {
@@ -387,9 +396,15 @@ fn paint_of(style: &Style, parent: &ComputedStyle, scale: Scale) -> SpanPaint {
 }
 
 impl SpanData {
-    pub(crate) fn resolve(&self, parent: &ComputedStyle, scale: Scale) -> ResolvedSpan {
+    pub(crate) fn resolve(
+        &self,
+        parent: &ComputedStyle,
+        scale: Scale,
+        break_words: bool,
+    ) -> ResolvedSpan {
         let s = &*self.style;
         let mut shape = ShapeStyle::from_computed(parent, scale);
+        shape.break_words = break_words;
         if let Some(f) = &s.font_family {
             shape.family = f.clone();
         }
@@ -458,11 +473,16 @@ impl SpanData {
 
 impl RichData {
     /// Resolves the spans against the style of their node. Says whether the letters move.
-    pub(crate) fn resolve(&mut self, parent: &ComputedStyle, scale: Scale) -> bool {
+    pub(crate) fn resolve(
+        &mut self,
+        parent: &ComputedStyle,
+        scale: Scale,
+        break_words: bool,
+    ) -> bool {
         let resolved: Vec<ResolvedSpan> = self
             .spans
             .iter()
-            .map(|s| s.resolve(parent, scale))
+            .map(|s| s.resolve(parent, scale, break_words))
             .collect();
         let moved = resolved.len() != self.resolved.len()
             || resolved

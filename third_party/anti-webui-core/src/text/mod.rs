@@ -20,7 +20,8 @@ use icu_properties::{CodePointMapData, PropertyNamesShort};
 use parley::fontique::{Blob, Collection, FallbackKey, FontInfoOverride, Script};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamilyName, FontVariation, FontVariations,
-    IndentOptions, Layout, LayoutContext, PositionedLayoutItem, StyleProperty, TextWrapMode,
+    IndentOptions, Layout, LayoutContext, OverflowWrap, PositionedLayoutItem, StyleProperty,
+    TextWrapMode, WordBreak,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -473,6 +474,8 @@ pub struct ShapeStyle {
     pub line_height: Option<i32>,
     pub letter_spacing: f32,
     pub wrap: bool,
+    /// Whether a word with no break opportunity may be broken anywhere to stay in the box.
+    pub break_words: bool,
 }
 
 /// How far below `dominant-baseline: central` and `middle` the baseline of a font is. It goes by the
@@ -589,6 +592,7 @@ impl ShapeStyle {
             line_height,
             letter_spacing: scale.pxf(style.letter_spacing),
             wrap: style.white_space == WhiteSpace::PreWrap,
+            break_words: false,
         }
     }
 }
@@ -753,6 +757,10 @@ impl TextLayout {
         builder.push_default(StyleProperty::Brush(0));
         if !style.wrap {
             builder.push_default(StyleProperty::TextWrapMode(TextWrapMode::NoWrap));
+        }
+        if style.break_words {
+            builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+            builder.push_default(StyleProperty::WordBreak(WordBreak::BreakAll));
         }
         if let Some(rich) = rich {
             let mut index = 0;
@@ -1100,6 +1108,7 @@ mod tests {
             line_height: None,
             letter_spacing: 0.0,
             wrap: true,
+            break_words: false,
         };
         TextLayout::default().shape(&mut ts, "ไทย", 1, &style);
         assert!(ts.prepared.contains(&IcuScript::Thai));
@@ -1118,6 +1127,7 @@ mod tests {
             line_height: None,
             letter_spacing: 0.0,
             wrap: true,
+            break_words: false,
         };
         let mut layout = TextLayout::default();
         layout.shape(
@@ -1174,6 +1184,7 @@ mod tests {
             line_height: Some(40),
             letter_spacing: 0.0,
             wrap: true,
+            break_words: false,
         };
         let mut layout = TextLayout::default();
         layout.shape(&mut ts, "日本語 Ag", 1, &style);
@@ -1208,6 +1219,7 @@ mod tests {
             line_height: None,
             letter_spacing: 0.0,
             wrap: true,
+            break_words: false,
         };
         let mut layout = TextLayout::default();
         layout.shape(

@@ -1309,6 +1309,9 @@ pub(crate) struct FolioState {
     palette_selected: Signal<usize>,
     palette_notice: Signal<Option<String>>,
     palette_input: NodeRef,
+    /// Each rendered palette row, so keyboard navigation can scroll the
+    /// selected row into view.
+    palette_rows: Rc<RefCell<BTreeMap<usize, NodeRef>>>,
     /// The inline prompt after a rename offering to update other pages that
     /// still reference the old title as text.
     rename_prompt: Signal<Option<RenamePrompt>>,
@@ -1657,6 +1660,7 @@ impl FolioState {
             palette_selected: signal(0),
             palette_notice: signal(None),
             palette_input: node_ref(),
+            palette_rows: Rc::new(RefCell::new(BTreeMap::new())),
             rename_prompt: signal(None),
             rename_notice: signal(None),
             rename_updating: signal(false),
@@ -2126,6 +2130,92 @@ impl FolioState {
             .collect();
         for id in ids {
             self.refresh_buffer_meta(&id);
+        }
+    }
+
+    /// After the backlink batch has been saved, re-read the renamed page and
+    /// every page it rewrote. The server's link graph moved when the referring
+    /// bodies changed, so the current page's backlinks, 2-hop rows, summary
+    /// cache and write basis must all come from the fresh workspace rather
+    /// than the metadata cached before the batch ran.
+    fn refresh_after_rename_backlinks(&self, source_id: &str, pages: &[String]) {
+        let mut ids = Vec::with_capacity(pages.len() + 1);
+        ids.push(source_id.to_owned());
+        for id in pages {
+            if !ids.iter().any(|seen| seen == id) {
+                ids.push(id.clone());
+            }
+        }
+        let mut touched = BTreeSet::new();
+        for id in ids {
+            let Some(buffer) = self.buffer(&id) else {
+                continue;
+            };
+            if !buffer.loaded.get() || buffer.load_error.get_untracked().is_some() {
+                continue;
+            }
+            let Ok(workspace) = self.source.workspace(&id) else {
+                self.status.set(self.source.status());
+                continue;
+            };
+            let title_clean = buffer.title_draft.get_untracked() == *buffer.saved_title.borrow();
+            let free = self.pending_write(&id).is_none()
+                && !self.pending_basis(&id)
+                && !buffer.in_preedit()
+                && buffer.conflict.get_untracked().is_none()
+                && workspace.page.rev >= buffer.rev.get();
+            if free
+                && !buffer.dirty.get()
+                && title_clean
+                && workspace.page.rev > buffer.rev.get()
+                && !bodies_match(&workspace.page.body, &buffer.text.get_untracked())
+            {
+                self.install_workspace_with_summary(&id, workspace.clone(), false, true);
+                self.replace_summary(&workspace.page);
+                touched.insert(id);
+                continue;
+            }
+            self.update_summary_counts(&id, &workspace.links);
+            self.replace_summary(&workspace.page);
+            if let Some(buffer) = self.buffer(&id) {
+                buffer.links.set(workspace.links);
+                buffer.outline.set(workspace.outline);
+                buffer.info.set(workspace.info);
+                buffer.meta_stale.set(false);
+                if free
+                    && (!buffer.dirty.get()
+                        || bodies_match(&workspace.page.body, &buffer.saved_body.borrow()))
+                {
+                    *buffer.basis.borrow_mut() = WriteBasis {
+                        edit_token: workspace.page.edit_token.clone(),
+                        update_id: workspace.page.update_id.clone(),
+                        body_update_id: workspace.page.body_update_id.clone(),
+                    };
+                    buffer.basis_needs_check.set(
+                        self.source.status() != Source::Server
+                            || workspace.page.edit_token.is_empty(),
+                    );
+                    buffer.rev.set(workspace.page.rev);
+                    if !buffer.dirty.get() {
+                        *buffer.saved_body.borrow_mut() = workspace.page.body.clone();
+                    }
+                    if title_clean {
+                        *buffer.saved_title.borrow_mut() = workspace.page.title.clone();
+                        *buffer.saved_kind.borrow_mut() = workspace.page.content_type.clone();
+                        buffer.title_draft.set(workspace.page.title.clone());
+                    }
+                }
+            }
+            touched.insert(id);
+        }
+        if !touched.is_empty() {
+            self.rebuild_titles();
+            self.sync_link_indexes();
+            let buffers: Vec<Rc<DocumentBuffer>> =
+                self.buffers.borrow().values().cloned().collect();
+            for buffer in buffers {
+                buffer.redecorate_all();
+            }
         }
     }
 
@@ -3230,7 +3320,12 @@ impl FolioState {
         let mut ordered_summaries = Vec::with_capacity(snapshot.items.len());
         for (content, summary) in snapshot.items {
             let id = content.id.clone();
-            let summary = if positions.get(&id).is_some_and(|p| *p > sequence) {
+            let newer_summary = current_summaries.get(&id).is_some_and(|current| {
+                summary
+                    .as_ref()
+                    .is_some_and(|pending| current.rev > pending.rev)
+            });
+            let summary = if positions.get(&id).is_some_and(|p| *p > sequence) || newer_summary {
                 current_summaries
                     .get(&id)
                     .cloned()
@@ -3309,6 +3404,12 @@ impl FolioState {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
+        // A delayed snapshot or re-ordered echo from before a local write
+        // must not move the buffer's revision, edit token or saved body back
+        // behind the server state this client already confirmed.
+        if content.rev < buffer.rev.get() {
+            return;
+        }
         buffer.deleted.set(false);
         if buffer.dirty.get() {
             let title_draft = buffer.title_draft.get_untracked();
@@ -3385,6 +3486,11 @@ impl FolioState {
     fn upsert_summary(&self, incoming: Summary) {
         self.summaries.update(|items| {
             if let Some(existing) = items.iter_mut().find(|summary| summary.id == incoming.id) {
+                // A late snapshot or re-ordered summary must not roll back a
+                // revision the client already saw.
+                if incoming.rev > 0 && existing.rev > incoming.rev {
+                    return;
+                }
                 let mut next = incoming;
                 if next.outgoing_count.is_none() {
                     next.outgoing_count = existing.outgoing_count;
@@ -6265,6 +6371,7 @@ impl FolioState {
     fn open_palette(&self) {
         self.palette_search_token
             .set(self.palette_search_token.get().wrapping_add(1));
+        self.palette_rows.borrow_mut().clear();
         self.palette_headings.set(false);
         self.palette_query.set(String::new());
         self.palette_selected.set(0);
@@ -6276,6 +6383,7 @@ impl FolioState {
     fn open_palette_headings(&self) {
         self.palette_search_token
             .set(self.palette_search_token.get().wrapping_add(1));
+        self.palette_rows.borrow_mut().clear();
         self.palette_headings.set(true);
         self.palette_query.set(String::new());
         self.palette_selected.set(0);
@@ -6287,6 +6395,7 @@ impl FolioState {
     fn close_palette(&self) {
         self.palette_search_token
             .set(self.palette_search_token.get().wrapping_add(1));
+        self.palette_rows.borrow_mut().clear();
         self.palette_open.set(false);
         self.palette_query.set(String::new());
         self.palette_headings.set(false);
@@ -6294,6 +6403,46 @@ impl FolioState {
         self.palette_notice.set(None);
         self.palette_selected.set(0);
         self.focus_active_editor();
+    }
+
+    /// The stable node handle for one palette row, rebound each time the row
+    /// is built.
+    fn palette_row_ref(&self, index: usize) -> NodeRef {
+        *self
+            .palette_rows
+            .borrow_mut()
+            .entry(index)
+            .or_insert_with(node_ref)
+    }
+
+    /// Moves the palette highlight by `delta`, wrapping at either end, and
+    /// keeps the selected row inside the list's scrollable viewport.
+    fn palette_move(&self, delta: isize) {
+        let length = self.palette_items.get_untracked().len();
+        if length == 0 {
+            return;
+        }
+        let current = self
+            .palette_selected
+            .get_untracked()
+            .min(length.saturating_sub(1));
+        let next = if delta >= 0 {
+            (current + 1) % length
+        } else {
+            (current + length - 1) % length
+        };
+        self.palette_selected.set(next);
+        let state = self.clone();
+        after_layout(move || {
+            if !state.palette_open.get_untracked() {
+                return;
+            }
+            let index = state.palette_selected.get_untracked();
+            let reference = state.palette_rows.borrow().get(&index).copied();
+            if let Some(reference) = reference {
+                reference.scroll_into_view();
+            }
+        });
     }
 
     fn set_palette_query(&self, query: &str) {
@@ -7373,6 +7522,7 @@ impl FolioState {
             return;
         }
         self.rename_updating.set(false);
+        self.refresh_after_rename_backlinks(&pending.prompt.source_id, &pending.prompt.pages);
         for id in release {
             self.release_buffer_if_unused(&id);
         }
@@ -8309,6 +8459,11 @@ impl FolioState {
                     if workspace.page.rev == buffer.rev.get()
                         && bodies_match(&workspace.page.body, &buffer.saved_body.borrow())
                     {
+                        continue;
+                    }
+                    if workspace.page.rev < buffer.rev.get() {
+                        // The offline cache or a lagging snapshot is older than
+                        // the revision this client already confirmed.
                         continue;
                     }
                     let draft = buffer.title_draft.get_untracked();
@@ -14285,6 +14440,9 @@ fn palette_view(state: &FolioState) -> View {
         .on_key_down(move |event| palette_handle_key(&input_key_state, event));
     let results_state = state.clone();
     let results = dyn_view(move || {
+        // Every rebuild disposes the previous rows (and the NodeRefs bound to
+        // them), so the row handles are recreated with this build.
+        results_state.palette_rows.borrow_mut().clear();
         let query = results_state.palette_query.get();
         let headings = results_state.palette_headings.get() || query.trim_start().starts_with('#');
         let highlight = if headings {
@@ -14420,7 +14578,7 @@ fn palette_row(
         };
         click_state.palette_execute_index(click_index, gesture);
     };
-    match &item.action {
+    let row = match &item.action {
         PaletteAction::Page { .. } => {
             let mut row = div()
                 .w_full()
@@ -14549,7 +14707,8 @@ fn palette_row(
             }
             row
         }
-    }
+    };
+    row.node_ref(state.palette_row_ref(index))
 }
 
 fn date_overlay(state: &FolioState) -> View {
@@ -14899,19 +15058,11 @@ fn palette_handle_key(state: &FolioState, event: &KeyboardEvent) {
         }
         Key::Named(NamedKey::ArrowDown) => {
             event.prevent_default();
-            let length = state.palette_items.get_untracked().len();
-            if length > 0 {
-                let index = (state.palette_selected.get_untracked() + 1).min(length - 1);
-                state.palette_selected.set(index);
-            }
+            state.palette_move(1);
         }
         Key::Named(NamedKey::ArrowUp) => {
             event.prevent_default();
-            let length = state.palette_items.get_untracked().len();
-            if length > 0 {
-                let index = state.palette_selected.get_untracked().saturating_sub(1);
-                state.palette_selected.set(index.min(length - 1));
-            }
+            state.palette_move(-1);
         }
         Key::Named(NamedKey::Enter) => {
             event.prevent_default();
@@ -14926,6 +15077,14 @@ fn palette_handle_key(state: &FolioState, event: &KeyboardEvent) {
         key if primary && key.is_char('d') => {
             event.prevent_default();
             state.palette_execute_today();
+        }
+        key if primary && key.is_char('n') => {
+            event.prevent_default();
+            state.palette_move(1);
+        }
+        key if primary && key.is_char('p') => {
+            event.prevent_default();
+            state.palette_move(-1);
         }
         key if primary && key.is_char('t') => {
             event.prevent_default();
@@ -15803,7 +15962,9 @@ mod tests {
         ) {
             let mut workspaces = self.workspaces.borrow_mut();
             for content in contents {
-                if let Some(workspace) = workspaces.get_mut(&content.id) {
+                if let Some(workspace) = workspaces.get_mut(&content.id)
+                    && content.rev >= workspace.page.rev
+                {
                     workspace.page = content.clone();
                 }
             }
@@ -15814,6 +15975,9 @@ mod tests {
             let mut list = self.summaries.borrow_mut();
             for summary in summaries {
                 if let Some(existing) = list.iter_mut().find(|item| item.id == summary.id) {
+                    if summary.rev > 0 && existing.rev > summary.rev {
+                        continue;
+                    }
                     let mut next = summary.clone();
                     if next.outgoing_count.is_none() {
                         next.outgoing_count = existing.outgoing_count;
@@ -15839,7 +16003,9 @@ mod tests {
             let mut workspaces = self.workspaces.borrow_mut();
             workspaces.retain(|id, _| allowed.contains(id));
             for content in contents {
-                if let Some(workspace) = workspaces.get_mut(&content.id) {
+                if let Some(workspace) = workspaces.get_mut(&content.id)
+                    && content.rev >= workspace.page.rev
+                {
                     workspace.page = content.clone();
                 }
             }
@@ -20067,6 +20233,182 @@ mod tests {
     }
 
     #[test]
+    fn backlink_batch_refreshes_the_current_page_and_allows_the_next_rename() {
+        let source = FakeSource::new(&[("p1", "Old", "body"), ("p2", "Other", "see [[Old]]")]);
+        // Before the rename the server's link graph resolves `[[Old]]` to p1.
+        let p2_summary = source.summary("p2");
+        source.set_links(
+            "p1",
+            Links {
+                backlinks: vec![p2_summary.clone()],
+                ..Links::default()
+            },
+        );
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+        let title_hook = source.clone();
+        *source.during_title_update.borrow_mut() = Some(Box::new(move || {
+            // The rename moved the title, so p2's still-old link no longer
+            // resolves and p1's backlinks are temporarily empty.
+            title_hook.set_links("p1", Links::default());
+        }));
+
+        submit_title(&mut ui, &state, "p1", "New");
+        ui.update();
+        let p1 = buffer_of(&state, "p1");
+        assert!(
+            p1.links.get_untracked().backlinks.is_empty(),
+            "the stale reference dropped out of the backlinks before the batch"
+        );
+        assert!(visible_text().contains("他 1 ページの参照も更新"));
+
+        let save_hook = source.clone();
+        *source.during_save.borrow_mut() = Some(Box::new(move || {
+            // Saving p2 with `[[New]]` puts it back into p1's backlinks on
+            // the server's link graph.
+            let p2 = save_hook.summary("p2");
+            save_hook.set_links(
+                "p1",
+                Links {
+                    backlinks: vec![p2.clone()],
+                    two_hop: vec![TwoHop {
+                        via: p2,
+                        target: save_hook.summary("p1"),
+                        reason: String::new(),
+                    }],
+                    ..Links::default()
+                },
+            );
+        }));
+        click_text_with(&mut ui, "更新", Modifiers::default());
+        ui.update();
+
+        assert!(!state.rename_updating.get_untracked());
+        let links = p1.links.get_untracked();
+        assert!(
+            links.backlinks.iter().any(|entry| entry.id == "p2"),
+            "the current page's backlinks are re-read after the batch: {links:?}"
+        );
+        assert!(
+            links.two_hop.iter().any(|row| row.via.id == "p2"),
+            "the current page's 2-hop rows are re-read after the batch"
+        );
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "p1" && summary.backlinks_count == Some(1)),
+            "the summary cache reflects the new backlink count"
+        );
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "p2" && summary.excerpt.contains("[[New]]")),
+            "the rewritten page's summary excerpt follows the save"
+        );
+        assert!(
+            visible_text().contains("Other"),
+            "the link region redraws with the refreshed backlink card: {}",
+            visible_text()
+        );
+
+        // The very next title change must not conflict with ourselves.
+        *source.during_save.borrow_mut() = None;
+        submit_title(&mut ui, &state, "p1", "Newer");
+        ui.update();
+        assert!(
+            p1.conflict.get_untracked().is_none(),
+            "the next rename has no self-conflict"
+        );
+        assert_eq!(p1.saved_title.borrow().as_str(), "Newer");
+        assert!(
+            !visible_text().contains("別の端末で更新されました"),
+            "{}",
+            visible_text()
+        );
+    }
+
+    #[test]
+    fn stale_subscription_content_after_a_rename_does_not_move_the_basis_back() {
+        let source = FakeSource::new(&[("p1", "Old", "body"), ("p2", "Other", "see [[Old]]")]);
+        let subscription = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, subscription.clone());
+        let mut ui = mount(state.clone());
+        let old_p1 = fake_content(&source, "p1");
+        let old_summary = Summary::from(&old_p1);
+
+        submit_title(&mut ui, &state, "p1", "New");
+        ui.update();
+        click_text_with(&mut ui, "更新", Modifiers::default());
+        ui.update();
+        let buffer = buffer_of(&state, "p1");
+        assert_eq!(buffer.rev.get(), 2);
+        assert_eq!(buffer.saved_title.borrow().as_str(), "New");
+
+        // A late changes batch from before the rename must not roll the title,
+        // body, revision or basis back.
+        push_changes(
+            &subscription,
+            10,
+            vec![SubscriptionChange {
+                id: "p1".to_owned(),
+                deleted: false,
+                content: Some(old_p1.clone()),
+                summary: Some(old_summary.clone()),
+                kinds: Vec::new(),
+            }],
+            vec![old_summary.clone()],
+        );
+        state.pump_subscription_events();
+        ui.update();
+        assert_eq!(buffer.rev.get(), 2, "stale content does not move rev back");
+        assert_eq!(buffer.saved_title.borrow().as_str(), "New");
+        assert_eq!(buffer.basis.borrow().edit_token.as_str(), "p1:t2");
+
+        // The same holds for a stale snapshot delivered after the writes.
+        subscription.push(SubscriptionEvent::SnapshotBegin {
+            subscription: "sub".to_owned(),
+            cursor: "c11".to_owned(),
+            sequence: 11,
+        });
+        subscription.push(SubscriptionEvent::SnapshotChunk {
+            subscription: "sub".to_owned(),
+            cursor: "c11".to_owned(),
+            items: vec![old_p1.clone()],
+            summaries: vec![old_summary],
+        });
+        subscription.push(SubscriptionEvent::SnapshotEnd {
+            subscription: "sub".to_owned(),
+            cursor: "c11".to_owned(),
+            sequence: 11,
+        });
+        state.pump_subscription_events();
+        ui.update();
+        assert_eq!(buffer.rev.get(), 2);
+        assert_eq!(buffer.saved_title.borrow().as_str(), "New");
+        assert_eq!(buffer.basis.borrow().edit_token.as_str(), "p1:t2");
+        let title = state
+            .summaries
+            .get_untracked()
+            .iter()
+            .find(|summary| summary.id == "p1")
+            .map(|summary| summary.title.clone());
+        assert_eq!(title.as_deref(), Some("New"));
+
+        submit_title(&mut ui, &state, "p1", "Newer");
+        ui.update();
+        assert!(
+            buffer.conflict.get_untracked().is_none(),
+            "a stale echo/snapshot never causes a self-conflict on the next rename"
+        );
+        assert_eq!(buffer.saved_title.borrow().as_str(), "Newer");
+    }
+
+    #[test]
     fn the_backlink_update_button_shows_progress_then_a_toast() {
         let source = FakeSource::new(&[("p1", "Old", "body"), ("p2", "Other", "see [[Old]]")]);
         let runner = ManualRunner::new(true);
@@ -23626,6 +23968,112 @@ mod tests {
         press_named(&mut ui, NamedKey::Escape, Modifiers::default());
         assert!(!state.palette_open.get_untracked());
         assert_eq!(focused_node(), host.get());
+    }
+
+    #[test]
+    fn palette_keyboard_navigation_scrolls_the_selected_row_into_view() {
+        let pages: Vec<(String, String, &str)> = (0..24)
+            .map(|index| (format!("p{index}"), format!("Page {index:02}"), "body"))
+            .collect();
+        let refs: Vec<(&str, &str, &str)> = pages
+            .iter()
+            .map(|(id, title, body)| (id.as_str(), title.as_str(), *body))
+            .collect();
+        let source = FakeSource::new(&refs);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        ui.update();
+        let length = state.palette_items.get_untracked().len();
+        assert!(length > 12, "the palette lists enough rows to scroll");
+
+        let visible = |state: &FolioState| -> (bool, i32, Option<RectI>, RectI) {
+            let index = state.palette_selected.get_untracked();
+            let reference = state.palette_rows.borrow().get(&index).copied();
+            let node = reference.and_then(|reference| reference.get());
+            with_doc(|document| {
+                let Some(node) = node else {
+                    return (false, 0, None, RectI::default());
+                };
+                let mut at = document.nodes[node].parent;
+                let mut list = None;
+                while let Some(id) = at {
+                    if document.nodes[id].computed.overflow_y == Overflow::Scroll {
+                        list = Some(id);
+                        break;
+                    }
+                    at = document.nodes[id].parent;
+                }
+                let Some(list) = list else {
+                    return (false, 0, None, RectI::default());
+                };
+                let row = document.window_rect(node).unwrap_or_default();
+                let inner = document
+                    .rect_to_window(&document.nodes[list], document.nodes[list].padding_abs());
+                let scroll = document.nodes[list].scroll.y;
+                let inside = row.y >= inner.y - 1 && row.bottom() <= inner.bottom() + 1;
+                (inside, scroll, Some(row), inner)
+            })
+        };
+
+        for _ in 0..12 {
+            press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        }
+        assert_eq!(state.palette_selected.get_untracked(), 12);
+        let (inside, scroll, row, inner) = visible(&state);
+        assert!(scroll > 0, "the list follows the highlight downward");
+        assert!(
+            inside,
+            "the selected row stays visible after ↓: {row:?} in {inner:?}"
+        );
+
+        for _ in 0..12 {
+            press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        }
+        assert_eq!(state.palette_selected.get_untracked(), 0);
+        let (inside, scroll, row, inner) = visible(&state);
+        assert_eq!(scroll, 0, "moving back to the first row scrolls to the top");
+        assert!(inside, "the first row is visible: {row:?} in {inner:?}");
+
+        // Up from the first row wraps to the last row and scrolls to it.
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(state.palette_selected.get_untracked(), length - 1);
+        let (inside, scroll, row, inner) = visible(&state);
+        assert!(scroll > 0, "wrapping to the last row scrolls to the bottom");
+        assert!(
+            inside,
+            "the last row is visible after wrapping: {row:?} in {inner:?}"
+        );
+
+        // Down from the last row wraps back to the first row.
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(state.palette_selected.get_untracked(), 0);
+        let (inside, scroll, row, inner) = visible(&state);
+        assert_eq!(scroll, 0);
+        assert!(inside, "the first row is visible: {row:?} in {inner:?}");
+
+        // Ctrl+N / Ctrl+P share the same movement and follow-up scroll.
+        shortcut_with(&mut ui, "n", Modifiers::PRIMARY);
+        assert_eq!(state.palette_selected.get_untracked(), 1);
+        shortcut_with(&mut ui, "p", Modifiers::PRIMARY);
+        assert_eq!(state.palette_selected.get_untracked(), 0);
+        for _ in 0..12 {
+            shortcut_with(&mut ui, "n", Modifiers::PRIMARY);
+        }
+        assert_eq!(state.palette_selected.get_untracked(), 12);
+        let (inside, scroll, row, inner) = visible(&state);
+        assert!(scroll > 0, "Ctrl+N scrolls with the highlight");
+        assert!(
+            inside,
+            "the selected row stays visible after Ctrl+N: {row:?} in {inner:?}"
+        );
+        shortcut_with(&mut ui, "p", Modifiers::PRIMARY);
+        assert_eq!(state.palette_selected.get_untracked(), 11);
+        let (inside, _, row, inner) = visible(&state);
+        assert!(
+            inside,
+            "the selected row stays visible after Ctrl+P: {row:?} in {inner:?}"
+        );
     }
 
     #[test]

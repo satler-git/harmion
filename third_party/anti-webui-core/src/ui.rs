@@ -131,6 +131,7 @@ fn pointer_event(
         click_count,
         stopped: Cell::new(false),
         default_prevented: Cell::new(false),
+        drag_prevented: Cell::new(false),
     }
 }
 
@@ -324,7 +325,7 @@ impl Ui {
                         rect.x as f32 + rect.width as f32 / 2.0,
                         rect.y as f32 + rect.height as f32 / 2.0,
                     );
-                    self.dispatch_pointer(PointerKind::Click, id, center, None, 1);
+                    let _ = self.dispatch_pointer(PointerKind::Click, id, center, None, 1);
                 }
                 AccessAction::Increment | AccessAction::Decrement => {
                     self.focus_by_keyboard = true;
@@ -1044,9 +1045,10 @@ impl Ui {
         position: PointF,
         button: Option<PointerButton>,
         clicks: u32,
-    ) -> bool {
+    ) -> (bool, bool) {
         let chain = with_doc(|d| d.ancestors(target));
         let mut prevented = false;
+        let mut drag_prevented = false;
         for id in chain {
             let found: Option<(Handler<PointerEvent>, RectI)> = with_doc(|d| {
                 let n = d.get(id)?;
@@ -1069,11 +1071,12 @@ impl Ui {
             let ev = pointer_event(position, rect, button, self.modifiers, clicks);
             batch(|| handler(&ev));
             prevented |= ev.default_prevented.get();
+            drag_prevented |= ev.drag_prevented.get();
             if ev.stopped.get() {
                 break;
             }
         }
-        prevented
+        (prevented, drag_prevented)
     }
 
     pub(crate) fn pointer_moved(&mut self, p: PointF) {
@@ -1160,7 +1163,7 @@ impl Ui {
             None => self.hit_test(p),
         };
         if let Some(target) = target {
-            self.dispatch_pointer(PointerKind::Move, target, p, None, 0);
+            let _ = self.dispatch_pointer(PointerKind::Move, target, p, None, 0);
         }
         self.start_requested_drag();
     }
@@ -1195,8 +1198,9 @@ impl Ui {
 
         // Listeners see the press before focus or the caret moves, so one that
         // claims it (a link, a task checkbox) can keep the editor untouched.
-        let prevented = target
-            .is_some_and(|t| self.dispatch_pointer(PointerKind::Down, t, p, Some(button), clicks));
+        let (prevented, drag_prevented) = target.map_or((false, false), |t| {
+            self.dispatch_pointer(PointerKind::Down, t, p, Some(button), clicks)
+        });
 
         // Focus follows the nearest focusable ancestor; clicking elsewhere blurs. What opened a
         // popup keeps the focus when pressing in it, unless there's something else to focus.
@@ -1218,7 +1222,9 @@ impl Ui {
         let mut drag = Drag::None;
         let mut gesture = None;
         if button == PointerButton::Primary && prevented {
-            if let Some(host) = target.and_then(|t| with_doc(|d| editor_under(d, t))) {
+            if !drag_prevented
+                && let Some(host) = target.and_then(|t| with_doc(|d| editor_under(d, t)))
+            {
                 drag = Drag::EditorPending(host, p, self.modifiers.shift);
             }
         } else if button == PointerButton::Primary {
@@ -1342,7 +1348,7 @@ impl Ui {
         // Like moves, the release goes to the pressed node (implicit pointer capture), so a
         // drag that ends outside of it still finishes.
         if let Some(t) = press.target.or(target) {
-            self.dispatch_pointer(PointerKind::Up, t, p, Some(button), 0);
+            let _ = self.dispatch_pointer(PointerKind::Up, t, p, Some(button), 0);
         }
         self.gesture_released(&mut press, p);
         let eats_click = press.gesture.as_ref().is_some_and(Gesture::eats_click);
@@ -1363,7 +1369,7 @@ impl Ui {
                 } else {
                     PointerKind::AuxClick
                 };
-                self.dispatch_pointer(kind, c, p, Some(button), clicks);
+                let _ = self.dispatch_pointer(kind, c, p, Some(button), clicks);
             }
         }
         match press.drag {
@@ -1445,7 +1451,7 @@ impl Ui {
         };
         if let Some(t) = press.target {
             let p = self.pointer.unwrap_or_default();
-            self.dispatch_pointer(PointerKind::Up, t, p, Some(press.button), 0);
+            let _ = self.dispatch_pointer(PointerKind::Up, t, p, Some(press.button), 0);
         }
         with_doc(|d| {
             if let Drag::Edit(id) = press.drag
@@ -1919,7 +1925,7 @@ impl Ui {
                     rect.x as f32 + rect.width as f32 / 2.0,
                     rect.y as f32 + rect.height as f32 / 2.0,
                 );
-                self.dispatch_pointer(PointerKind::Click, t, center, None, 1);
+                let _ = self.dispatch_pointer(PointerKind::Click, t, center, None, 1);
             }
             k if m.primary() && k.is_char('c') => self.copy_document_selection(),
             k if m.primary() && k.is_char('a') => with_doc(|d| {

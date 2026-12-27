@@ -189,6 +189,73 @@ fn update_meta_replaces_attributes_wholesale_and_keeps_title() {
 }
 
 #[test]
+fn updating_backlink_pages_after_a_rename_keeps_the_source_basis_current() {
+    let page = Content::fixture("p-source", "page", "Old", "body\n".to_owned());
+    let backlink = Content::fixture("p-backlink", "page", "Other", "see [[Old]]\n".to_owned());
+    let mut state = State::from_contents(
+        [(page.id.clone(), page), (backlink.id.clone(), backlink)]
+            .into_iter()
+            .collect(),
+    );
+
+    let before = state.open("p-source").unwrap();
+    let renamed = state
+        .update_meta(
+            "p-source",
+            Some(before.rev),
+            Some("New".to_owned()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(renamed.rev, before.rev + 1);
+    assert!(
+        state
+            .workspace("p-source")
+            .unwrap()
+            .links
+            .backlinks
+            .is_empty(),
+        "the unrewritten reference no longer resolves to the renamed page"
+    );
+
+    let target = state.open("p-backlink").unwrap();
+    state
+        .save("p-backlink", target.rev, "see [[New]]\n".to_owned())
+        .unwrap();
+    let workspace = state.workspace("p-source").unwrap();
+    assert!(
+        workspace
+            .links
+            .backlinks
+            .iter()
+            .any(|summary| summary.id == "p-backlink"),
+        "the rewritten backlink resolves to the renamed page again"
+    );
+    assert_eq!(
+        workspace.page.rev, renamed.rev,
+        "updating another page's body does not bump the renamed page's revision"
+    );
+    assert_eq!(
+        workspace.page.edit_token, renamed.edit_token,
+        "the renamed page's edit token is unchanged by the backlink save"
+    );
+    assert_eq!(workspace.page.update_id, renamed.update_id);
+
+    let renamed_again = state
+        .update_meta(
+            "p-source",
+            Some(workspace.page.rev),
+            Some("Newer".to_owned()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(renamed_again.title, "Newer");
+    assert_eq!(renamed_again.rev, renamed.rev + 1);
+}
+
+#[test]
 fn update_meta_attributes_obeys_revision_conflict() {
     let mut state = sample_state();
     let page = state.open("p-test").unwrap();

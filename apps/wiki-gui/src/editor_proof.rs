@@ -6593,7 +6593,7 @@ fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) 
     column.into_view()
 }
 
-const TABLE_COL_MIN: f32 = 96.0;
+const TABLE_COL_MIN: f32 = 120.0;
 const TABLE_COL_MAX: f32 = 320.0;
 const TABLE_CELL_PAD_X: f32 = 24.0;
 const TABLE_CELL_LINE: f32 = 1.5;
@@ -6647,8 +6647,10 @@ struct TableUiState {
     viewport: NodeRef,
     /// The rendered outer width of the table viewport, in logical pixels.
     viewport_width: Signal<f32>,
-    /// Every column width plus the viewport's 1px frame on both sides.
+    /// The content width the table viewport measured after layout, in logical pixels.
     content_width: Signal<f32>,
+    /// The viewport's inner (padding box) width as laid out, in logical pixels.
+    inner_width: Signal<f32>,
     /// The native horizontal scroll offset mirrored for painting the scrollbar.
     scroll_x: Signal<f32>,
     /// Fraction of the scrollbar track under the pointer while dragging.
@@ -6677,7 +6679,8 @@ impl TableUiState {
             active: owned_value(owner, || signal(None)),
             viewport: owned_value(owner, node_ref),
             viewport_width: owned_value(owner, || signal(800.0_f32)),
-            content_width: owned_value(owner, || signal(800.0_f32)),
+            content_width: owned_value(owner, || signal(0.0_f32)),
+            inner_width: owned_value(owner, || signal(0.0_f32)),
             scroll_x: owned_value(owner, || signal(0.0_f32)),
             scrollbar_drag: Cell::new(None),
             cell_drafts: RefCell::new(HashMap::new()),
@@ -7149,6 +7152,7 @@ fn table_cell_rich(cell_text: &str, header: bool, titles: &TitleSet) -> View {
         } else {
             FontWeight::NORMAL
         })
+        .break_words()
         .w_full()
         .into_view()
 }
@@ -7408,18 +7412,18 @@ fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
     let (sans, _) = super::fonts();
     let scale = window_scale();
     let viewport_width = ctx.state.viewport_width.get();
-    let available = (viewport_width - 2.0_f32).max(1.0_f32);
+    let border = scale.px_min1(1.0);
+    let outer = scale.px(viewport_width).max(1);
+    let inner = (outer - border * 2).max(1);
+    let available = scale.to_logical(inner as f32).max(1.0_f32);
     let widths = table_column_widths(table, available, sans.as_str());
     let columns = widths.len().max(1);
     let widths_total: f32 = widths.iter().sum();
-    let border = scale.px_min1(1.0);
     let mut physical: Vec<i32> = widths.iter().map(|width| scale.px_min1(*width)).collect();
     if widths_total <= available + 0.001 {
         // When the table fits, distribute the physical rounding remainder so
         // the columns fill the viewport exactly instead of showing a sliver
         // of scrollable overflow.
-        let outer = scale.px(viewport_width);
-        let inner = (outer - border * 2).max(1);
         let mut diff = inner - physical.iter().sum::<i32>();
         let mut index = physical.len();
         let mut guard = physical.len() * 8;
@@ -7436,8 +7440,6 @@ fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
         }
     }
     let total_physical: i32 = physical.iter().sum();
-    let content_width = scale.to_logical((total_physical + border * 2) as f32);
-    ctx.state.content_width.set_if_changed(content_width);
     let widths = Rc::new(physical);
     let mut grid = div()
         .flex()
@@ -7488,15 +7490,14 @@ fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
     }
     let scroll_state = ctx.state.clone();
     let scroll_x_set = move |offset: PointF| {
-        let max = (scroll_state.content_width.get_untracked()
-            - scroll_state.viewport_width.get_untracked())
-        .max(0.0);
-        scroll_state.scroll_x.set(offset.x.clamp(0.0, max));
+        scroll_state.scroll_x.set(offset.x.max(0.0));
     };
     let resize_state = ctx.state.clone();
     let resize = move |width: f32, _: f32| {
         resize_state.viewport_width.set_if_changed(width);
     };
+    let sync_state = ctx.state.clone();
+    after_layout(move || sync_table_metrics(&sync_state));
     div()
         .w_full()
         .rounded(BLOCK_RADIUS)
@@ -7512,20 +7513,62 @@ fn table_frame_view(ctx: &TableContext, table: &TableBlock) -> View {
         .into_view()
 }
 
-fn table_thumb_width(viewport_width: f32, content_width: f32) -> f32 {
-    if viewport_width <= 0.0 || content_width <= 0.0 {
-        return 0.0;
-    }
-    (viewport_width * viewport_width / content_width)
-        .max(24.0_f32.min(viewport_width))
-        .min(viewport_width)
+/// The largest horizontal offset the laid-out table can actually scroll:
+/// measured content width minus the viewport's inner width. A leftover of
+/// one pixel or less from rounding is not a scrollable overflow.
+fn table_max_scroll(inner_width: f32, content_width: f32) -> f32 {
+    let max = (content_width - inner_width).max(0.0);
+    if max <= 1.0 { 0.0 } else { max }
 }
 
-fn table_thumb_fraction(viewport_width: f32, content_width: f32) -> f32 {
-    if viewport_width <= 0.0 {
+/// Reads the table viewport's laid-out content and inner width and keeps the
+/// scrollbar signals in step with them. Layout measurement is the only truth
+/// for whether and how far the table scrolls.
+fn sync_table_metrics(state: &TableUiState) {
+    let Some(id) = state.viewport.get() else {
+        return;
+    };
+    let Some((content, inner, scroll)) = anti_webui::core::tree::with_doc(|document| {
+        let node = document.get(id)?;
+        Some((
+            document.scale.to_logical(node.content_size.width as f32),
+            document.scale.to_logical(node.padding_abs().width as f32),
+            document.scale.to_logical(node.scroll.x as f32),
+        ))
+    }) else {
+        return;
+    };
+    if (state.content_width.get_untracked() - content).abs() > 0.01 {
+        state.content_width.set(content);
+    }
+    if (state.inner_width.get_untracked() - inner).abs() > 0.01 {
+        state.inner_width.set(inner);
+    }
+    let max = table_max_scroll(inner, content);
+    let clamped = if max <= 0.0 {
+        0.0
+    } else {
+        scroll.clamp(0.0, max)
+    };
+    if (state.scroll_x.get_untracked() - clamped).abs() > 0.01 {
+        state.scroll_x.set(clamped);
+    }
+}
+
+fn table_thumb_width(track_width: f32, inner_width: f32, content_width: f32) -> f32 {
+    if track_width <= 0.0 || inner_width <= 0.0 || content_width <= 0.0 {
+        return 0.0;
+    }
+    (track_width * inner_width / content_width)
+        .max(24.0_f32.min(track_width))
+        .min(track_width)
+}
+
+fn table_thumb_fraction(track_width: f32, inner_width: f32, content_width: f32) -> f32 {
+    if track_width <= 0.0 {
         return 1.0;
     }
-    (table_thumb_width(viewport_width, content_width) / viewport_width).clamp(0.0, 1.0)
+    (table_thumb_width(track_width, inner_width, content_width) / track_width).clamp(0.0, 1.0)
 }
 
 fn table_scroll_for_left(left: f32, thumb: f32, max_scroll: f32) -> f32 {
@@ -7555,9 +7598,9 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
         .bg(HAIRLINE)
         .cursor(CursorIcon::Pointer)
         .dyn_style(move |mut style| {
-            let viewport_width = bar_state.viewport_width.get();
+            let inner_width = bar_state.inner_width.get();
             let content_width = bar_state.content_width.get();
-            let overflows = viewport_width > 0.0 && content_width > viewport_width + 0.01;
+            let overflows = table_max_scroll(inner_width, content_width) > 0.0;
             style.display = Some(if overflows && !bar_state.source_mode.get() {
                 Display::Block
             } else {
@@ -7566,19 +7609,21 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
             style
         })
         .on_pointer_down(move |event| {
+            event.prevent_default();
+            event.stop_propagation();
+            event.prevent_drag();
             if event.button != Some(PointerButton::Primary) {
                 return;
             }
-            event.stop_propagation();
-            let viewport_width = down_state.viewport_width.get_untracked();
+            let inner_width = down_state.inner_width.get_untracked();
             let content_width = down_state.content_width.get_untracked();
-            let max_scroll = (content_width - viewport_width).max(0.0);
+            let max_scroll = table_max_scroll(inner_width, content_width);
             let track = event.rect.width as f32;
             if max_scroll <= 0.0 || track <= 0.0 {
                 return;
             }
             let pointer = (event.local.x / track).clamp(0.0, 1.0);
-            let thumb = table_thumb_fraction(viewport_width, content_width);
+            let thumb = table_thumb_fraction(track, inner_width, content_width);
             let current = down_viewport.scroll_offset().x.clamp(0.0, max_scroll);
             let left = (1.0 - thumb) * (current / max_scroll);
             let grab = if pointer >= left && pointer <= left + thumb {
@@ -7592,23 +7637,28 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
             down_state.scrollbar_drag.set(Some(grab));
         })
         .on_pointer_move(move |event| {
+            event.prevent_default();
+            event.stop_propagation();
+            event.prevent_drag();
             let Some(grab) = move_state.scrollbar_drag.get() else {
                 return;
             };
-            let viewport_width = move_state.viewport_width.get_untracked();
+            let inner_width = move_state.inner_width.get_untracked();
             let content_width = move_state.content_width.get_untracked();
-            let max_scroll = (content_width - viewport_width).max(0.0);
+            let max_scroll = table_max_scroll(inner_width, content_width);
             let track = event.rect.width as f32;
             if max_scroll <= 0.0 || track <= 0.0 {
                 return;
             }
             let pointer = (event.local.x / track).clamp(0.0, 1.0);
-            let thumb = table_thumb_fraction(viewport_width, content_width);
+            let thumb = table_thumb_fraction(track, inner_width, content_width);
             let target = table_scroll_for_left(pointer - grab, thumb, max_scroll);
             move_viewport.scroll_to(target, 0.0);
         })
         .on_pointer_up(move |event| {
+            event.prevent_default();
             event.stop_propagation();
+            event.prevent_drag();
             up_state.scrollbar_drag.set(None);
         })
         .child(
@@ -7620,13 +7670,14 @@ fn table_scrollbar_view(ctx: &TableContext) -> View {
                 .bg(CONTROL_BORDER)
                 .pointer_events_none()
                 .dyn_style(move |mut style| {
-                    let viewport_width = thumb_state.viewport_width.get();
+                    let inner_width = thumb_state.inner_width.get();
                     let content_width = thumb_state.content_width.get();
-                    let max_scroll = (content_width - viewport_width).max(0.0);
+                    let max_scroll = table_max_scroll(inner_width, content_width);
                     let scroll = thumb_state.scroll_x.get().clamp(0.0, max_scroll);
-                    let thumb_width = table_thumb_width(viewport_width, content_width);
+                    let track = thumb_state.viewport_width.get().max(1.0);
+                    let thumb_width = table_thumb_width(track, inner_width, content_width);
                     let left = if max_scroll > 0.0 {
-                        (viewport_width - thumb_width).max(0.0) * (scroll / max_scroll)
+                        (track - thumb_width).max(0.0) * (scroll / max_scroll)
                     } else {
                         0.0
                     };
@@ -7730,6 +7781,8 @@ fn cell_field(
         .rows(1)
         .node_ref(reference)
         .select_text()
+        .break_words()
+        .overflow_clip()
         .w_full()
         .h_full()
         .px(12.0_f32)
@@ -7912,6 +7965,7 @@ fn cell_field(
         .relative()
         .w(Length::Device(width))
         .flex_none()
+        .overflow_clip()
         .bg(if header {
             SURFACE_RAISED
         } else {
@@ -7927,6 +7981,7 @@ fn cell_field(
         .right(12.0_f32)
         .top(8.0_f32)
         .pointer_events_none()
+        .overflow_clip()
         .dyn_style(move |style| {
             if focused.get() {
                 style.opacity(0.0_f32)
@@ -9143,6 +9198,292 @@ mod tests {
                 }),
                 "no scrollbar is shown when the columns fit"
             );
+        });
+    }
+
+    #[test]
+    fn table_cells_clip_and_wrap_long_unbreakable_inline_code() {
+        let token = "harmion_node_0123456789abcdef_long_unbreakable_token_v2".repeat(3);
+        let source = format!(
+            "| 左 | コード | 右 | 末尾 |\n| :--- | :--- | :--- | :--- |\n| a | `{token}` | b | c |\n"
+        );
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        ui.update();
+        let token_node = find_text_node(&proof, &token).expect("the inline code text is rendered");
+        let field = proof.cells.borrow()[5].get().expect("body code cell");
+        with_doc(|d| {
+            let overlay = d.nodes[token_node].parent.expect("cell overlay");
+            let wrapper = d.nodes[overlay].parent.expect("cell wrapper");
+            assert_eq!(
+                wrapper,
+                d.nodes[field].parent.expect("field wrapper"),
+                "the token belongs to the expected code cell"
+            );
+            let wrapper_rect = d.window_rect(wrapper).expect("cell wrapper laid out");
+            let text_rect = d.window_rect(token_node).expect("token text laid out");
+            assert_eq!(
+                d.nodes[wrapper].computed.overflow_x,
+                Overflow::Hidden,
+                "the cell clips horizontal overflow"
+            );
+            assert_eq!(
+                d.nodes[wrapper].computed.overflow_y,
+                Overflow::Hidden,
+                "the cell clips vertical overflow"
+            );
+            assert!(
+                text_rect.right() <= wrapper_rect.right(),
+                "a long token stays inside its own cell and never paints over the next column: {text_rect:?} in {wrapper_rect:?}"
+            );
+            assert!(
+                text_rect.x >= wrapper_rect.x,
+                "the wrapped text starts at the cell's left edge: {text_rect:?} in {wrapper_rect:?}"
+            );
+            assert!(
+                text_rect.height > TYPE_SMALL.ceil() as i32 + 2,
+                "the unbreakable token wraps onto more than one line: {text_rect:?}"
+            );
+            let NodeKind::Text(data) = &d.nodes[token_node].kind else {
+                panic!("the token node is text");
+            };
+            assert!(
+                data.layout.size().width <= text_rect.width,
+                "the shaped line box is no wider than the laid-out text box"
+            );
+        });
+
+        // The editing cell wraps and clips the same token instead of letting
+        // it escape the cell while focused.
+        click(&mut ui, cell_center(&proof, 5), 0);
+        ui.update();
+        with_doc(|d| {
+            let wrapper = d.nodes[field].parent.expect("cell wrapper");
+            let wrapper_rect = d.window_rect(wrapper).expect("cell wrapper laid out");
+            let field_rect = d.window_rect(field).expect("editing field laid out");
+            assert!(field_rect.x >= wrapper_rect.x && field_rect.right() <= wrapper_rect.right());
+            assert_eq!(d.nodes[field].computed.overflow_x, Overflow::Hidden);
+            let edit = d.nodes[field].edit().expect("cell edit");
+            assert!(
+                edit.content_size.width <= d.nodes[field].padding_abs().width + 1,
+                "the editing text wraps within the cell"
+            );
+        });
+    }
+
+    #[test]
+    fn fitting_tables_have_no_scrollbar_and_wide_eight_column_tables_scroll_far() {
+        let fitting = Proof::new();
+        fitting.source.set(
+            "| A | B | C | D |\n| :--- | :--- | :--- | :--- |\n| 1 | 2 | 3 | 4 |\n".to_owned(),
+        );
+        let mut fit_ui = mount(fitting.clone());
+        fit_ui.update();
+        with_doc(|d| {
+            let (id, scroller) = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.computed.overflow_x == Overflow::Scroll
+                        && !matches!(node.kind, NodeKind::Edit(_))
+                })
+                .expect("table viewport");
+            let _ = id;
+            let pad = scroller.padding_abs();
+            assert_eq!(
+                scroller.content_size.width, pad.width,
+                "a fitting table fills the viewport exactly with no rounded sliver"
+            );
+            assert!(scroller.content_size.width <= pad.width + 1);
+            assert!(
+                !d.nodes.iter().any(|(_, node)| {
+                    node.visible
+                        && node.computed.background == HAIRLINE
+                        && node.rect.width > 100
+                        && node.rect.height >= 6
+                        && node.rect.height <= 12
+                }),
+                "a fitting table shows no scrollbar"
+            );
+        });
+
+        let cells: Vec<String> = (0..8)
+            .map(|column| format!("列{column} {}", "長いセルの内容".repeat(8)))
+            .collect();
+        let header = (0..8)
+            .map(|column| format!("見出し{column}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let body = cells.join(" | ");
+        let separators = (0..8).map(|_| "---").collect::<Vec<_>>().join(" | ");
+        let source = format!("| {header} |\n| {separators} |\n| {body} |\n");
+        let wide = Proof::new();
+        wide.source.set(source);
+        let mut ui = mount(wide.clone());
+        ui.update();
+        let (scroll_node, max_scroll, track, thumb) = with_doc(|d| {
+            let (scroll_id, node) = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.computed.overflow_x == Overflow::Scroll
+                        && !matches!(node.kind, NodeKind::Edit(_))
+                })
+                .expect("horizontal table scroller");
+            let max_scroll = node.content_size.width - node.padding_abs().width;
+            let track = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.visible
+                        && node.computed.background == HAIRLINE
+                        && node.rect.width > 100
+                        && node.rect.height >= 6
+                        && node.rect.height <= 12
+                })
+                .map(|(id, _)| id)
+                .expect("scrollbar track");
+            let thumb = d.nodes[track]
+                .children
+                .iter()
+                .copied()
+                .find(|&child| d.nodes[child].computed.background == CONTROL_BORDER)
+                .expect("scrollbar thumb");
+            (scroll_id, max_scroll, track, thumb)
+        });
+        assert!(
+            max_scroll >= 800,
+            "an eight-column table keeps its readable column widths and scrolls far: {max_scroll}"
+        );
+        let widths: Vec<i32> = with_doc(|d| {
+            (0..8)
+                .map(|column| {
+                    let field = wide.cells.borrow()[4 + column].get().expect("body cell");
+                    let wrapper = d.nodes[field].parent.expect("cell wrapper");
+                    d.nodes[wrapper].rect.width
+                })
+                .collect()
+        });
+        assert!(
+            widths.iter().all(|&width| width >= 120),
+            "each column keeps a readable minimum width: {widths:?}"
+        );
+        with_doc(|d| {
+            let track_rect = d.window_rect(track).expect("track laid out");
+            let thumb_rect = d.window_rect(thumb).expect("thumb laid out");
+            assert!(
+                thumb_rect.width < track_rect.width - 24,
+                "a far-scrolling table shows a proportionally shorter thumb: {thumb_rect:?} in {track_rect:?}"
+            );
+        });
+        ui.handle_event(WindowEvent::Scroll {
+            position: cell_center(&wide, 0),
+            delta_x: 100_000.0,
+            delta_y: 0.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Wheel,
+            phase: ScrollPhase::Single,
+            time: 0,
+        });
+        ui.update();
+        with_doc(|d| {
+            assert_eq!(d.nodes[scroll_node].scroll.x, max_scroll);
+        });
+        let rightmost = wide.cells.borrow()[15].rect().expect("rightmost cell");
+        with_doc(|d| {
+            let node = &d.nodes[scroll_node];
+            let pad = d.rect_to_window(node, node.padding_abs());
+            assert!(
+                rightmost.right() <= pad.right() + 1,
+                "scrolling reaches the far-right column: {rightmost:?} in {pad:?}"
+            );
+            assert!(
+                rightmost.right() >= pad.right() - 4,
+                "the far-right column is fully visible at the end: {rightmost:?} in {pad:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn dragging_the_table_scrollbar_never_selects_table_or_editor_text() {
+        let long = "長い列のテキスト".repeat(30);
+        let source = format!(
+            "| A | B | C | D | E |\n| :--- | :--- | :--- | :--- | :--- |\n| {long} | {long} | {long} | {long} | 末尾 |\n"
+        );
+        let proof = Proof::new();
+        proof.source.set(source);
+        let mut ui = mount(proof.clone());
+        ui.update();
+        proof.host.focus();
+        ui.update();
+        proof.editor.select(1, 3);
+        ui.update();
+        let host = proof.host.get().expect("editor host");
+        let before_selection = selection(&proof);
+        let before_doc_selection = with_doc(|d| d.state.selection);
+        let (track, thumb) = with_doc(|d| {
+            let bar = d
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.visible
+                        && node.computed.background == HAIRLINE
+                        && node.rect.width > 100
+                        && node.rect.height >= 6
+                        && node.rect.height <= 12
+                })
+                .map(|(id, _)| id)
+                .expect("scrollbar track");
+            let thumb = d.nodes[bar]
+                .children
+                .iter()
+                .copied()
+                .find(|&child| d.nodes[child].computed.background == CONTROL_BORDER)
+                .expect("scrollbar thumb");
+            (
+                d.window_rect(bar).expect("track laid out"),
+                d.window_rect(thumb).expect("thumb laid out"),
+            )
+        });
+        let y = track.y as f32 + track.height as f32 * 0.5;
+        let start = PointF::new(thumb.x as f32 + thumb.width as f32 * 0.5, y);
+        let end = PointF::new(track.right() as f32 - 1.0, y);
+        press(&mut ui, start, 30);
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: PointF::new((start.x + end.x) * 0.5, y),
+            modifiers: Modifiers::default(),
+        });
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: end,
+            modifiers: Modifiers::default(),
+        });
+        release(&mut ui, end, 35);
+        ui.update();
+
+        assert_eq!(
+            selection(&proof),
+            before_selection,
+            "dragging the scrollbar leaves the editor selection untouched"
+        );
+        with_doc(|d| {
+            assert_eq!(d.state.focused, Some(host), "the scrollbar takes no focus");
+            assert_eq!(
+                d.state.selection, before_doc_selection,
+                "no document text selection starts from the scrollbar drag"
+            );
+            for reference in proof.cells.borrow().iter() {
+                let Some(id) = reference.get() else {
+                    continue;
+                };
+                assert_ne!(d.state.focused, Some(id), "no table cell gains focus");
+                if let Some(edit) = d.nodes[id].edit() {
+                    assert!(
+                        !edit.has_selection(),
+                        "no table cell text is selected by the drag"
+                    );
+                }
+            }
         });
     }
 

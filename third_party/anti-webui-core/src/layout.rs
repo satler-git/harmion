@@ -621,7 +621,8 @@ fn resolve_node(
         && let Some(rich) = &mut t.rich
         && (changed || rich.resolved.len() != rich.spans.len())
     {
-        if rich.resolve(&node.computed, scale) {
+        let break_words = t.break_words;
+        if rich.resolve(&node.computed, scale, break_words) {
             out.layout.push(id);
         }
         out.content = true;
@@ -1844,12 +1845,13 @@ impl Engine<'_> {
         }
         let scale = self.scale;
         let node = &mut self.doc.nodes[id];
-        let style = ShapeStyle::from_computed(&node.computed, scale);
+        let mut style = ShapeStyle::from_computed(&node.computed, scale);
         let align = node.computed.text_align;
         let wraps = node.computed.white_space == WhiteSpace::PreWrap;
         let NodeKind::Text(data) = &mut node.kind else {
             unreachable!()
         };
+        style.break_words = data.break_words;
         let style = style.zoomed(data.zoom);
         let boxes: Vec<NodeId> = data
             .rich
@@ -2025,9 +2027,10 @@ impl Engine<'_> {
     ) -> SizeI {
         let scale = self.scale;
         let node = &mut self.doc.nodes[id];
-        let style = ShapeStyle::from_computed(&node.computed, scale);
+        let mut style = ShapeStyle::from_computed(&node.computed, scale);
         let align = node.computed.text_align;
         let edit = node.edit_mut().unwrap();
+        style.break_words = edit.break_words;
         let multiline = edit.multiline;
         let default_w = scale.px(if multiline { 240.0 } else { 160.0 });
         let width = inner_w.unwrap_or_else(|| match inner_avail {

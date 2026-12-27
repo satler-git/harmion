@@ -1406,6 +1406,7 @@ impl IntoView for Text {
             text: initial,
             version: 0,
             layout: TextLayout::default(),
+            break_words: false,
             zoom: 1.0,
             in_svg: false,
             rich: None,
@@ -2470,6 +2471,7 @@ pub struct TextInput {
     cfg: ElementConfig,
     multiline: bool,
     rows: u32,
+    break_words: bool,
     placeholder: String,
     value: Option<Signal<String>>,
     on_input: Option<TextCallback>,
@@ -2483,6 +2485,7 @@ pub fn text_input() -> TextInput {
         cfg: ElementConfig::default(),
         multiline: false,
         rows: 1,
+        break_words: false,
         placeholder: String::new(),
         value: None,
         on_input: None,
@@ -2547,11 +2550,18 @@ impl TextInput {
         self.read_only = read_only;
         self
     }
+
+    /// Breaks a word with no break opportunity anywhere when it would overflow the field.
+    pub fn break_words(mut self) -> Self {
+        self.break_words = true;
+        self
+    }
 }
 
 impl IntoView for TextInput {
     fn into_view(self) -> View {
         let mut data = EditData::new(self.multiline);
+        data.break_words = self.break_words;
         data.rows = self.rows;
         data.placeholder = self.placeholder;
         data.value = self.value;

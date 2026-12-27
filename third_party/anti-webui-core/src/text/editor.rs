@@ -1447,6 +1447,7 @@ fn text_node(text: String) -> Node {
         text,
         version: 0,
         layout: TextLayout::default(),
+        break_words: false,
         zoom: 1.0,
         in_svg: false,
         rich: None,
@@ -3296,10 +3297,15 @@ mod tests {
         assert!(!d.spans[1].dashed_underline);
         let parent = anti_webui_style::ComputedStyle::default();
         let scale = crate::geometry::Scale::ONE;
-        let first = d.spans[0].resolve(&parent, scale);
+        let first = d.spans[0].resolve(&parent, scale, false);
         assert!(first.paint.underline);
         assert!(first.paint.dashed_underline);
-        assert!(!d.spans[1].resolve(&parent, scale).paint.dashed_underline);
+        assert!(
+            !d.spans[1]
+                .resolve(&parent, scale, false)
+                .paint
+                .dashed_underline
+        );
     }
 
     #[test]

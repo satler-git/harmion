@@ -53,6 +53,8 @@ enum EditKind {
 pub struct EditData {
     pub text: String,
     pub version: u64,
+    /// Break a word with no break opportunity anywhere when it would overflow the field.
+    pub break_words: bool,
     pub anchor: usize,
     pub focus: usize,
     pub affinity: Affinity,
@@ -125,6 +127,7 @@ impl EditData {
         Self {
             text: String::new(),
             version: 0,
+            break_words: false,
             anchor: 0,
             focus: 0,
             affinity: Affinity::Downstream,
