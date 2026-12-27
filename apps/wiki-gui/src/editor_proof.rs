@@ -19,12 +19,13 @@ use crate::folio_theme::{
     EMBED_BODY_LINE_GAP, EMBED_BODY_PAD_BOTTOM, EMBED_BODY_PAD_TOP, EMBED_BRACKET,
     EMBED_BRACKET_FOCUS, EMBED_BRACKET_GUTTER, EMBED_BRACKET_PITCH, EMBED_BRACKET_RETURN,
     EMBED_BRACKET_WIDTH, EMBED_CAP_HEIGHT, EMBED_CAP_HEIGHT_READ_ONLY, EMBED_TITLE_GAP,
-    FIND_ACTIVE, FIND_MATCH, HAIRLINE, HAIRLINE_STRONG, HIT_TARGET, INLINE_CODE_BG,
-    INLINE_CODE_TEXT, LINE_BODY, LINE_CODE, LINE_CODE_EDITOR, LINE_EMBED, LINE_EMBED_BODY,
-    LINE_TITLE, MISSING_BODY, RADIUS_ACTION, RADIUS_CONTROL, RADIUS_ICON, RADIUS_ROUND,
-    RADIUS_TINY, SCRIM_POPOVER, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT, TEXT_FAINT,
-    TEXT_MUTED, TYPE_BODY, TYPE_CAPTION, TYPE_CODE_EDITOR, TYPE_DETAIL, TYPE_EMBED_BODY,
-    TYPE_EMBED_TITLE, TYPE_H1, TYPE_H2, TYPE_H3, TYPE_INLINE_CODE, TYPE_LABEL, TYPE_SMALL,
+    FIND_ACTIVE, FIND_MATCH, HAIRLINE, HAIRLINE_STRONG, HIT_TARGET, HORIZONTAL_RULE_WIDTH,
+    INLINE_CODE_BG, INLINE_CODE_TEXT, LINE_BODY, LINE_CODE, LINE_CODE_EDITOR, LINE_EMBED,
+    LINE_EMBED_BODY, LINE_TITLE, MISSING_BODY, RADIUS_ACTION, RADIUS_CONTROL, RADIUS_ICON,
+    RADIUS_ROUND, RADIUS_TINY, SCRIM_POPOVER, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT,
+    TEXT_FAINT, TEXT_MUTED, TYPE_BODY, TYPE_CAPTION, TYPE_CODE_EDITOR, TYPE_DETAIL,
+    TYPE_EMBED_BODY, TYPE_EMBED_TITLE, TYPE_H1, TYPE_H2, TYPE_H3, TYPE_INLINE_CODE, TYPE_LABEL,
+    TYPE_SMALL,
 };
 use crate::icons;
 use crate::source::Conflict;
@@ -2397,15 +2398,15 @@ fn horizontal_rule_lines(cx: &DecorateContext, document: Option<&Document>) -> B
     rules
 }
 
-/// A quiet 1px divider occupying the body line height, so revealing the raw
-/// `---` on the caret line does not shift the rows around it.
+/// A 1.5px `CONTROL_BORDER` divider occupying the body line height, so
+/// revealing the raw `---` on the caret line does not shift the rows around it.
 fn horizontal_rule_view(metrics: ListMetrics) -> View {
     div()
         .w_full()
         .h(metrics.line_height)
         .flex()
         .items_center()
-        .child(div().w_full().h(1.0_f32).bg(HAIRLINE_STRONG))
+        .child(div().w_full().h(HORIZONTAL_RULE_WIDTH).bg(CONTROL_BORDER))
         .into_view()
 }
 
@@ -12068,6 +12069,24 @@ mod tests {
         })
     }
 
+    fn row_background_height(proof: &Proof, row: usize, color: Color) -> Option<f32> {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let row_id = d.nodes[host].children[row];
+            let mut stack = vec![row_id];
+            while let Some(id) = stack.pop() {
+                let node = &d.nodes[id];
+                if node.computed.background == color
+                    && let Some(Length::Px(height)) = node.style.base.height
+                {
+                    return Some(height);
+                }
+                stack.extend(node.children.iter().copied());
+            }
+            None
+        })
+    }
+
     fn row_has_border(proof: &Proof, row: usize, color: Color) -> bool {
         let host = proof.host.get().expect("editor node");
         with_doc(|d| {
@@ -13827,8 +13846,13 @@ mod tests {
         );
         assert_eq!(rows[3], "----", "four dashes are not a rule");
         assert!(
-            row_has_background(&proof, 1, HAIRLINE_STRONG),
-            "the rule is drawn in the quiet border colour"
+            row_has_background(&proof, 1, CONTROL_BORDER),
+            "the rule is drawn in the stronger control border colour"
+        );
+        assert_eq!(
+            row_background_height(&proof, 1, CONTROL_BORDER),
+            Some(HORIZONTAL_RULE_WIDTH),
+            "the rule is 1.5px thick"
         );
         let before = row_rect(&proof, 1);
 
@@ -13875,8 +13899,13 @@ mod tests {
         );
         assert_eq!(rows[6], "<block>", "a rule after frontmatter renders");
         assert!(
-            row_has_background(&proof, 6, HAIRLINE_STRONG),
-            "the rendered rule has the quiet line"
+            row_has_background(&proof, 6, CONTROL_BORDER),
+            "the rendered rule has the control border colour"
+        );
+        assert_eq!(
+            row_background_height(&proof, 6, CONTROL_BORDER),
+            Some(HORIZONTAL_RULE_WIDTH),
+            "the rendered rule is 1.5px thick"
         );
         assert_eq!(rows[8], "<block>", "the opening fence is code chrome");
         assert_eq!(rows[9], "---", "--- inside a code fence stays code");
