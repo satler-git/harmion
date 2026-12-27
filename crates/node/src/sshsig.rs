@@ -450,6 +450,319 @@ mod tests {
         path
     }
 
+    fn ed25519_key_blob(seed: &[u8; 32]) -> Vec<u8> {
+        let public = SigningKey::from_bytes(seed).verifying_key().to_bytes();
+        let mut blob = Vec::new();
+        put_string(&mut blob, ED25519.as_bytes());
+        put_string(&mut blob, &public);
+        blob
+    }
+
+    fn sshsig_binary(
+        public_blob: &[u8],
+        namespace: &str,
+        reserved: &[u8],
+        hash_algorithm: &str,
+        signature_blob: &[u8],
+    ) -> Vec<u8> {
+        let mut binary = Vec::new();
+        binary.extend_from_slice(SSHSIG_MAGIC);
+        binary.extend_from_slice(&SSHSIG_VERSION.to_be_bytes());
+        put_string(&mut binary, public_blob);
+        put_string(&mut binary, namespace.as_bytes());
+        put_string(&mut binary, reserved);
+        put_string(&mut binary, hash_algorithm.as_bytes());
+        put_string(&mut binary, signature_blob);
+        binary
+    }
+
+    fn ed25519_signature_blob(seed: &[u8; 32], signed: &[u8]) -> Vec<u8> {
+        let signature = SigningKey::from_bytes(seed).sign(signed).to_bytes();
+        let mut blob = Vec::new();
+        put_string(&mut blob, ED25519.as_bytes());
+        put_string(&mut blob, &signature);
+        blob
+    }
+
+    fn ed25519_sshsig(
+        seed: &[u8; 32],
+        namespace: &str,
+        reserved: &[u8],
+        hash_algorithm: &str,
+        hash: &[u8],
+    ) -> Vec<u8> {
+        let signed = signed_bytes(
+            namespace.as_bytes(),
+            reserved,
+            hash_algorithm.as_bytes(),
+            hash,
+        );
+        sshsig_binary(
+            &ed25519_key_blob(seed),
+            namespace,
+            reserved,
+            hash_algorithm,
+            &ed25519_signature_blob(seed, &signed),
+        )
+    }
+
+    fn p256_key_blob(point: &[u8]) -> Vec<u8> {
+        let mut blob = Vec::new();
+        put_string(&mut blob, ECDSA_P256.as_bytes());
+        put_string(&mut blob, CURVE_P256);
+        put_string(&mut blob, point);
+        blob
+    }
+
+    const P256_GX: [u8; 32] = [
+        0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40,
+        0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98,
+        0xc2, 0x96,
+    ];
+    const P256_GY: [u8; 32] = [
+        0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e,
+        0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf,
+        0x51, 0xf5,
+    ];
+
+    fn p256_generator() -> [u8; 65] {
+        let mut point = [0u8; 65];
+        point[0] = 0x04;
+        point[1..33].copy_from_slice(&P256_GX);
+        point[33..].copy_from_slice(&P256_GY);
+        point
+    }
+
+    fn ssh_mpint(value: &[u8]) -> Vec<u8> {
+        let first = value
+            .iter()
+            .position(|&byte| byte != 0)
+            .unwrap_or(value.len() - 1);
+        let value = &value[first..];
+        let mut encoded = Vec::with_capacity(value.len() + 1);
+        if value[0] & 0x80 != 0 {
+            encoded.push(0);
+        }
+        encoded.extend_from_slice(value);
+        encoded
+    }
+
+    fn ecdsa_ssh_signature(scalars: &[u8; 64]) -> Vec<u8> {
+        let mut signature = Vec::new();
+        put_string(&mut signature, &ssh_mpint(&scalars[..32]));
+        put_string(&mut signature, &ssh_mpint(&scalars[32..]));
+        signature
+    }
+
+    fn ecdsa_signature_blob(scalars: &[u8; 64]) -> Vec<u8> {
+        let mut blob = Vec::new();
+        put_string(&mut blob, ECDSA_P256.as_bytes());
+        put_string(&mut blob, &ecdsa_ssh_signature(scalars));
+        blob
+    }
+
+    #[test]
+    fn rejects_p256_points_with_bad_length_or_prefix() {
+        let points = [
+            vec![0x04; 64],
+            vec![0x04; 66],
+            vec![0x02; 65],
+            vec![0x00; 65],
+        ];
+        for point in points {
+            let blob = p256_key_blob(&point);
+            assert_eq!(parse_key_blob(&blob).unwrap_err(), VerifyError::Invalid);
+            let line = format!("{ECDSA_P256} {}", STANDARD.encode(&blob));
+            assert_eq!(parse_key_line(&line).unwrap_err(), KeyError::Invalid);
+        }
+    }
+
+    #[test]
+    fn verifies_sha256_sshsig_and_rejects_unsupported_hash_algorithms() {
+        let seed = [7u8; 32];
+        let (public, _) = ed25519_public_key(&seed);
+        let keys = [public.clone()];
+        let statement = b"HOA1\0cluster=01\noperation=connect-approve\n";
+        let sha256 = ed25519_sshsig(
+            &seed,
+            "harmion-owner",
+            b"",
+            "sha256",
+            Sha256::digest(statement).as_slice(),
+        );
+        assert_eq!(
+            verify(&keys, statement, armor(&sha256).as_bytes()).unwrap(),
+            Some(public)
+        );
+
+        let sha1 = ed25519_sshsig(
+            &seed,
+            "harmion-owner",
+            b"",
+            "sha1",
+            Sha256::digest(statement).as_slice(),
+        );
+        assert_eq!(
+            verify(&keys, statement, armor(&sha1).as_bytes()).unwrap_err(),
+            VerifyError::Invalid
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_armor_framing() {
+        let seed = [9u8; 32];
+        let (public, _) = ed25519_public_key(&seed);
+        let keys = [public.clone()];
+        let statement = b"HOA1\0cluster=01\noperation=connect-approve\n";
+        let signature = sign_ed25519(&seed, "harmion-owner", statement);
+        assert_eq!(
+            verify(&keys, statement, signature.as_bytes()).unwrap(),
+            Some(public)
+        );
+
+        let without_end = signature
+            .lines()
+            .filter(|line| *line != "-----END SSH SIGNATURE-----")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let without_begin = signature
+            .lines()
+            .filter(|line| *line != "-----BEGIN SSH SIGNATURE-----")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let duplicated_begin = signature.replacen(
+            "-----BEGIN SSH SIGNATURE-----\n",
+            "-----BEGIN SSH SIGNATURE-----\n-----BEGIN SSH SIGNATURE-----\n",
+            1,
+        );
+        for malformed in [
+            without_end,
+            without_begin,
+            "-----BEGIN SSH SIGNATURE-----\n".to_owned(),
+            "-----BEGIN SSH SIGNATURE-----\n-----END SSH SIGNATURE-----\n".to_owned(),
+            duplicated_begin,
+        ] {
+            assert_eq!(
+                verify(&keys, statement, malformed.as_bytes()).unwrap_err(),
+                VerifyError::Invalid
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_after_key_blob() {
+        let seed = [9u8; 32];
+        let mut ed25519 = ed25519_key_blob(&seed);
+        assert!(parse_key_blob(&ed25519).is_ok());
+        ed25519.push(0);
+        assert_eq!(parse_key_blob(&ed25519).unwrap_err(), VerifyError::Invalid);
+        let line = format!("{ED25519} {}", STANDARD.encode(&ed25519));
+        assert_eq!(parse_key_line(&line).unwrap_err(), KeyError::Invalid);
+
+        let mut p256 = p256_key_blob(&p256_generator());
+        assert!(parse_key_blob(&p256).is_ok());
+        p256.push(0);
+        assert_eq!(parse_key_blob(&p256).unwrap_err(), VerifyError::Invalid);
+        let line = format!("{ECDSA_P256} {}", STANDARD.encode(&p256));
+        assert_eq!(parse_key_line(&line).unwrap_err(), KeyError::Invalid);
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_after_sshsig_outer_frame() {
+        let seed = [9u8; 32];
+        let (public, _) = ed25519_public_key(&seed);
+        let keys = [public.clone()];
+        let statement = b"HOA1\0cluster=01\noperation=connect-approve\n";
+        let hash = Sha512::digest(statement);
+        let mut binary = ed25519_sshsig(&seed, "harmion-owner", b"", "sha512", hash.as_slice());
+        assert_eq!(
+            verify(&keys, statement, armor(&binary).as_bytes()).unwrap(),
+            Some(public)
+        );
+        binary.push(0);
+        assert_eq!(
+            verify(&keys, statement, armor(&binary).as_bytes()).unwrap_err(),
+            VerifyError::Invalid
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_after_signature_blob() {
+        let seed = [9u8; 32];
+        let (public, _) = ed25519_public_key(&seed);
+        let keys = [public.clone()];
+        let statement = b"HOA1\0cluster=01\noperation=connect-approve\n";
+        let signed = signed_bytes(
+            b"harmion-owner",
+            b"",
+            b"sha512",
+            Sha512::digest(statement).as_slice(),
+        );
+        let public_blob = ed25519_key_blob(&seed);
+        let mut blob = ed25519_signature_blob(&seed, &signed);
+        let binary = sshsig_binary(&public_blob, "harmion-owner", b"", "sha512", &blob);
+        assert_eq!(
+            verify(&keys, statement, armor(&binary).as_bytes()).unwrap(),
+            Some(public)
+        );
+        blob.push(0);
+        let binary = sshsig_binary(&public_blob, "harmion-owner", b"", "sha512", &blob);
+        assert_eq!(
+            verify(&keys, statement, armor(&binary).as_bytes()).unwrap_err(),
+            VerifyError::Invalid
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_after_ecdsa_signature_scalars() {
+        let namespace = "harmion-owner";
+        let statement = b"HOA1\0cluster=01\noperation=connect-approve\n";
+        let signed = signed_bytes(
+            namespace.as_bytes(),
+            b"",
+            b"sha512",
+            Sha512::digest(statement).as_slice(),
+        );
+        let mut private = [0u8; 32];
+        private[31] = 1;
+        let point = p256_generator();
+        let rng = ring::rand::SystemRandom::new();
+        let keypair = ring::signature::EcdsaKeyPair::from_private_key_and_public_key(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &private,
+            &point,
+            &rng,
+        )
+        .unwrap();
+        let signature = keypair.sign(&rng, &signed).unwrap();
+        let scalars: [u8; 64] = signature.as_ref().try_into().unwrap();
+        let public_blob = p256_key_blob(&point);
+        let public = format!("{ECDSA_P256} {}", STANDARD.encode(&public_blob));
+        let keys = [public.clone()];
+        let binary = sshsig_binary(
+            &public_blob,
+            namespace,
+            b"",
+            "sha512",
+            &ecdsa_signature_blob(&scalars),
+        );
+        assert_eq!(
+            verify(&keys, statement, armor(&binary).as_bytes()).unwrap(),
+            Some(public)
+        );
+
+        let mut scalars_with_garbage = ecdsa_ssh_signature(&scalars);
+        scalars_with_garbage.push(0);
+        let mut blob = Vec::new();
+        put_string(&mut blob, ECDSA_P256.as_bytes());
+        put_string(&mut blob, &scalars_with_garbage);
+        let binary = sshsig_binary(&public_blob, namespace, b"", "sha512", &blob);
+        assert_eq!(
+            verify(&keys, statement, armor(&binary).as_bytes()).unwrap_err(),
+            VerifyError::Invalid
+        );
+    }
+
     #[test]
     fn verifies_ed25519_signatures_and_fingerprints() {
         if !ssh_keygen_available() {
