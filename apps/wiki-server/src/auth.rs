@@ -138,6 +138,16 @@ impl Credentials {
         Ok(credentials)
     }
 
+    /// Load existing credentials when present. A missing file is not an
+    /// error: it distinguishes a first connection from a reconnect whose
+    /// previous app should be revoked.
+    pub fn load_optional(dir: &Path) -> Result<Option<Self>, String> {
+        if !dir.join(CREDENTIALS_FILE).exists() {
+            return Ok(None);
+        }
+        Self::load(dir).map(Some)
+    }
+
     /// Atomic replace through `ProtectedDir`, which creates the temporary file
     /// with mode 0600 and rejects symlinks or shared ownership.
     pub fn save(&self, dir: &Path) -> Result<(), String> {

@@ -121,6 +121,7 @@ impl App {
             Screen::Approvals => {
                 let connections = self.management.call("connect-list", &[]).await?;
                 let providers = self.management.call("interpreter-list", &[]).await?;
+                let approved_names = approved_provider_names(&providers);
                 let mut rows = Vec::new();
                 if let Some(list) = connections["connections"].as_array() {
                     for connection in list {
@@ -133,31 +134,35 @@ impl App {
                             .unwrap_or("")
                             .to_owned();
                         let name = connection["name"].as_str().unwrap_or("?").to_owned();
-                        let providers = connection["provider_names"]
+                        let provider_names = connection["provider_names"]
                             .as_array()
                             .map(|items| {
                                 items
                                     .iter()
                                     .filter_map(Json::as_str)
+                                    .map(str::to_owned)
                                     .collect::<Vec<_>>()
-                                    .join(", ")
                             })
                             .unwrap_or_default();
+                        let replace = provider_names
+                            .iter()
+                            .any(|name| approved_names.contains(name));
                         rows.push(Row {
                             title: format!("[接続] {}  {status}", name),
                             subtitle: format!(
                                 "{}…  provider: {}",
                                 id.chars().take(16).collect::<String>(),
-                                if providers.is_empty() {
+                                if provider_names.is_empty() {
                                     "-".into()
                                 } else {
-                                    providers
+                                    provider_names.join(", ")
                                 }
                             ),
                             action: RowAction::Connection {
                                 connection_id: id,
                                 name,
                                 status,
+                                replace,
                             },
                         });
                     }
@@ -165,11 +170,12 @@ impl App {
                 if let Some(list) = providers["providers"].as_array() {
                     for provider in list {
                         let status = provider["status"].as_str().unwrap_or("").to_owned();
-                        if status != "pending" && status != "superseded" {
+                        if status != "pending" {
                             continue;
                         }
                         let id = provider["provider_id"].as_str().unwrap_or("").to_owned();
                         let name = provider["name"].as_str().unwrap_or("?").to_owned();
+                        let replace = approved_names.contains(&name);
                         rows.push(Row {
                             title: format!("[Provider] {}  {status}", name),
                             subtitle: format!(
@@ -180,6 +186,7 @@ impl App {
                                 provider_id: id,
                                 name,
                                 status,
+                                replace,
                             },
                         });
                     }
@@ -262,10 +269,12 @@ impl App {
                     }
                 }
                 if let Some(list) = providers["providers"].as_array() {
+                    let approved_names = approved_provider_names(&providers);
                     for provider in list {
                         let id = provider["provider_id"].as_str().unwrap_or("").to_owned();
                         let name = provider["name"].as_str().unwrap_or("?");
                         let status = provider["status"].as_str().unwrap_or("");
+                        let replace = status == "pending" && approved_names.contains(name);
                         rows.push(Row {
                             title: format!("[Provider] {}  {status}", name),
                             subtitle: format!("{}…", id.chars().take(16).collect::<String>()),
@@ -273,6 +282,7 @@ impl App {
                                 provider_id: id,
                                 name: name.to_owned(),
                                 status: status.to_owned(),
+                                replace,
                             },
                         });
                     }
@@ -473,11 +483,12 @@ impl App {
             Pending::ConnectDecide {
                 connection_id,
                 allow,
+                replace,
             } => {
                 let body = serde_json::to_vec(&ConnectionApproval {
                     connection_id,
                     allow,
-                    replace: false,
+                    replace,
                     expires_at: None,
                 })?;
                 let _ = self.owner_call("connect-approve", &body, None).await?;
@@ -487,9 +498,12 @@ impl App {
                     "接続要求を拒否しました".into()
                 })
             }
-            Pending::ApproveProvider { provider_id } => {
+            Pending::ApproveProvider {
+                provider_id,
+                replace,
+            } => {
                 let body =
-                    serde_json::to_vec(&json!({"provider_id": provider_id, "replace": false}))?;
+                    serde_json::to_vec(&json!({"provider_id": provider_id, "replace": replace}))?;
                 let target = protocol::unhex::<32>(&provider_id)?;
                 let _ = self
                     .owner_call("interpreter-approve", &body, Some(target))
@@ -1261,6 +1275,19 @@ fn decode_page(page: &Json) -> Result<Vec<(ContentId, ReadView)>> {
         views.push((view.content.id, view));
     }
     Ok(views)
+}
+
+/// Names that already have an approved Provider. Approving a request that
+/// registers one of these names must explicitly replace the current Provider.
+fn approved_provider_names(providers: &Json) -> BTreeSet<String> {
+    providers["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|provider| provider["status"].as_str() == Some("approved"))
+        .filter_map(|provider| provider["name"].as_str())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn next_cursor(page: &Json) -> Result<Option<QueryCursor>> {

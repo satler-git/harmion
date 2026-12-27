@@ -85,11 +85,13 @@ pub(crate) enum RowAction {
         connection_id: String,
         name: String,
         status: String,
+        replace: bool,
     },
     Provider {
         provider_id: String,
         name: String,
         status: String,
+        replace: bool,
     },
     Member {
         node_id: String,
@@ -132,18 +134,45 @@ pub(crate) enum TextPurpose {
 }
 
 pub(crate) enum Pending {
-    ConnectDecide { connection_id: String, allow: bool },
-    ApproveProvider { provider_id: String },
-    RetireNode { node_id: String },
-    ResolveRetirement { id: String, confirm: bool },
-    ChangeGrants { body: Vec<u8> },
-    ToggleEnforce { enforce: bool },
-    EnrollOwner { key_path: String },
-    RevokeOwner { credential_id: String },
+    ConnectDecide {
+        connection_id: String,
+        allow: bool,
+        replace: bool,
+    },
+    ApproveProvider {
+        provider_id: String,
+        replace: bool,
+    },
+    RetireNode {
+        node_id: String,
+    },
+    ResolveRetirement {
+        id: String,
+        confirm: bool,
+    },
+    ChangeGrants {
+        body: Vec<u8>,
+    },
+    ToggleEnforce {
+        enforce: bool,
+    },
+    EnrollOwner {
+        key_path: String,
+    },
+    RevokeOwner {
+        credential_id: String,
+    },
     RotateRecovery,
-    RecoverOwner { code_path: String, key_path: String },
-    Export { path: String },
-    SaveRequest { request: SaveRequest },
+    RecoverOwner {
+        code_path: String,
+        key_path: String,
+    },
+    Export {
+        path: String,
+    },
+    SaveRequest {
+        request: SaveRequest,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -545,6 +574,7 @@ impl UiState {
                             connection_id,
                             name,
                             status,
+                            replace,
                         }) => {
                             if status != "pending" {
                                 self.message = format!("接続は既に {status} です");
@@ -552,17 +582,24 @@ impl UiState {
                                 self.set_confirm(
                                         format!("接続要求: {name}"),
                                         format!(
-                                            "アプリ「{name}」({connection_id}) の接続要求を承認しますか?"
+                                            "アプリ「{name}」({connection_id}) の接続要求を承認しますか?{}",
+                                            if replace {
+                                                "\n既存の承認済み Provider を置き換えます"
+                                            } else {
+                                                ""
+                                            }
                                         ),
                                         "承認",
                                         Some("拒否"),
                                         Pending::ConnectDecide {
                                             connection_id: connection_id.clone(),
                                             allow: true,
+                                            replace,
                                         },
                                         Some(Pending::ConnectDecide {
                                             connection_id,
                                             allow: false,
+                                            replace: false,
                                         }),
                                     );
                             }
@@ -571,16 +608,27 @@ impl UiState {
                             provider_id,
                             name,
                             status,
+                            replace,
                         }) => {
-                            if status != "pending" && status != "superseded" {
+                            if status != "pending" {
                                 self.message = format!("Provider は既に {status} です");
                             } else {
                                 self.set_confirm(
                                     format!("Provider 承認: {name}"),
-                                    format!("Provider「{name}」({provider_id}) を承認しますか?"),
+                                    format!(
+                                        "Provider「{name}」({provider_id}) を承認しますか?{}",
+                                        if replace {
+                                            "\n既存の承認済み Provider を置き換えます"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
                                     "承認",
                                     None,
-                                    Pending::ApproveProvider { provider_id },
+                                    Pending::ApproveProvider {
+                                        provider_id,
+                                        replace,
+                                    },
                                     None,
                                 );
                             }
@@ -648,14 +696,25 @@ impl UiState {
                         provider_id,
                         name,
                         status,
+                        replace,
                     }) => {
-                        if status == "pending" || status == "superseded" {
+                        if status == "pending" {
                             self.set_confirm(
                                 format!("Provider 承認: {name}"),
-                                format!("Provider「{name}」({provider_id}) を承認しますか?"),
+                                format!(
+                                    "Provider「{name}」({provider_id}) を承認しますか?{}",
+                                    if replace {
+                                        "\n既存の承認済み Provider を置き換えます"
+                                    } else {
+                                        ""
+                                    }
+                                ),
                                 "承認",
                                 None,
-                                Pending::ApproveProvider { provider_id },
+                                Pending::ApproveProvider {
+                                    provider_id,
+                                    replace,
+                                },
                                 None,
                             );
                         } else {
@@ -1040,5 +1099,46 @@ mod tests {
             app: serde_json::json!({}),
         })];
         assert!(matches!(state.handle_key(Key::Enter), Outcome::Unhandled));
+    }
+
+    #[test]
+    fn superseded_provider_is_not_an_approval_target() {
+        let mut state = UiState::new("local".into(), Screen::Approvals, false);
+        state.rows = vec![row(RowAction::Provider {
+            provider_id: "p".into(),
+            name: "wiki/outline".into(),
+            status: "superseded".into(),
+            replace: false,
+        })];
+        assert!(matches!(state.handle_key(Key::Enter), Outcome::Handled));
+        assert!(matches!(state.mode, Mode::Normal));
+        assert!(state.message.contains("superseded"));
+
+        state.screen = Screen::Apps;
+        assert!(matches!(state.handle_key(Key::Enter), Outcome::Handled));
+        assert!(matches!(state.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn connection_approval_carries_the_explicit_replace_choice() {
+        let mut state = UiState::new("local".into(), Screen::Approvals, false);
+        state.rows = vec![row(RowAction::Connection {
+            connection_id: "c".into(),
+            name: "Harmion Wiki".into(),
+            status: "pending".into(),
+            replace: true,
+        })];
+        assert!(matches!(state.handle_key(Key::Enter), Outcome::Handled));
+        match &state.mode {
+            Mode::Confirm { summary, .. } => assert!(summary.contains("置き換え")),
+            _ => panic!("expected confirmation"),
+        }
+        match state.handle_key(Key::Char('y')) {
+            Outcome::ConfirmYes(Pending::ConnectDecide { allow, replace, .. }) => {
+                assert!(allow);
+                assert!(replace);
+            }
+            _ => panic!("expected connection approval"),
+        }
     }
 }

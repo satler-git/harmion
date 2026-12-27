@@ -357,6 +357,7 @@ mod tests {
                     connection_id: "c1".into(),
                     name: "app-a".into(),
                     status: "pending".into(),
+                    replace: false,
                 },
             },
             crate::tui::state::Row {
@@ -366,6 +367,7 @@ mod tests {
                     provider_id: "p1".into(),
                     name: "prov-b".into(),
                     status: "pending".into(),
+                    replace: false,
                 },
             },
         ];

@@ -81,6 +81,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-27-wiki-connect-approval-ux.md](records/2026-12-27-wiki-connect-approval-ux.md) | Wiki 接続の取り下げと TUI 承認の Provider 置き換え（2026-12-27） |
 | [2026-12-27-wiki-provider-token-refresh.md](records/2026-12-27-wiki-provider-token-refresh.md) | Wiki server の Provider refresh による token family 失効の修正（2026-12-27） |
 | [2026-12-25-folio-daily-attributes-template.md](records/2026-12-25-folio-daily-attributes-template.md) | デイリー属性・テンプレート展開エンジン（FR-56・FR-58）（2026-12-25） |
 | [2026-12-25-folio-query-composition.md](records/2026-12-25-folio-query-composition.md) | `!{{ query }}` 合成ブロックのパース・評価・Live Preview（FR-57・D-36）（2026-12-25） |

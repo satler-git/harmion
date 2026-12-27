@@ -1,7 +1,7 @@
 # Linux: user service と日常運用
 
 状態: 手順 / 対象: Linux native（harmiond / wiki-server）のユーザーサービスとバックアップ
-最終更新: 2026-12-26
+最終更新: 2026-12-27
 正となる実装: [deploy/systemd/harmion@.service](../../deploy/systemd/harmion@.service)、[deploy/systemd/harmion-wiki@.service](../../deploy/systemd/harmion-wiki@.service)、[deploy/backup/harmion-backup.sh](../../deploy/backup/harmion-backup.sh)
 
 Linux の systemd **ユーザー**サービス用の任意の導入手順。リポジトリの
@@ -124,6 +124,9 @@ attach はすべて通常のアプリ grant で行い、管理ソケットは使
 
 `harmion-update --systemd` でほかの unit と一緒に配置され、`harmion-update --restart` で
 `harmion@main.service` と `harmion-wiki@main.service` を再起動する。初回は所有者が有効化する。
+管理 TUI の承認受信箱からも承認できる。同名の承認済み Provider がある場合は確認画面に
+置き換えが明示され、`replace: true` で送られる。`wiki-server connect` は Ctrl-C や
+タイムアウトで保留中の要求を取り下げ、接続が成立すると前のアプリの grant を失効させる。
 
 ```sh
 # 初回、または refresh が失効したときの接続認可
