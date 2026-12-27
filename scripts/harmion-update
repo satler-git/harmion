@@ -288,8 +288,10 @@ fi
 
 if ((restart)); then
     if ((dry_run == 0)); then
+        systemctl --user reset-failed "harmion@$instance.service" 2>/dev/null || true
         systemctl --user restart "harmion@$instance.service"
         if systemctl --user cat "harmion-wiki@$instance.service" >/dev/null 2>&1; then
+            systemctl --user reset-failed "harmion-wiki@$instance.service" 2>/dev/null || true
             systemctl --user restart "harmion-wiki@$instance.service"
         else
             log "harmion-wiki@$instance.service is not installed; skipped restart"

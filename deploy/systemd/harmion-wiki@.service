@@ -2,8 +2,10 @@
 Description=Harmion Wiki server (%i)
 Wants=harmion@%i.service
 After=harmion@%i.service
-StartLimitIntervalSec=60
-StartLimitBurst=3
+# The server stays unavailable while the node is starting or its OAuth grant
+# needs owner re-approval. Keep retrying until it can start instead of entering
+# start-limit-hit, which otherwise needs a manual reset after reconnect.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

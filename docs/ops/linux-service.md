@@ -117,13 +117,16 @@ attach はすべて通常のアプリ grant で行い、管理ソケットは使
 - unit template: [harmion-wiki@.service](../../deploy/systemd/harmion-wiki@.service)
 - サービス名: `harmion-wiki@main.service`
 - 起動順: `Wants=harmion@%i.service` / `After=harmion@%i.service`
-- 再起動: `Restart=on-failure`（5秒後、60秒に3回で打ち切り）
+- 再起動: `Restart=on-failure`（5秒後、`StartLimitIntervalSec=0` で打ち切らない）。
+  ノードの起動待ち・接続認可の失効中は開始に失敗し続け、再接続して
+  `credentials.json` が更新されると次の再試行で自動的に起動する
 - ソケット既定値: `$XDG_RUNTIME_DIR/harmion/wiki.sock`
   （`XDG_RUNTIME_DIR` 未設定時は `/tmp/harmion-wiki-m0.sock`）。`WIKI_SOCKET` で明示上書きできる
 - 実行例: `wiki-server serve --node "$HOME/.local/share/harmion/main"`
 
 `harmion-update --systemd` でほかの unit と一緒に配置され、`harmion-update --restart` で
-`harmion@main.service` と `harmion-wiki@main.service` を再起動する。初回は所有者が有効化する。
+`harmion@main.service` と `harmion-wiki@main.service` を再起動する（再起動前に `reset-failed` も実行する）。
+初回は所有者が有効化する。
 管理 TUI の承認受信箱からも承認できる。同名の承認済み Provider がある場合は確認画面に
 置き換えが明示され、`replace: true` で送られる。`wiki-server connect` は Ctrl-C や
 タイムアウトで保留中の要求を取り下げ、接続が成立すると前のアプリの grant を失効させる。
@@ -140,6 +143,10 @@ systemctl --user enable --now harmion-wiki@main.service
 systemctl --user status harmion-wiki@main.service
 journalctl --user -u harmion-wiki@main.service -n 100 --no-pager
 ```
+
+接続認可をやり直したあとは、Wiki サービスを手動で再起動しなくても次の再試行で起動する。
+それでも `failed` が残る場合は `systemctl --user reset-failed harmion-wiki@main.service` を実行して
+から `systemctl --user restart harmion-wiki@main.service` を実行する。
 
 `connect approve` は所有者の R2 操作なので、署名できる所有者鍵（ssh-agent など）と端末確認が必要。
 `credentials.json` はノードディレクトリに 0600 で保存され、access token は期限前に自動更新される。
