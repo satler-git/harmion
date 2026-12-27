@@ -776,6 +776,9 @@ enum PaletteAction {
         id: String,
         title: String,
         kind: String,
+        /// The body-search query when this row came from a body hit rather
+        /// than a title match; the opened page jumps to its first match.
+        search: Option<String>,
     },
     Daily {
         date: String,
@@ -1370,6 +1373,8 @@ pub(crate) struct FolioState {
     last_editor_focus: Rc<RefCell<Option<(String, EditorRef, NodeRef)>>>,
     /// A link fragment waiting for its target tab's editor to mount.
     pending_fragment: Rc<RefCell<Option<(String, String)>>>,
+    /// A `Ctrl+K` body-search hit waiting for its target tab's editor to mount.
+    pending_search_jump: Rc<RefCell<Option<(String, String)>>>,
     /// A history entry's scroll offset waiting for its page row to mount.
     pending_scroll: Rc<RefCell<Option<(String, f32)>>>,
     /// Additional windows saved in the session, opened once the first
@@ -1682,6 +1687,7 @@ impl FolioState {
             focused_document: Rc::new(RefCell::new(None)),
             last_editor_focus: Rc::new(RefCell::new(None)),
             pending_fragment: Rc::new(RefCell::new(None)),
+            pending_search_jump: Rc::new(RefCell::new(None)),
             pending_scroll: Rc::new(RefCell::new(None)),
             pending_windows: Rc::new(RefCell::new(Vec::new())),
             pending_attachments: Rc::new(RefCell::new(BTreeSet::new())),
@@ -4407,6 +4413,7 @@ impl FolioState {
     }
 
     fn switch_tab(&self, index: usize) {
+        *self.pending_search_jump.borrow_mut() = None;
         let tabs = self.tabs.get_untracked();
         if index >= tabs.len() || index == self.active_index() {
             return;
@@ -4894,6 +4901,7 @@ impl FolioState {
     /// Opens a page in a fresh tab without replacing the current tab, and
     /// activates the new tab. The command palette uses this for `Shift+Enter`.
     fn open_in_new_tab(&self, id: &str, title: &str, kind: &str) {
+        *self.pending_search_jump.borrow_mut() = None;
         let summary = self
             .summaries
             .get_untracked()
@@ -4931,6 +4939,7 @@ impl FolioState {
     /// home tabs stay open, so several can be used at once (design §6).
     fn open_home(&self) {
         *self.pending_scroll.borrow_mut() = None;
+        *self.pending_search_jump.borrow_mut() = None;
         if let Some(active) = self.active_id_untracked() {
             let _ = self.flush_buffer(&active);
         }
@@ -4953,6 +4962,7 @@ impl FolioState {
     }
 
     fn open(&self, id: &str, title: &str, kind: &str, background: bool) {
+        *self.pending_search_jump.borrow_mut() = None;
         if let Some(index) = self.find_tab(id) {
             if !background {
                 self.switch_tab(index);
@@ -6374,6 +6384,7 @@ impl FolioState {
                             id: summary.id,
                             title: summary.title,
                             kind: summary.content_type,
+                            search: None,
                         },
                         shortcut: None,
                         nested: false,
@@ -6415,6 +6426,7 @@ impl FolioState {
                             id: summary.id,
                             title: summary.title,
                             kind: summary.content_type,
+                            search: None,
                         },
                         shortcut: None,
                         nested: false,
@@ -6516,6 +6528,8 @@ impl FolioState {
                                 if !seen_ids.insert(summary.id.clone()) {
                                     continue;
                                 }
+                                let title_match =
+                                    summary.title.to_lowercase().contains(&needle_lower);
                                 items.push(PaletteItem {
                                     title: summary.title.clone(),
                                     excerpt: display_excerpt(&summary.excerpt, &titles),
@@ -6523,6 +6537,7 @@ impl FolioState {
                                         id: summary.id,
                                         title: summary.title,
                                         kind: summary.content_type,
+                                        search: (!title_match).then(|| needle.to_owned()),
                                     },
                                     shortcut: None,
                                     nested: false,
@@ -6607,9 +6622,17 @@ impl FolioState {
 
     fn execute_palette_action(&self, action: PaletteAction, gesture: LinkGesture) {
         match action {
-            PaletteAction::Page { id, title, kind } => {
+            PaletteAction::Page {
+                id,
+                title,
+                kind,
+                search,
+            } => {
                 self.close_palette();
                 self.open_with_gesture(&id, &title, &kind, gesture);
+                if let Some(query) = search {
+                    self.open_search_hit(&id, &query);
+                }
             }
             PaletteAction::Daily { date } => {
                 self.close_palette();
@@ -6722,6 +6745,62 @@ impl FolioState {
             self.pending_fragment.borrow_mut().take();
             self.apply_fragment(id, &fragment);
         }
+    }
+
+    /// Opens a page from a `Ctrl+K` body-search hit at its first match and
+    /// marks that span briefly. A hit whose tab is not mounted yet keeps the
+    /// request until the focus effect sees its editor.
+    fn open_search_hit(&self, id: &str, query: &str) {
+        *self.pending_search_jump.borrow_mut() = Some((id.to_owned(), query.to_owned()));
+        self.apply_pending_search_jump(id);
+    }
+
+    fn apply_pending_search_jump(&self, id: &str) {
+        if self.active_id_untracked().as_deref() != Some(id) {
+            return;
+        }
+        let Some((pending_id, query)) = self.pending_search_jump.borrow().clone() else {
+            return;
+        };
+        if pending_id != id {
+            return;
+        }
+        let Some(buffer) = self.buffer(id) else {
+            return;
+        };
+        let Some((_, view)) = self.view_for_id(id) else {
+            return;
+        };
+        if view.host.get().is_none() {
+            return;
+        }
+        self.pending_search_jump.borrow_mut().take();
+        let text = buffer.text.get_untracked();
+        let ranges = harmion_wiki_core::search_highlight(&text, &query);
+        let Some(first) = ranges.first().map(|(start, end)| *start..*end) else {
+            return;
+        };
+        self.find.highlights.set_if_changed(FindHighlights {
+            matches: vec![first.clone()],
+            active: Some(first.clone()),
+        });
+        // Selecting the match makes the editor keep the caret visible in its
+        // scrolling page, which lands the view on the hit after the next
+        // layout. The transient find highlight marks the span itself.
+        view.editor.select(first.start, first.start);
+        let state = self.clone();
+        set_timeout(Duration::from_millis(1_200), move || {
+            let highlights = state.find.highlights.get_untracked();
+            if highlights.matches.len() == 1
+                && highlights.matches[0] == first
+                && highlights.active.as_ref() == Some(&first)
+            {
+                state
+                    .find
+                    .highlights
+                    .set_if_changed(FindHighlights::default());
+            }
+        });
     }
 
     fn jump_to_heading(&self, line: usize) {
@@ -8924,6 +9003,7 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             view.host.focus();
             focus_state.apply_pending_fragment(&id);
             focus_state.apply_pending_scroll(&id);
+            focus_state.apply_pending_search_jump(&id);
             *focus_state.focused_document.borrow_mut() = Some(id);
         } else {
             // The row is not mounted yet; move focus to the shell root while
@@ -25004,6 +25084,68 @@ mod tests {
         press_named(&mut ui, NamedKey::Enter, Modifiers::default());
         ui.update();
         assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn a_palette_body_hit_scrolls_to_the_first_match_and_highlights_it_briefly() {
+        let mut body = String::new();
+        for index in 0..60 {
+            body.push_str(&format!("# H{index}\n"));
+        }
+        body.push_str("needle target\n");
+        for index in 0..5 {
+            body.push_str(&format!("tail {index}\n"));
+        }
+        let source = FakeSource::new(&[("p1", "Start", "short"), ("p2", "Body Page", &body)]);
+        let state = FolioState::new(source.clone(), true);
+        let mut ui = mount(state.clone());
+
+        shortcut(&mut ui, "k");
+        type_text(&mut ui, "needle");
+        advance_ui(&mut ui, 200);
+        let items = state.palette_items.get_untracked();
+        assert!(
+            items.iter().any(|item| matches!(
+                &item.action,
+                PaletteAction::Page {
+                    id,
+                    search: Some(query),
+                    ..
+                } if id == "p2" && query == "needle"
+            )),
+            "the body hit carries its query: {:?}",
+            items.iter().map(|item| &item.title).collect::<Vec<_>>()
+        );
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        for _ in 0..4 {
+            ui.update();
+        }
+        advance_ui(&mut ui, 10);
+
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+        let buffer = buffer_of(&state, "p2");
+        let (_, _, view) = state.active_view().expect("the opened page view");
+        let top = view.scroll.scroll_offset().y;
+        assert!(
+            top > 0.0,
+            "the first body hit is scrolled into view instead of the page top: {top}"
+        );
+        let start = body.find("needle").expect("the match");
+        let range = start..start + "needle".len();
+        assert_eq!(
+            buffer.editor.with(|editor| editor.selection_range()),
+            Some((start, start)),
+            "the caret lands on the first body hit"
+        );
+        let highlights = state.find.highlights.get_untracked();
+        assert_eq!(highlights.matches, vec![range.clone()]);
+        assert_eq!(highlights.active, Some(range));
+
+        advance_ui(&mut ui, 1_300);
+        assert!(
+            state.find.highlights.get_untracked().active.is_none(),
+            "the transient highlight clears after its moment"
+        );
     }
 
     #[test]
