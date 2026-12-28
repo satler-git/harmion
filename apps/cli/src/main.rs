@@ -1,5 +1,6 @@
 mod cli;
 mod tui;
+mod wiki;
 
 use clap::Parser;
 use cli::{
@@ -48,7 +49,7 @@ fn read(path: &str, max: usize) -> Result<Vec<u8>> {
 /// symlinked file. The permission check runs on the opened descriptor, so a
 /// swap between the check and the read cannot substitute another file.
 #[cfg(unix)]
-fn read_owner_only_file(path: &str, max: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_owner_only_file(path: &str, max: usize) -> Result<Vec<u8>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -225,7 +226,7 @@ fn body(path: &str) -> Result<BTreeMap<Field, Value>> {
     )]
     .into())
 }
-fn write_protected(path: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_protected(path: &str, bytes: &[u8]) -> Result<()> {
     let path = Path::new(path);
     let parent = path
         .parent()
@@ -816,6 +817,7 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
             }
         },
         CliCommand::Tui { .. } => unreachable!("TUI is handled before execute"),
+        CliCommand::Wiki { .. } => unreachable!("wiki commands are handled before execute"),
     }
 }
 #[tokio::main]
@@ -864,6 +866,13 @@ async fn main() {
     };
     if matches!(cli.command, CliCommand::Tui { .. }) {
         if let Err(error) = tui::run(&cli, directory.as_deref()).await {
+            eprintln!("harmion: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let CliCommand::Wiki { command } = &cli.command {
+        if let Err(error) = wiki::run(&cli, directory.as_deref(), command).await {
             eprintln!("harmion: {error}");
             std::process::exit(1);
         }

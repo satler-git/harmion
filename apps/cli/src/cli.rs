@@ -82,6 +82,74 @@ pub(crate) enum Command {
         /// Initial screen: approvals, nodes, apps, owner, export, or content.
         screen: Option<String>,
     },
+    /// List duplicate wiki pages or merge an exact-title duplicate pair.
+    Wiki {
+        #[command(subcommand)]
+        command: WikiCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum WikiCommand {
+    /// List duplicate wiki page titles and aliases.
+    #[command(visible_alias = "dups")]
+    Duplicates {
+        /// Also list approximate title/alias candidates (NFKC, case, whitespace).
+        #[arg(long)]
+        near: bool,
+        /// Print the complete report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Merge one exact-title duplicate page into another.
+    Merge {
+        /// Source page to delete after its content is merged.
+        #[arg(long, value_name = "ID")]
+        from: String,
+        /// Target page to keep.
+        #[arg(long, value_name = "ID")]
+        into: String,
+        /// Print the merge plan without changing anything.
+        #[arg(long, conflicts_with = "request_file")]
+        dry_run: bool,
+        /// Persist the save-batch request before sending it; an existing file
+        /// is replayed with the same request id.
+        #[arg(long, value_name = "PATH")]
+        request_file: Option<String>,
+        /// Resolve differing non-machine attributes explicitly.
+        #[arg(long, value_enum)]
+        prefer: Option<MergePrefer>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub(crate) enum MergePrefer {
+    Target,
+    Source,
+}
+
+impl WikiCommand {
+    pub fn operation(&self) -> &'static str {
+        match self {
+            Self::Duplicates { .. } => "wiki-duplicates",
+            Self::Merge { .. } => "wiki-merge",
+        }
+    }
+
+    fn validate(&self) -> std::result::Result<(), &'static str> {
+        if let Self::Merge {
+            dry_run: false,
+            request_file: None,
+            ..
+        } = self
+        {
+            return Err("wiki merge requires --dry-run or --request-file");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Subcommand)]
@@ -312,6 +380,7 @@ impl Command {
             Self::Interpreter { command } => command.operation(),
             Self::Content { command } => command.operation(),
             Self::Tui { .. } => "tui",
+            Self::Wiki { command } => command.operation(),
         }
     }
 
@@ -323,6 +392,9 @@ impl Command {
         } = self
         {
             return Err("sync requires a peer ID, `sync run ID`, or `sync status`");
+        }
+        if let Self::Wiki { command } = self {
+            command.validate()?;
         }
         Ok(())
     }
@@ -827,6 +899,83 @@ mod tests {
                 command: InterpreterCommand::Register { ref path }
             } if path == "manifest.json"
         ));
+    }
+
+    #[test]
+    fn wiki_commands_parse_and_require_one_merge_mode() {
+        assert!(matches!(
+            parse(&["wiki", "duplicates", "--near", "--json"])
+                .unwrap()
+                .command,
+            Command::Wiki {
+                command: WikiCommand::Duplicates {
+                    near: true,
+                    json: true
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["wiki", "dups"]).unwrap().command,
+            Command::Wiki {
+                command: WikiCommand::Duplicates {
+                    near: false,
+                    json: false
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["wiki", "merge", "--from", "a", "--into", "b", "--dry-run",])
+                .unwrap()
+                .command,
+            Command::Wiki {
+                command: WikiCommand::Merge {
+                    dry_run: true,
+                    request_file: None,
+                    prefer: None,
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "wiki",
+                "merge",
+                "--from",
+                "a",
+                "--into",
+                "b",
+                "--request-file",
+                "req",
+                "--prefer",
+                "source",
+            ])
+            .unwrap()
+            .command,
+            Command::Wiki {
+                command: WikiCommand::Merge {
+                    dry_run: false,
+                    request_file: Some(_),
+                    prefer: Some(MergePrefer::Source),
+                    ..
+                }
+            }
+        ));
+        assert!(
+            parse(&[
+                "wiki",
+                "merge",
+                "--from",
+                "a",
+                "--into",
+                "b",
+                "--dry-run",
+                "--request-file",
+                "req",
+            ])
+            .is_err()
+        );
+        let cli = parse(&["wiki", "merge", "--from", "a", "--into", "b"]).unwrap();
+        assert!(cli.command.validate().is_err());
     }
 
     #[test]

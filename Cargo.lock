@@ -1849,6 +1849,7 @@ dependencies = [
  "flate2",
  "harmion-client",
  "harmion-local",
+ "harmion-wiki-core",
  "ratatui",
  "serde_json",
  "tokio",

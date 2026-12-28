@@ -12,6 +12,7 @@ crossterm.workspace = true
 flate2.workspace = true
 harmion-client.workspace = true
 harmion-local.workspace = true
+harmion-wiki-core.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
