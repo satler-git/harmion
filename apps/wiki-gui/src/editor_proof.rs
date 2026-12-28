@@ -302,6 +302,7 @@ impl CellFocus {
             if let Some(caret) = caret {
                 Self::place_cell_caret(reference, caret);
             }
+            self.clear_restore();
             reference.focus();
         } else {
             self.set_restore(Some(key), caret);
@@ -311,6 +312,7 @@ impl CellFocus {
     fn set_restore(&self, key: Option<CellKey>, caret: Option<CellCaret>) {
         self.restore.set(key);
         self.restore_caret.set(key.zip(caret));
+        anti_webui::core::tree::with_doc(|document| document.mark_paint());
     }
 
     fn clear_restore(&self) {
@@ -1323,6 +1325,7 @@ pub(crate) fn editor_view(
     let key_focus = focus.clone();
     let click_links = links.clone();
     let pending_link: Rc<RefCell<Option<PendingLinkClick>>> = Rc::new(RefCell::new(None));
+    let previous_selection: Rc<Cell<Option<(usize, usize)>>> = Rc::new(Cell::new(Some((0, 0))));
     let source_id = source_id.to_owned();
     let context_source_id = source_id.clone();
     let (body_font, body_size, body_height) = if code {
@@ -1365,7 +1368,39 @@ pub(crate) fn editor_view(
             }
         });
     }
-    if folded.is_some() || completion.is_some() {
+    if !code {
+        let edit_editor = editor;
+        let edit_folds = folded;
+        let edit_completion = completion.clone();
+        let auto_source = source;
+        let auto_host = host;
+        let auto_focus = focus.clone();
+        let auto_previous_selection = previous_selection.clone();
+        editor_widget = editor_widget.on_edit(move |edit| {
+            if let Some(binding) = &edit_completion {
+                binding.ui.armed.set(true);
+            }
+            auto_enter_table_source(
+                edit_editor,
+                auto_source,
+                auto_host,
+                &auto_focus,
+                edit,
+                auto_previous_selection.get(),
+            );
+            let Some(text) = edit_editor.with(|data| data.text.to_string()) else {
+                return;
+            };
+            if let Some(fold_signal) = edit_folds {
+                let current = fold_signal.get_untracked();
+                let mapped = map_folds_after_edit(&current, edit);
+                let next = retain_folds(&text, &mapped);
+                if next != current {
+                    fold_signal.set(next);
+                }
+            }
+        });
+    } else if folded.is_some() || completion.is_some() {
         let edit_editor = editor;
         let edit_folds = folded;
         let edit_completion = completion.clone();
@@ -1386,7 +1421,31 @@ pub(crate) fn editor_view(
             }
         });
     }
-    if folded.is_some() || completion.is_some() {
+    if !code {
+        let select_editor = editor;
+        let select_folds = folded;
+        let select_completion = completion.clone();
+        let select_previous = previous_selection;
+        editor_widget = editor_widget.on_select(move |anchor, focus| {
+            select_previous.set(Some((anchor, focus)));
+            if let Some(fold_signal) = select_folds {
+                let Some(text) = select_editor.with(|data| data.text.to_string()) else {
+                    return;
+                };
+                let current = fold_signal.get_untracked();
+                if !current.is_empty() {
+                    let next = reveal_folds(&text, &current, anchor.min(focus));
+                    if next != current {
+                        fold_signal.set(next);
+                        select_editor.redecorate();
+                    }
+                }
+            }
+            if let Some(binding) = &select_completion {
+                binding.refresh(select_editor, host);
+            }
+        });
+    } else if folded.is_some() || completion.is_some() {
         let select_editor = editor;
         let select_folds = folded;
         let select_completion = completion.clone();
@@ -1572,14 +1631,22 @@ pub(crate) fn editor_view(
                 && !event.modifiers.alt
                 && !event.modifiers.logo
             {
-                let table_entry = match &event.key {
-                    Key::Named(NamedKey::ArrowUp) => Some(true),
-                    Key::Named(NamedKey::ArrowDown) => Some(false),
-                    _ => None,
+                let entered = match &event.key {
+                    Key::Named(NamedKey::ArrowUp) => {
+                        enter_table_from_body(editor, host, &key_focus, true, folded)
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        enter_table_from_body(editor, host, &key_focus, false, folded)
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => {
+                        enter_table_horizontally(editor, host, &key_focus, true, folded)
+                    }
+                    Key::Named(NamedKey::ArrowRight) => {
+                        enter_table_horizontally(editor, host, &key_focus, false, folded)
+                    }
+                    _ => false,
                 };
-                if let Some(up) = table_entry
-                    && enter_table_from_body(editor, host, &key_focus, up, folded)
-                {
+                if entered {
                     event.prevent_default();
                     event.stop_propagation();
                     return;
@@ -6813,9 +6880,17 @@ fn table_tool_icon_paths(icon: TableToolIcon) -> &'static [&'static str] {
 struct TableUiState {
     owner: Option<Owner>,
     source_mode: Signal<bool>,
+    /// True while the source view was opened by a newly established table
+    /// rather than by the toolbar toggle. Only this mode closes when focus
+    /// leaves the table.
+    source_auto: Cell<bool>,
+    /// Caret offset in the source draft to restore when the source editor is
+    /// first focused after an automatic switch.
+    source_caret: Cell<Option<usize>>,
     source_draft: Signal<String>,
     source_trailing_newline: Cell<bool>,
     source_input: NodeRef,
+    source_editor: EditorRef,
     root: NodeRef,
     active: Signal<Option<TableCellPos>>,
     viewport: NodeRef,
@@ -6852,9 +6927,12 @@ impl TableUiState {
         Self {
             owner,
             source_mode: owned_value(owner, || signal(false)),
+            source_auto: Cell::new(false),
+            source_caret: Cell::new(None),
             source_draft: owned_value(owner, || signal(String::new())),
             source_trailing_newline: Cell::new(false),
             source_input: owned_value(owner, node_ref),
+            source_editor: owned_value(owner, editor_ref),
             root: owned_value(owner, node_ref),
             active: owned_value(owner, || signal(None)),
             viewport: owned_value(owner, node_ref),
@@ -7519,21 +7597,222 @@ impl TableContext {
         }
     }
 
+    /// Writes the source draft back to the body block. The draft can be
+    /// temporarily invalid Markdown while the user is typing; it is applied
+    /// only when the source view closes. Returns the byte offset just after
+    /// the committed block in the body, whether or not the text changed.
+    fn commit_source_draft(&self) -> usize {
+        let draft = self.state.source_draft.get_untracked();
+        let mut replacement = draft;
+        if self.state.source_trailing_newline.get() && !replacement.ends_with('\n') {
+            replacement.push('\n');
+        }
+        let new_end = self.block_start + replacement.len();
+        if let Some(block) = self.block_source()
+            && block != replacement
+        {
+            self.focus.clear_restore();
+            self.editor
+                .replace(self.block_start..self.block_end, &replacement);
+        }
+        new_end
+    }
+
+    /// Commits the source draft and leaves the source view, restoring the
+    /// table UI.
+    fn close_source_view(&self) -> usize {
+        let new_end = self.commit_source_draft();
+        self.state.source_auto.set(false);
+        self.state.source_caret.set(None);
+        self.state.source_mode.set(false);
+        new_end
+    }
+
+    /// An automatically opened source view closes when keyboard focus leaves
+    /// this table. A manual source view stays open until the toolbar toggles it
+    /// off, matching the existing design.
+    fn release_auto_source(&self) {
+        if !self.state.source_mode.get_untracked() || !self.state.source_auto.get() {
+            return;
+        }
+        self.close_source_view();
+    }
+
+    /// Whether the source editor caret is on the first or last visual line of
+    /// its logical line. Compare the caret's laid-out y with the real text
+    /// start or end, not the row's virtual trailing space or a stale layout.
+    fn source_caret_on_visual_edge(&self, last: bool) -> bool {
+        let Some((caret, len, empty, line_index, line_count, line_len)) =
+            self.state.source_editor.with(|data| {
+                let line_index = data.line_of(data.focus);
+                let line = data.line(line_index);
+                (
+                    data.focus,
+                    data.text.len(),
+                    data.text.is_empty(),
+                    line_index,
+                    data.line_count(),
+                    line.end - line.start,
+                )
+            })
+        else {
+            return false;
+        };
+        if empty {
+            return true;
+        }
+        if last {
+            if caret == len {
+                return true;
+            }
+            if line_index + 1 != line_count {
+                return false;
+            }
+        } else {
+            if caret == 0 {
+                return true;
+            }
+            if line_index != 0 {
+                return false;
+            }
+        }
+        let Some(editor_id) = self.state.source_input.get() else {
+            return false;
+        };
+        let edge = if last { line_len } else { 0 };
+        anti_webui::core::tree::with_doc(|document| {
+            let host = document.get(editor_id)?;
+            let mut stack = host.children.clone();
+            while let Some(id) = stack.pop() {
+                let Some(node) = document.get(id) else {
+                    continue;
+                };
+                if let anti_webui::core::tree::NodeKind::Text(text) = &node.kind
+                    && let Some(row) = &text.row
+                    && row.host == editor_id
+                    && let Some(current) = row.caret
+                {
+                    let edge_display = row.to_display(edge);
+                    let current_y = text
+                        .layout
+                        .caret_rect(current, anti_webui::core::text::Affinity::Downstream, 1)
+                        .y;
+                    let edge_y = text
+                        .layout
+                        .caret_rect(
+                            edge_display,
+                            anti_webui::core::text::Affinity::Downstream,
+                            1,
+                        )
+                        .y;
+                    return Some(current_y == edge_y);
+                }
+                stack.extend(node.children.iter().copied());
+            }
+            None
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether the source editor caret is on the first visual line of the
+    /// source text.
+    fn source_caret_on_first_visual_line(&self) -> bool {
+        self.source_caret_on_visual_edge(false)
+    }
+
+    /// Whether the source editor caret is on the last visual line of the
+    /// source text.
+    fn source_caret_on_last_visual_line(&self) -> bool {
+        self.source_caret_on_visual_edge(true)
+    }
+
+    /// Selects `offset` in the body editor and queues its focus. The editor's
+    /// normal caret scrolling brings the target line into view, matching cell
+    /// escape.
+    fn focus_body_at(&self, offset: usize) {
+        self.editor.select(offset, offset);
+        self.editor.focus();
+    }
+
+    /// Commits the source draft and moves to the body line before (`before`)
+    /// or after the table. A table at the document edge gets one empty line.
+    fn leave_source_for_body(&self, before: bool) -> bool {
+        if self.block_source().is_none() {
+            return false;
+        }
+        let new_end = self.close_source_view();
+        self.state.active.set(None);
+        self.focus.clear_restore();
+        let Some(text) = self.editor.with(|data| data.text.to_string()) else {
+            return false;
+        };
+        if before {
+            if self.block_start == 0 {
+                self.editor.replace_and_select(0..0, "\n", 0, 0);
+                self.editor.focus();
+            } else {
+                self.focus_body_at(self.block_start - 1);
+            }
+            return true;
+        }
+        // `new_end` is the end of the committed source replacement even when
+        // the draft is no longer valid table source. A following byte means
+        // an existing line; at EOF, a trailing newline already supplies the
+        // empty final line. Only a table ending without a newline inserts one.
+        let end = new_end.min(text.len());
+        if end < text.len() {
+            self.focus_body_at(end);
+        } else if text.ends_with('\n') {
+            self.focus_body_at(text.len());
+        } else {
+            let at = text.len();
+            self.editor.replace_and_select(at..at, "\n", at + 1, at + 1);
+            self.editor.focus();
+        }
+        true
+    }
+
+    /// Handles an unmodified arrow key at the edge of the source editor.
+    /// Returns true when the key committed the source and left the table.
+    fn source_arrow_escape(&self, key: &Key) -> bool {
+        if !self.state.source_mode.get_untracked() {
+            return false;
+        }
+        if self
+            .state
+            .source_editor
+            .with(|data| data.preedit.is_some())
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        if text_selection_active(self.state.source_editor) {
+            return false;
+        }
+        let Some((caret, len)) = self
+            .state
+            .source_editor
+            .with(|data| (data.focus, data.text.len()))
+        else {
+            return false;
+        };
+        let triggered = match key {
+            Key::Named(NamedKey::ArrowUp) => self.source_caret_on_first_visual_line(),
+            Key::Named(NamedKey::ArrowLeft) => caret == 0,
+            Key::Named(NamedKey::ArrowDown) => self.source_caret_on_last_visual_line(),
+            Key::Named(NamedKey::ArrowRight) => caret == len,
+            _ => return false,
+        };
+        if !triggered {
+            return false;
+        }
+        let upward = matches!(key, Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft));
+        self.leave_source_for_body(upward)
+    }
+
     fn toggle_source(&self) {
         if self.state.source_mode.get_untracked() {
-            let draft = self.state.source_draft.get_untracked();
-            let mut replacement = draft;
-            if self.state.source_trailing_newline.get() && !replacement.ends_with('\n') {
-                replacement.push('\n');
-            }
-            if let Some(block) = self.block_source()
-                && block != replacement
-            {
-                self.focus.clear_restore();
-                self.editor
-                    .replace(self.block_start..self.block_end, &replacement);
-            }
-            self.state.source_mode.set(false);
+            self.close_source_view();
             self.editor.focus();
         } else {
             let Some(original) = self.block_source() else {
@@ -7552,10 +7831,112 @@ impl TableContext {
             } else {
                 block.as_str()
             };
+            self.state.source_auto.set(false);
+            self.state.source_caret.set(None);
             self.state.source_draft.set(shown.to_owned());
             self.state.active.set(None);
             self.state.source_mode.set(true);
         }
+    }
+}
+
+/// Switch a newly established table to the Markdown source view when a normal
+/// body edit leaves the caret inside it. Existing tables and tables formed
+/// away from the caret keep the normal table UI.
+fn auto_enter_table_source(
+    editor: EditorRef,
+    source: Signal<String>,
+    host: NodeRef,
+    focus: &CellFocus,
+    edit: &TextEdit,
+    previous_selection: Option<(usize, usize)>,
+) {
+    let Some(host_id) = host.get() else {
+        return;
+    };
+    let Some((text, anchor, caret, preedit)) = editor.with(|data| {
+        (
+            data.text.to_string(),
+            data.anchor,
+            data.focus,
+            data.preedit.is_some(),
+        )
+    }) else {
+        return;
+    };
+    if preedit || anchor != caret {
+        return;
+    }
+    let Some((prior_anchor, prior_focus)) = previous_selection else {
+        return;
+    };
+    let (selection_start, selection_end) =
+        (prior_anchor.min(prior_focus), prior_anchor.max(prior_focus));
+    // Only an insertion at the user's caret can establish a table for the
+    // editor the user is typing in. Cell commits, trailing-line helpers, and
+    // undo paths edit the body programmatically and keep the regular table UI.
+    if edit.new_end <= edit.start
+        || edit.start != selection_start
+        || edit.old_end != selection_end
+        || caret != edit.new_end
+    {
+        return;
+    }
+    let previous = source.get_untracked();
+    // A value effect from outside updates the editor while the signal already
+    // holds the new text. Only a local body edit still has the old signal
+    // value here, before `after_edit` publishes the new text.
+    if previous == text {
+        return;
+    }
+    if anti_webui::core::tree::with_doc(|document| document.state.focused) != Some(host_id) {
+        return;
+    }
+    let Ok(old_document) = parse_document(&previous) else {
+        return;
+    };
+    let Ok(new_document) = parse_document(&text) else {
+        return;
+    };
+    for block in &new_document.blocks {
+        let BlockKind::Table(_) = &block.kind else {
+            continue;
+        };
+        let ends_with_newline = text[..block.end].ends_with('\n');
+        let visible_end = if ends_with_newline {
+            block.end - 1
+        } else {
+            block.end
+        };
+        if caret < block.start || caret > visible_end {
+            continue;
+        }
+        let table_text = &text[block.start..block.end];
+        // Match the table's own source, not its byte range: an edit above an
+        // existing table shifts its range while the table itself is unchanged.
+        let was_table = old_document.blocks.iter().any(|old| {
+            matches!(old.kind, BlockKind::Table(_))
+                && previous.get(old.start..old.end) == Some(table_text)
+        });
+        if was_table {
+            continue;
+        }
+        let block_text = &text[block.start..block.end];
+        let trailing = block_text.ends_with('\n');
+        let shown = if trailing {
+            &block_text[..block_text.len() - 1]
+        } else {
+            block_text
+        };
+        let state = focus.table_state(block.start);
+        let offset = caret.saturating_sub(block.start).min(shown.len());
+        state.source_auto.set(true);
+        state.source_trailing_newline.set(trailing);
+        state.source_caret.set(Some(offset));
+        state.source_draft.set(shown.to_owned());
+        state.active.set(None);
+        state.source_mode.set(true);
+        return;
     }
 }
 
@@ -7729,6 +8110,10 @@ fn clamped_table_cell(table: &TableBlock, row: usize, col: usize) -> Option<Tabl
     })
 }
 
+fn table_entry_target_line(start_line: usize, end_line: usize, up: bool) -> usize {
+    if up { end_line - 1 } else { start_line - 1 }
+}
+
 /// Enter the table immediately above (`up`) or below the body caret via an
 /// unmodified vertical arrow. Only a collapsed caret on the visual edge next
 /// to the table takes the move.
@@ -7785,7 +8170,8 @@ fn enter_table_from_body(
             let first = block.start_line - 1;
             first > caret_line && (caret_line + 1..first).all(|line| hidden.contains(&line))
         };
-        adjacent.then(|| (block.start, table.clone(), block.start_line - 1))
+        let target_line = table_entry_target_line(block.start_line, block.end_line, up);
+        adjacent.then(|| (block.start, table.clone(), target_line))
     }) else {
         return false;
     };
@@ -7823,6 +8209,117 @@ fn enter_table_from_body(
         return true;
     }
     focus.focus_key_with_caret(key, Some(CellCaret::Start));
+    true
+}
+
+fn caret_at_line_start(text: &str, caret: usize) -> bool {
+    caret == 0 || text.as_bytes().get(caret - 1) == Some(&b'\n')
+}
+
+fn caret_at_line_end(text: &str, caret: usize) -> bool {
+    caret == text.len() || text.as_bytes().get(caret) == Some(&b'\n')
+}
+
+/// Enter the table next to the caret with an unmodified horizontal arrow.
+///
+/// `left` means ArrowLeft at the start of the line after a table, which lands
+/// at the end of the table's last cell. Otherwise ArrowRight at the end of the
+/// line before a table lands at the start of the header's first cell. Only a
+/// collapsed caret on the exact byte edge takes the move.
+fn enter_table_horizontally(
+    editor: EditorRef,
+    host: NodeRef,
+    focus: &CellFocus,
+    left: bool,
+    folded: Option<Signal<Vec<usize>>>,
+) -> bool {
+    let Some(host_id) = host.get() else {
+        return false;
+    };
+    let Some((text, caret, preedit)) =
+        editor.with(|data| (data.text.to_string(), data.focus, data.preedit.is_some()))
+    else {
+        return false;
+    };
+    if preedit || text_selection_active(editor) {
+        return false;
+    }
+    if anti_webui::core::tree::with_doc(|document| document.state.focused) != Some(host_id) {
+        return false;
+    }
+    if left && !caret_at_line_start(&text, caret) {
+        return false;
+    }
+    if !left && !caret_at_line_end(&text, caret) {
+        return false;
+    }
+    let caret_line = line_index_of(&text, caret);
+    let hidden: BTreeSet<usize> = folded
+        .map(|signal| signal.get_untracked())
+        .map(|folds| hidden_line_indices(&text, &folds).into_iter().collect())
+        .unwrap_or_default();
+    let Ok(document) = parse_document(&text) else {
+        return false;
+    };
+    let Some((start, table, target_line, row, col)) = document.blocks.iter().find_map(|block| {
+        let BlockKind::Table(table) = &block.kind else {
+            return None;
+        };
+        let table_line = block.start_line - 1;
+        let last_line = block.end_line - 1;
+        let adjacent = if left {
+            caret_line > last_line && (last_line + 1..caret_line).all(|line| hidden.contains(&line))
+        } else {
+            caret_line < table_line
+                && (caret_line + 1..table_line).all(|line| hidden.contains(&line))
+        };
+        if !adjacent {
+            return None;
+        }
+        let row = if left {
+            table.rows.len().checked_sub(1)?
+        } else {
+            0
+        };
+        let cells = table.rows.get(row)?.cells.len();
+        if cells == 0 {
+            return None;
+        }
+        let col = if left { cells - 1 } else { 0 };
+        let target_line = table_entry_target_line(block.start_line, block.end_line, left);
+        Some((block.start, table.clone(), target_line, row, col))
+    }) else {
+        return false;
+    };
+    let columns = table_columns(&table);
+    let key = CellKey {
+        table: start,
+        index: row * columns + col,
+    };
+    if focus
+        .tables
+        .borrow()
+        .get(&start)
+        .is_some_and(|state| state.source_mode.get_untracked())
+    {
+        return false;
+    }
+    let target_caret = if left {
+        CellCaret::End
+    } else {
+        CellCaret::Start
+    };
+    let live = focus.refs.borrow().get(&key).is_some_and(|reference| {
+        reference.get().is_some_and(|id| {
+            anti_webui::core::tree::with_doc(|document| document.get(id).is_some())
+        })
+    });
+    if !live {
+        focus.set_restore(Some(key), Some(target_caret));
+        editor.reveal_line(target_line);
+        return true;
+    }
+    focus.focus_key_with_caret(key, Some(target_caret));
     true
 }
 
@@ -8178,11 +8675,20 @@ fn table_source_view(ctx: &TableContext) -> View {
     let (_, mono) = super::fonts();
     let state = ctx.state.clone();
     let reference = state.source_input;
+    let source_editor = state.source_editor;
+    let layout_state = state.clone();
     after_layout(move || {
-        if reference.get().is_some() {
+        if layout_state.source_mode.get_untracked() && reference.get().is_some() {
+            if let Some(offset) = layout_state.source_caret.take() {
+                let len = source_editor.with(|data| data.text.len()).unwrap_or(offset);
+                let offset = offset.min(len);
+                source_editor.select(offset, offset);
+            }
             reference.focus();
         }
     });
+    let release = ctx.clone();
+    let key_ctx = ctx.clone();
     div()
         .w_full()
         .bg(CODE_BG)
@@ -8194,12 +8700,47 @@ fn table_source_view(ctx: &TableContext) -> View {
             text_editor()
                 .value(state.source_draft)
                 .node_ref(reference)
+                .editor_ref(source_editor)
                 .w_full()
                 .font_family(mono.as_str())
                 .text_size(TYPE_DETAIL)
                 .line_height(LineHeight::Relative(TABLE_SOURCE_LINE))
                 .text_color(TEXT)
                 .caret_color(CARET)
+                .on_focus_change(move |focused| {
+                    if focused
+                        || !release.state.source_auto.get()
+                        || !release.state.source_mode.get_untracked()
+                    {
+                        return;
+                    }
+                    if !focus_is_inside(release.state.root) {
+                        release.release_auto_source();
+                    }
+                })
+                .on_key_down(move |event| {
+                    if event.is_default_prevented()
+                        || event.modifiers.shift
+                        || event.modifiers.ctrl
+                        || event.modifiers.alt
+                        || event.modifiers.logo
+                        || !matches!(
+                            &event.key,
+                            Key::Named(
+                                NamedKey::ArrowUp
+                                    | NamedKey::ArrowDown
+                                    | NamedKey::ArrowLeft
+                                    | NamedKey::ArrowRight
+                            )
+                        )
+                    {
+                        return;
+                    }
+                    if key_ctx.source_arrow_escape(&event.key) {
+                        event.prevent_default();
+                        event.stop_propagation();
+                    }
+                })
                 .select_text(),
         )
         .into_view()
@@ -11983,6 +12524,67 @@ mod tests {
         assert!(
             !proof.editor.undo(),
             "Left at the document-start cell adds no undo step"
+        );
+    }
+
+    #[test]
+    fn table_entry_target_line_is_the_entered_row() {
+        let source = format!("before\n{ARROW_TABLE}after\n");
+        let document = parse_document(&source).expect("document");
+        let block = document
+            .blocks
+            .iter()
+            .find(|block| matches!(block.kind, BlockKind::Table(_)))
+            .expect("table block");
+        assert_eq!(
+            table_entry_target_line(block.start_line, block.end_line, true),
+            block.end_line - 1,
+            "up enters and reveals the last row"
+        );
+        assert_eq!(
+            table_entry_target_line(block.start_line, block.end_line, false),
+            block.start_line - 1,
+            "down enters and reveals the header row"
+        );
+    }
+
+    #[test]
+    fn live_cell_focus_clears_a_stale_restore_before_rebuild() {
+        let proof = Proof::new();
+        proof.source.set(ARROW_TABLE.to_owned());
+        let mut ui = mount(proof.clone());
+        let references = proof.cells.borrow().clone();
+        assert!(references.len() >= 2, "table cells built");
+        let focus = CellFocus::new();
+        let stale = CellKey { table: 0, index: 0 };
+        let live = CellKey { table: 0, index: 1 };
+        focus.register(stale, references[0]);
+        focus.register(live, references[1]);
+        references[1].focus();
+        ui.update();
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            references[1].get(),
+            "the live cell owns focus"
+        );
+
+        focus.set_restore(Some(stale), Some(CellCaret::Start));
+        focus.focus_key_with_caret(live, Some(CellCaret::Start));
+        assert_eq!(
+            focus.restore.get(),
+            None,
+            "a successful live focus clears the old restore"
+        );
+        assert_eq!(focus.restore_caret.get(), None);
+
+        // A later rebuild may still register the old cell; the cleared restore
+        // must not pull focus back to it.
+        focus.restore_after_rebuild(stale, references[0]);
+        ui.update();
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            references[1].get(),
+            "the stale cell does not steal focus on rebuild"
         );
     }
 

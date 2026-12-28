@@ -16734,6 +16734,19 @@ mod tests {
         }
     }
 
+    fn insert_text_at_once(ui: &mut Ui, text: &str) {
+        for pressed in [true, false] {
+            ui.handle_event(WindowEvent::Key(KeyEvent {
+                key: Key::Character(text.to_owned()),
+                text: pressed.then(|| text.to_owned()),
+                modifiers: Modifiers::default(),
+                pressed,
+                repeat: false,
+            }));
+        }
+        ui.update();
+    }
+
     fn shortcut(ui: &mut Ui, ch: &str) {
         shortcut_with(ui, ch, Modifiers::PRIMARY);
     }
@@ -17218,6 +17231,46 @@ mod tests {
             }));
         }
         ui.update();
+    }
+
+    /// Drives a key event like `Runner::on_event`: after each window event,
+    /// request and run a frame only when `Ui::needs_redraw` says one is due.
+    /// Returns whether the key press requested a frame before any explicit
+    /// `Ui::update` call.
+    fn settle_redraw_frames(ui: &mut Ui) {
+        for _ in 0..32 {
+            if !ui.needs_redraw() {
+                break;
+            }
+            let now = std::time::Instant::now();
+            ui.animate(now);
+            ui.update();
+            let _ = ui.paint(now);
+        }
+    }
+
+    fn press_named_through_redraw_loop(ui: &mut Ui, key: NamedKey, modifiers: Modifiers) -> bool {
+        let mut requested_on_press = false;
+        for pressed in [true, false] {
+            ui.handle_event(WindowEvent::Key(KeyEvent {
+                key: Key::Named(key),
+                text: None,
+                modifiers,
+                pressed,
+                repeat: false,
+            }));
+            let requested = ui.needs_redraw();
+            if pressed {
+                requested_on_press = requested;
+            }
+            if requested {
+                let now = std::time::Instant::now();
+                ui.animate(now);
+                ui.update();
+                let _ = ui.paint(now);
+            }
+        }
+        requested_on_press
     }
 
     /// The editable title field, found by its text.
@@ -33440,6 +33493,221 @@ mod tests {
         click_node(ui, button);
     }
 
+    fn table_source_editor_node(buffer: &Rc<DocumentBuffer>) -> Option<NodeId> {
+        let host = buffer.host.get()?;
+        with_doc(|document| {
+            document
+                .nodes
+                .iter()
+                .find_map(|(id, node)| match &node.kind {
+                    NodeKind::Editor(_) if id != host => Some(id),
+                    _ => None,
+                })
+        })
+    }
+
+    fn source_editor_text(id: NodeId) -> String {
+        with_doc(|document| match &document.nodes[id].kind {
+            NodeKind::Editor(editor) => editor.text.to_string(),
+            _ => panic!("node {id:?} is not an editor"),
+        })
+    }
+
+    fn set_source_editor_selection(ui: &mut Ui, id: NodeId, anchor: usize, focus: usize) {
+        with_doc(|document| {
+            let NodeKind::Editor(editor) = &mut document.nodes[id].kind else {
+                panic!("node {id:?} is not an editor");
+            };
+            editor.select(anchor, focus);
+            document.mark_paint();
+        });
+        ui.update();
+    }
+
+    /// Places a collapsed caret and then moves it off and back so the editor
+    /// syncs its laid-out caret row, as real key movement does.
+    fn place_source_editor_caret(ui: &mut Ui, id: NodeId, offset: usize) {
+        let len = source_editor_text(id).len();
+        set_source_editor_selection(ui, id, offset, offset);
+        if offset == 0 && len > 1 {
+            press_named(ui, NamedKey::ArrowRight, Modifiers::default());
+            press_named(ui, NamedKey::ArrowLeft, Modifiers::default());
+        } else if offset > 0 && len > 1 {
+            press_named(ui, NamedKey::ArrowLeft, Modifiers::default());
+            press_named(ui, NamedKey::ArrowRight, Modifiers::default());
+        }
+    }
+
+    fn establish_auto_source_table(
+        ui: &mut Ui,
+        buffer: &Rc<DocumentBuffer>,
+        offset: usize,
+    ) -> NodeId {
+        buffer.host.focus();
+        buffer.editor.select(offset, offset);
+        ui.update();
+        type_text(ui, "| A | B |");
+        press_named(ui, NamedKey::Enter, Modifiers::default());
+        type_text(ui, "| --- | --- |");
+        ui.update();
+        let source =
+            table_source_editor_node(buffer).expect("the established table opened its source");
+        assert_eq!(
+            focused_node(),
+            Some(source),
+            "the automatic source editor owns focus"
+        );
+        source
+    }
+
+    fn establish_auto_source_table_from_text(
+        ui: &mut Ui,
+        buffer: &Rc<DocumentBuffer>,
+        offset: usize,
+        table: &str,
+    ) -> NodeId {
+        buffer.host.focus();
+        buffer.editor.select(offset, offset);
+        ui.update();
+        insert_text_at_once(ui, table);
+        ui.update();
+        let source =
+            table_source_editor_node(buffer).expect("the inserted table opened its source");
+        assert_eq!(
+            focused_node(),
+            Some(source),
+            "the automatic source editor owns focus"
+        );
+        source
+    }
+
+    fn open_manual_source_table(ui: &mut Ui, buffer: &Rc<DocumentBuffer>) -> NodeId {
+        let cell = buffer.cells.borrow()[0].get().expect("header cell");
+        click_node(ui, cell);
+        click_table_control(ui, icons::SOURCE.ch);
+        ui.update();
+        ui.update();
+        let source = table_source_editor_node(buffer).expect("the manual source editor is mounted");
+        assert_eq!(
+            focused_node(),
+            Some(source),
+            "the manual source editor owns focus"
+        );
+        source
+    }
+
+    fn table_cells_live(buffer: &Rc<DocumentBuffer>) -> bool {
+        let cells = buffer.cells.borrow();
+        !cells.is_empty() && cells.iter().all(|reference| reference.get().is_some())
+    }
+
+    fn append_source_row(ui: &mut Ui, source: NodeId, row: &str) {
+        let len = source_editor_text(source).len();
+        set_source_editor_selection(ui, source, len, len);
+        press_named(ui, NamedKey::Enter, Modifiers::default());
+        type_text(ui, row);
+    }
+
+    fn source_editor_focus(source: NodeId) -> usize {
+        with_doc(|document| match &document.nodes[source].kind {
+            NodeKind::Editor(editor) => editor.focus,
+            _ => panic!("node {source:?} is not an editor"),
+        })
+    }
+
+    fn source_editor_text_node(source: NodeId, needle: &str) -> NodeId {
+        with_doc(|document| {
+            let mut stack = document.nodes[source].children.clone();
+            while let Some(id) = stack.pop() {
+                let node = document.get(id).expect("source child node");
+                if let NodeKind::Text(text) = &node.kind
+                    && text.row.as_ref().is_some_and(|row| row.host == source)
+                    && text.text.contains(needle)
+                {
+                    return id;
+                }
+                stack.extend(node.children.iter().copied());
+            }
+            panic!("source row containing {needle:?} is laid out");
+        })
+    }
+
+    fn source_editor_point_at(source: NodeId, needle: &str, offset_in_line: usize) -> PointF {
+        let node_id = source_editor_text_node(source, needle);
+        with_doc(|document| {
+            let node = document.get(node_id).expect("source row text");
+            let NodeKind::Text(text) = &node.kind else {
+                panic!("node {node_id:?} is not text");
+            };
+            let row = text.row.as_ref().expect("source row link");
+            let display = row.to_display(offset_in_line);
+            let local =
+                text.layout
+                    .caret_rect(display, anti_webui::core::text::Affinity::Downstream, 1);
+            let abs = local.translate(node.abs.x, node.abs.y);
+            let row_node = node.parent.unwrap_or(node_id);
+            let row = document.get(row_node).expect("source row parent");
+            let rect = document.rect_to_window(row, abs);
+            PointF::new(
+                rect.x as f32 + 2.0,
+                rect.y as f32 + rect.height as f32 * 0.5,
+            )
+        })
+    }
+
+    fn source_editor_caret_and_end_y(
+        source: NodeId,
+        needle: &str,
+        line_start: usize,
+        line_len: usize,
+    ) -> (i32, i32) {
+        let node_id = source_editor_text_node(source, needle);
+        with_doc(|document| {
+            let focus = match &document.nodes[source].kind {
+                NodeKind::Editor(editor) => editor.focus,
+                _ => panic!("node {source:?} is not an editor"),
+            };
+            let offset = focus
+                .checked_sub(line_start)
+                .expect("caret is not before the wrapped source row");
+            assert!(
+                offset <= line_len,
+                "caret {offset} is outside the wrapped source row of {line_len} bytes"
+            );
+            let node = document.get(node_id).expect("source row text");
+            let NodeKind::Text(text) = &node.kind else {
+                panic!("node {node_id:?} is not text");
+            };
+            let row = text.row.as_ref().expect("source row link");
+            let current = text
+                .layout
+                .caret_rect(
+                    row.to_display(offset),
+                    anti_webui::core::text::Affinity::Downstream,
+                    1,
+                )
+                .y;
+            let end = text
+                .layout
+                .caret_rect(
+                    row.to_display(line_len),
+                    anti_webui::core::text::Affinity::Downstream,
+                    1,
+                )
+                .y;
+            (current, end)
+        })
+    }
+
+    fn char_offset_near(text: &str, fraction: f32) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let target = ((chars.len() as f32 * fraction) as usize).clamp(1, chars.len());
+        chars.get(target).map_or(text.len(), |(offset, _)| *offset)
+    }
+
     fn logical_rect(node: NodeId) -> (f32, f32, f32, f32) {
         with_doc(|document| {
             let rect = document.window_rect(node).expect("node laid out");
@@ -33970,7 +34238,1587 @@ mod tests {
             buffer.host.get(),
             "Down from above a source-mode table stays in the body"
         );
+
+        buffer.host.focus();
+        buffer.editor.select(after, after);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "Left at the line after a source-mode table stays in the body"
+        );
+        assert_eq!(
+            buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+            Some((after - 1, after - 1)),
+            "Left keeps the normal body caret motion across the newline"
+        );
+
+        buffer.host.focus();
+        buffer.editor.select(before_end, before_end);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "Right at the line before a source-mode table stays in the body"
+        );
+        assert_eq!(
+            buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+            Some((before_end + 1, before_end + 1)),
+            "Right keeps the normal body caret motion across the newline"
+        );
         assert_eq!(buffer.text.get_untracked(), body);
+    }
+
+    #[test]
+    fn folio_table_entry_requests_redraw_and_enters_through_the_event_loop() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let source = format!("before\n{table}after\n");
+        let before_end = "before".len();
+        let after_start = "before\n".len() + table.len();
+        let cases = [
+            (
+                "down",
+                before_end,
+                NamedKey::ArrowDown,
+                0usize,
+                (0usize, 0usize),
+            ),
+            ("up", after_start, NamedKey::ArrowUp, 2, (0, 0)),
+            ("left", after_start, NamedKey::ArrowLeft, 3, (1, 1)),
+            ("right", before_end, NamedKey::ArrowRight, 0, (0, 0)),
+        ];
+        for (label, offset, key, expected_cell, expected_caret) in cases {
+            let source_object = FakeSource::new(&[("p1", "One", source.as_str())]);
+            let state = FolioState::new(source_object, true);
+            let mut ui = mount(state.clone());
+            let buffer = buffer_of(&state, "p1");
+            buffer.host.focus();
+            buffer.editor.select(offset, offset);
+            settle_redraw_frames(&mut ui);
+            assert!(
+                !ui.needs_redraw(),
+                "{label}: setup is settled before the key press"
+            );
+            let requested = press_named_through_redraw_loop(&mut ui, key, Modifiers::default());
+            assert!(
+                requested,
+                "{label}: the key press requests a frame without mouse movement"
+            );
+            assert_eq!(
+                focused_buffer_cell(&buffer),
+                Some(expected_cell),
+                "{label}: the cell takes focus in that frame"
+            );
+            settle_redraw_frames(&mut ui);
+            assert!(
+                !ui.needs_redraw(),
+                "{label}: consuming the pending focus settles without another redraw"
+            );
+            let cell = buffer.cells.borrow()[expected_cell]
+                .get()
+                .expect("focused cell node");
+            with_doc(|document| match &document.nodes[cell].kind {
+                NodeKind::Edit(edit) => assert_eq!(
+                    (edit.anchor, edit.focus),
+                    expected_caret,
+                    "{label}: caret lands at the entered edge"
+                ),
+                _ => panic!("{label}: cell is an edit"),
+            });
+            assert_eq!(buffer.text.get_untracked(), source);
+        }
+    }
+
+    #[test]
+    fn folio_up_from_below_a_tall_offscreen_table_reveals_its_last_row() {
+        let tall = format!(
+            "| A | B |\n| --- | --- |\n{}",
+            (0..30)
+                .map(|i| format!("| row{i} | value{i} |"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        );
+        let filler = (0..80)
+            .map(|i| format!("段落{i}の本文"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let below = format!("{tall}次の行\n\n{filler}");
+        let source_object = FakeSource::new(&[("p1", "One", below.as_str())]);
+        let state = FolioState::new(source_object, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        let offset = below.find("次の行").expect("line below the table");
+        buffer.editor.select(offset, offset);
+        ui.update();
+        ui.update();
+        let page_scroll = with_doc(|document| {
+            let host = buffer.host.get().expect("host");
+            let mut current = document.nodes[host].parent;
+            while let Some(id) = current {
+                if document.nodes[id].computed.overflow_y == Overflow::Scroll {
+                    return Some(id);
+                }
+                current = document.nodes[id].parent;
+            }
+            None
+        })
+        .expect("page scroll");
+        let cells = buffer.cells.borrow().clone();
+        let header = cells[0].get().expect("header cell");
+        let last_row_first = cells[cells.len() - 2].get().expect("last row cell");
+        let (header_content_y, last_row_content_y) = with_doc(|document| {
+            let scroll = document.nodes[page_scroll].scroll.y as i64;
+            (
+                document.window_rect(header).expect("header laid out").y as i64 + scroll,
+                document
+                    .window_rect(last_row_first)
+                    .expect("last row laid out")
+                    .y as i64
+                    + scroll,
+            )
+        });
+        assert!(
+            last_row_content_y > header_content_y,
+            "the tall table laid out its final row below its header"
+        );
+
+        // Move the page far below the table so its row nodes are unbuilt.
+        with_doc(|document| {
+            let node = &document.nodes[page_scroll];
+            let max = node.content_size.height - node.padding_abs().height;
+            document.nodes[page_scroll].scroll.y = max;
+        });
+        ui.update();
+        ui.update();
+        assert!(
+            buffer.cells.borrow().iter().all(|reference| {
+                reference
+                    .get()
+                    .is_none_or(|id| with_doc(|document| document.get(id).is_none()))
+            }),
+            "the off-screen table is unbuilt before the move"
+        );
+        let before_scroll = with_doc(|document| document.nodes[page_scroll].scroll.y);
+
+        ui.handle_event(WindowEvent::Key(KeyEvent {
+            key: Key::Named(NamedKey::ArrowUp),
+            text: None,
+            modifiers: Modifiers::default(),
+            pressed: true,
+            repeat: false,
+        }));
+        let requested = ui.needs_redraw();
+        let revealed_scroll = with_doc(|document| document.nodes[page_scroll].scroll.y);
+        assert!(requested, "entering the off-screen table requests a frame");
+        assert!(
+            revealed_scroll < before_scroll,
+            "the page scrolls back to the off-screen table: before={before_scroll}, revealed={revealed_scroll}"
+        );
+        assert!(
+            revealed_scroll as i64 > header_content_y,
+            "the reveal targets the entered last row, not the table header: revealed={revealed_scroll}, header={header_content_y}, last_row={last_row_content_y}"
+        );
+        settle_redraw_frames(&mut ui);
+        let focused = focused_node().expect("entered cell");
+        let text = with_doc(|document| match &document.nodes[focused].kind {
+            NodeKind::Edit(edit) => edit.text.clone(),
+            _ => panic!("the focused node is a table cell edit"),
+        });
+        assert_eq!(text, "row29", "up enters the tall table's last row");
+    }
+
+    #[test]
+    fn folio_body_horizontal_arrows_enter_adjacent_tables_and_scroll() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let table2 = "| C | D |\n| --- | --- |\n| c | d |\n";
+        let focused_edit = || {
+            focused_node().and_then(|id| {
+                with_doc(|document| match &document.nodes[id].kind {
+                    NodeKind::Edit(edit) => Some((edit.text.clone(), edit.anchor, edit.focus)),
+                    _ => None,
+                })
+            })
+        };
+
+        let above = format!("{table}after\n");
+        let source = FakeSource::new(&[("p1", "One", above.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        buffer.editor.select(table.len(), table.len());
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        assert_eq!(
+            focused_edit(),
+            Some(("b".to_owned(), 1, 1)),
+            "Left at the start of the line after a table enters its last cell at the end"
+        );
+        assert_eq!(buffer.text.get_untracked(), above);
+        assert!(
+            !buffer.dirty.get(),
+            "moving into a cell does not dirty the buffer"
+        );
+        assert!(
+            !buffer.editor.undo(),
+            "moving into a cell adds no undo step"
+        );
+
+        let below = format!("before\n{table}");
+        let source = FakeSource::new(&[("p1", "One", below.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        buffer.editor.select("before".len(), "before".len());
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(
+            focused_edit(),
+            Some(("A".to_owned(), 0, 0)),
+            "Right at the end of the line before a table enters its header cell at the start"
+        );
+        assert_eq!(buffer.text.get_untracked(), below);
+        assert!(!buffer.dirty.get());
+        assert!(!buffer.editor.undo());
+
+        let between = format!("{table}あいだ\n{table2}");
+        let source = FakeSource::new(&[("p1", "One", between.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let line = between.find("あいだ").expect("line between two tables");
+        buffer.host.focus();
+        buffer.editor.select(line, line);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        assert_eq!(
+            focused_edit(),
+            Some(("b".to_owned(), 1, 1)),
+            "Left enters the table above across the shared body line"
+        );
+        buffer.host.focus();
+        let line_end = line + "あいだ".len();
+        buffer.editor.select(line_end, line_end);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(
+            focused_edit(),
+            Some(("C".to_owned(), 0, 0)),
+            "Right enters the next table across the shared body line"
+        );
+        assert_eq!(buffer.text.get_untracked(), between);
+
+        let folded_above = format!("- 親\n  - 子1\n  - 子2\n{table}");
+        let source = FakeSource::new(&[("p1", "One", folded_above.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let folded = state.tabs.get_untracked()[0].folded;
+        folded.set(vec![0]);
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        let offset = "- 親".len();
+        buffer.editor.select(offset, offset);
+        ui.update();
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(
+            focused_edit(),
+            Some(("A".to_owned(), 0, 0)),
+            "Right across a folded list's hidden children enters the table below"
+        );
+        assert_eq!(buffer.text.get_untracked(), folded_above);
+
+        let wide = wide_table(3);
+        let source = format!("{wide}次の行\n");
+        let source = FakeSource::new(&[("p1", "One", source.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        buffer.host.focus();
+        buffer.editor.select(wide.len(), wide.len());
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        ui.update();
+        ui.update();
+        let focused = focused_node().expect("last cell focused");
+        let last_cell = buffer
+            .cells
+            .borrow()
+            .last()
+            .and_then(|reference| reference.get());
+        assert_eq!(
+            Some(focused),
+            last_cell,
+            "Left enters the last row's final column even when the table is wide"
+        );
+        let (text, anchor, caret) = focused_edit().expect("focused cell edit");
+        assert!(text.starts_with("長い列のテキスト"));
+        assert_eq!((anchor, caret), (text.len(), text.len()));
+        let viewport = table_viewport_from(focused);
+        let (vx, _, vw, _) = logical_rect(viewport);
+        let (cx, _, cw, _) = logical_rect(focused);
+        let scroll = with_doc(|document| {
+            document
+                .scale
+                .to_logical(document.nodes[viewport].scroll.x as f32)
+        });
+        assert!(
+            scroll > 0.0,
+            "the wide table scrolls right to reveal the last cell"
+        );
+        assert!(
+            cx >= vx - 2.0 && cx + cw <= vx + vw + 2.0,
+            "the last cell is visible inside the table viewport: scroll={scroll}, cell={cx}..{}, viewport={vx}..{}",
+            cx + cw,
+            vx + vw
+        );
+
+        let wide = wide_table(1);
+        let source = format!("前の行\n{wide}");
+        let source = FakeSource::new(&[("p1", "One", source.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount_at_scale(state.clone(), Scale(120));
+        let buffer = buffer_of(&state, "p1");
+        let last = buffer.cells.borrow().last().copied().expect("last cell");
+        last.focus();
+        ui.update();
+        ui.update();
+        let first = buffer.cells.borrow()[0].get().expect("header cell");
+        let viewport = table_viewport_from(first);
+        assert!(
+            with_doc(|document| document.nodes[viewport].scroll.x) > 0,
+            "the wide table was scrolled to the right before the body move"
+        );
+        buffer.host.focus();
+        let before = "前の行".len();
+        buffer.editor.select(before, before);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        ui.update();
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            Some(first),
+            "Right enters the first header cell and scrolls back to it"
+        );
+        assert_eq!(focused_edit(), Some(("A".to_owned(), 0, 0)));
+        let (vx, _, _, _) = logical_rect(viewport);
+        let (cx, _, _, _) = logical_rect(first);
+        let scroll = with_doc(|document| {
+            document
+                .scale
+                .to_logical(document.nodes[viewport].scroll.x as f32)
+        });
+        assert_eq!(
+            scroll, 0.0,
+            "the first header cell scrolls the table back left"
+        );
+        assert!(
+            (cx - vx).abs() <= 2.0,
+            "the first header cell sits at the viewport's left edge: cell={cx}, viewport={vx}"
+        );
+    }
+
+    #[test]
+    fn folio_body_horizontal_arrows_respect_selection_modifiers_and_preedit() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let after_table = format!("{table}after\n");
+        let source = FakeSource::new(&[("p1", "One", after_table.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let line = table.len();
+
+        buffer.host.focus();
+        buffer.editor.select(line, line + 2);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "a selection at the line start keeps ArrowLeft in the body"
+        );
+        assert_eq!(focused_buffer_cell(&buffer), None);
+
+        for modifiers in [
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        ] {
+            buffer.host.focus();
+            buffer.editor.select(line, line);
+            ui.update();
+            press_named(&mut ui, NamedKey::ArrowLeft, modifiers);
+            assert_eq!(
+                focused_node(),
+                buffer.host.get(),
+                "a modified ArrowLeft does not enter the table: {modifiers:?}"
+            );
+            assert_eq!(focused_buffer_cell(&buffer), None);
+        }
+
+        buffer.host.focus();
+        buffer.editor.select(line, line);
+        ui.update();
+        ime_preedit(&mut ui, Some("にほ"));
+        press_named(&mut ui, NamedKey::ArrowLeft, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "ArrowLeft during IME preedit stays in the body"
+        );
+        assert_eq!(focused_buffer_cell(&buffer), None);
+        ime_preedit(&mut ui, None);
+
+        let before_table = format!("before\n{table}");
+        let source = FakeSource::new(&[("p1", "One", before_table.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let end = "before".len();
+
+        buffer.host.focus();
+        buffer.editor.select(end - 1, end);
+        ui.update();
+        press_named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "a selection at the line end keeps ArrowRight in the body"
+        );
+        assert_eq!(focused_buffer_cell(&buffer), None);
+
+        for modifiers in [
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        ] {
+            buffer.host.focus();
+            buffer.editor.select(end, end);
+            ui.update();
+            press_named(&mut ui, NamedKey::ArrowRight, modifiers);
+            assert_eq!(
+                focused_node(),
+                buffer.host.get(),
+                "a modified ArrowRight does not enter the table: {modifiers:?}"
+            );
+            assert_eq!(focused_buffer_cell(&buffer), None);
+        }
+
+        buffer.host.focus();
+        buffer.editor.select(end, end);
+        ui.update();
+        ime_preedit(&mut ui, Some("にほ"));
+        press_named(&mut ui, NamedKey::ArrowRight, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "ArrowRight during IME preedit stays in the body"
+        );
+        assert_eq!(focused_buffer_cell(&buffer), None);
+        ime_preedit(&mut ui, None);
+        assert_eq!(buffer.text.get_untracked(), before_table);
+        assert!(!buffer.dirty.get());
+        assert!(!buffer.editor.undo());
+    }
+
+    #[test]
+    fn folio_new_table_stays_in_auto_source_mode_and_releases_on_focus_exit() {
+        let body = "前\n";
+        let source = FakeSource::new(&[("p1", "One", body)]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let host = buffer.host.get().expect("editor host");
+        let source_editor = |fragment: &str| {
+            with_doc(|document| {
+                let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+                while let Some(id) = stack.pop() {
+                    if id != host
+                        && let NodeKind::Editor(editor) = &document.nodes[id].kind
+                        && editor.text.contains(fragment)
+                    {
+                        return Some(id);
+                    }
+                    stack.extend(document.nodes[id].children.iter().copied());
+                }
+                None
+            })
+        };
+        let editor_count = || {
+            with_doc(|document| {
+                document
+                    .nodes
+                    .values()
+                    .filter(|node| matches!(node.kind, NodeKind::Editor(_)))
+                    .count()
+            })
+        };
+
+        buffer.host.focus();
+        buffer.editor.select(body.len(), body.len());
+        ui.update();
+        type_text(&mut ui, "| a | b |");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        type_text(&mut ui, "| - | - |");
+
+        let source_id = source_editor("| a | b |\n| - | - |")
+            .expect("the newly established table opened its Markdown source");
+        assert_eq!(
+            focused_node(),
+            Some(source_id),
+            "the automatic source view owns keyboard focus"
+        );
+        assert!(
+            buffer
+                .text
+                .get_untracked()
+                .starts_with("前\n| a | b |\n| -")
+                && !buffer.text.get_untracked().contains("| 1 | 2 |"),
+            "the body keeps the established table while the source draft is edited"
+        );
+        let button = table_button(icons::SOURCE.ch);
+        with_doc(|document| {
+            assert_eq!(
+                document.nodes[button].computed.background, ACCENT_QUIET,
+                "the Markdown source button is ON"
+            );
+            assert_eq!(
+                document.nodes[button].computed.border_color, ACCENT,
+                "the automatic source mode uses the active toggle styling"
+            );
+        });
+        with_doc(|document| {
+            let NodeKind::Editor(editor) = &document.nodes[source_id].kind else {
+                panic!("source editor");
+            };
+            assert_eq!(
+                editor.text.as_str(),
+                "| a | b |\n| - | - |",
+                "the draft starts with the established table"
+            );
+            assert_eq!(
+                (editor.anchor, editor.focus),
+                (editor.text.len(), editor.text.len()),
+                "the caret keeps its place at the end of the table"
+            );
+        });
+
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        type_text(&mut ui, "| 1 | 2 |");
+        assert_eq!(
+            focused_node(),
+            Some(source_id),
+            "typing Markdown rows stays in the source editor"
+        );
+        with_doc(|document| {
+            let NodeKind::Editor(editor) = &document.nodes[source_id].kind else {
+                panic!("source editor");
+            };
+            assert_eq!(editor.text.as_str(), "| a | b |\n| - | - |\n| 1 | 2 |");
+        });
+        assert!(
+            !buffer.text.get_untracked().contains("| 1 | 2 |"),
+            "the body is only replaced when the source view closes"
+        );
+
+        shortcut(&mut ui, "z");
+        assert_eq!(
+            focused_node(),
+            Some(source_id),
+            "Ctrl+Z during automatic source editing keeps the source editor focused"
+        );
+        assert_eq!(
+            editor_count(),
+            2,
+            "the source view stays mounted across undo"
+        );
+        type_text(&mut ui, "|");
+
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        type_text(&mut ui, "壊れ");
+        assert_eq!(
+            focused_node(),
+            Some(source_id),
+            "temporarily broken table syntax does not close the source view"
+        );
+        for _ in 0..2 {
+            press_named(&mut ui, NamedKey::Backspace, Modifiers::default());
+        }
+        press_named(&mut ui, NamedKey::Backspace, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            Some(source_id),
+            "restoring the table syntax keeps editing in place"
+        );
+
+        buffer.host.focus();
+        buffer.editor.select(0, 0);
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            Some(host),
+            "moving out leaves focus on the body line that was chosen"
+        );
+        assert_eq!(
+            buffer.text.get_untracked(),
+            "前\n| a | b |\n| - | - |\n| 1 | 2 |",
+            "leaving the table commits the source draft"
+        );
+        assert!(
+            buffer
+                .cells
+                .borrow()
+                .iter()
+                .all(|cell| cell.get().is_some()),
+            "the committed table renders its regular cell UI"
+        );
+        assert_eq!(buffer.cells.borrow().len(), 4, "two columns and two rows");
+        assert_eq!(editor_count(), 1, "the source editor is removed");
+        assert!(
+            find_text_node(&icons::SOURCE.ch.to_string()).is_none(),
+            "the table toolbar hides when focus leaves the table"
+        );
+        assert_eq!(
+            buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn folio_existing_and_other_tables_keep_their_table_ui() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let source = FakeSource::new(&[("p1", "One", table)]);
+        let state = FolioState::new(source, true);
+        let _ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        assert_eq!(
+            buffer.cells.borrow().len(),
+            4,
+            "a table from an opened page renders as the regular table UI"
+        );
+        assert!(
+            buffer
+                .cells
+                .borrow()
+                .iter()
+                .all(|cell| cell.get().is_some()),
+            "all existing table cells are live"
+        );
+        assert!(
+            with_doc(|document| {
+                document.nodes.iter().all(|(id, node)| {
+                    !matches!(node.kind, NodeKind::Editor(_)) || Some(id) == buffer.host.get()
+                })
+            }),
+            "opening an existing table mounts no source editor"
+        );
+
+        let body = format!("{table}\n作成\n");
+        let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let host = buffer.host.get().expect("editor host");
+        let source_editors = || {
+            with_doc(|document| {
+                document
+                    .nodes
+                    .iter()
+                    .filter_map(|(id, node)| match &node.kind {
+                        NodeKind::Editor(editor) if id != host => Some(editor.text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        buffer.host.focus();
+        buffer.editor.select(body.len(), body.len());
+        ui.update();
+        type_text(&mut ui, "| c | d |");
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        type_text(&mut ui, "| - | - |");
+        let sources = source_editors();
+        assert_eq!(
+            sources.len(),
+            1,
+            "only the newly established table enters source mode"
+        );
+        assert_eq!(sources[0].as_str(), "| c | d |\n| - | - |");
+        assert!(
+            find_edit_node("a").is_some() && find_edit_node("b").is_some(),
+            "the other table keeps its editable cell UI"
+        );
+        assert!(
+            buffer
+                .text
+                .get_untracked()
+                .starts_with(&format!("{body}| c | d |"))
+        );
+    }
+
+    #[test]
+    fn folio_manual_source_mode_stays_open_when_focus_leaves() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        let body = format!("before\n{table}after\n");
+        let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let cell = buffer.cells.borrow()[0].get().expect("header cell");
+        click_node(&mut ui, cell);
+        click_table_control(&mut ui, icons::SOURCE.ch);
+        ui.update();
+        assert!(
+            buffer
+                .cells
+                .borrow()
+                .iter()
+                .all(|reference| reference.get().is_none()),
+            "manual source mode replaces the table cells"
+        );
+
+        buffer.host.focus();
+        buffer.editor.select(0, 0);
+        ui.update();
+        assert_eq!(focused_node(), buffer.host.get());
+        assert!(
+            buffer
+                .cells
+                .borrow()
+                .iter()
+                .all(|reference| reference.get().is_none()),
+            "leaving focus does not close a manually opened source view"
+        );
+        let button = table_button(icons::SOURCE.ch);
+        with_doc(|document| {
+            assert_eq!(
+                document.nodes[button].computed.background, ACCENT_QUIET,
+                "the manual source toggle stays ON without table focus"
+            );
+        });
+        assert_eq!(buffer.text.get_untracked(), body);
+    }
+
+    #[test]
+    fn folio_source_arrows_leave_to_body_and_restore_table_ui_in_both_modes() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        for auto in [false, true] {
+            let mode = if auto { "auto" } else { "manual" };
+            for (label, key, before) in [
+                ("up", NamedKey::ArrowUp, true),
+                ("down", NamedKey::ArrowDown, false),
+                ("left", NamedKey::ArrowLeft, true),
+                ("right", NamedKey::ArrowRight, false),
+            ] {
+                let body = if auto {
+                    "before\n\nafter\n".to_owned()
+                } else {
+                    format!("before\n{table}after\n")
+                };
+                let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+                let state = FolioState::new(source, true);
+                let mut ui = mount(state.clone());
+                let buffer = buffer_of(&state, "p1");
+                let host = buffer.host.get().expect("editor host");
+                let source_id = if auto {
+                    let offset = body.find("\n\n").expect("blank line") + 1;
+                    establish_auto_source_table(&mut ui, &buffer, offset)
+                } else {
+                    open_manual_source_table(&mut ui, &buffer)
+                };
+                append_source_row(&mut ui, source_id, "| c | d |");
+                let text = source_editor_text(source_id);
+                assert!(
+                    text.contains("| c | d |"),
+                    "{mode} {label}: row appended to the source draft"
+                );
+                let caret = match key {
+                    NamedKey::ArrowUp => 2,
+                    NamedKey::ArrowDown | NamedKey::ArrowRight => text.len(),
+                    NamedKey::ArrowLeft => 0,
+                    _ => unreachable!(),
+                };
+                place_source_editor_caret(&mut ui, source_id, caret);
+                press_named(&mut ui, key, Modifiers::default());
+                assert_eq!(
+                    focused_node(),
+                    Some(host),
+                    "{mode} {label}: the body owns focus"
+                );
+                assert!(
+                    table_source_editor_node(&buffer).is_none(),
+                    "{mode} {label}: the source view closes"
+                );
+                assert!(
+                    table_cells_live(&buffer),
+                    "{mode} {label}: the table UI returns"
+                );
+                let committed = buffer.text.get_untracked();
+                assert!(
+                    committed.contains("| c | d |"),
+                    "{mode} {label}: the draft is committed: {committed}"
+                );
+                let expected = if before {
+                    committed.find("before").expect("before line") + "before".len()
+                } else {
+                    committed.find("after").expect("after line")
+                };
+                assert_eq!(
+                    buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+                    Some((expected, expected)),
+                    "{mode} {label}: the caret lands on the adjacent body line"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn folio_source_edges_insert_an_empty_body_line_in_both_modes() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |";
+        for auto in [false, true] {
+            let mode = if auto { "auto" } else { "manual" };
+            for (label, key) in [("up", NamedKey::ArrowUp), ("left", NamedKey::ArrowLeft)] {
+                let body = if auto { "" } else { table };
+                let source = FakeSource::new(&[("p1", "One", body)]);
+                let state = FolioState::new(source, true);
+                let mut ui = mount(state.clone());
+                let buffer = buffer_of(&state, "p1");
+                let host = buffer.host.get().expect("editor host");
+                let source_id = if auto {
+                    establish_auto_source_table(&mut ui, &buffer, 0)
+                } else {
+                    open_manual_source_table(&mut ui, &buffer)
+                };
+                append_source_row(&mut ui, source_id, "| c | d |");
+                let text = source_editor_text(source_id);
+                place_source_editor_caret(&mut ui, source_id, 0);
+                press_named(&mut ui, key, Modifiers::default());
+                assert_eq!(
+                    focused_node(),
+                    Some(host),
+                    "{mode} {label}: the body owns focus"
+                );
+                assert!(
+                    table_source_editor_node(&buffer).is_none(),
+                    "{mode} {label}: the source view closes"
+                );
+                assert!(
+                    table_cells_live(&buffer),
+                    "{mode} {label}: the table UI returns"
+                );
+                let expected = format!("\n{text}");
+                assert_eq!(
+                    buffer.text.get_untracked(),
+                    expected,
+                    "{mode} {label}: one empty line is inserted before a document-start table"
+                );
+                assert_eq!(
+                    buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+                    Some((0, 0)),
+                    "{mode} {label}: the caret is on the new leading line"
+                );
+            }
+            for (label, key) in [
+                ("down", NamedKey::ArrowDown),
+                ("right", NamedKey::ArrowRight),
+            ] {
+                let body = if auto {
+                    "before\n".to_owned()
+                } else {
+                    format!("before\n{table}")
+                };
+                let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+                let state = FolioState::new(source, true);
+                let mut ui = mount(state.clone());
+                let buffer = buffer_of(&state, "p1");
+                let host = buffer.host.get().expect("editor host");
+                let source_id = if auto {
+                    let offset = body.len();
+                    establish_auto_source_table(&mut ui, &buffer, offset)
+                } else {
+                    open_manual_source_table(&mut ui, &buffer)
+                };
+                append_source_row(&mut ui, source_id, "| c | d |");
+                let text = source_editor_text(source_id);
+                place_source_editor_caret(&mut ui, source_id, text.len());
+                press_named(&mut ui, key, Modifiers::default());
+                assert_eq!(
+                    focused_node(),
+                    Some(host),
+                    "{mode} {label}: the body owns focus"
+                );
+                assert!(
+                    table_source_editor_node(&buffer).is_none(),
+                    "{mode} {label}: the source view closes"
+                );
+                assert!(
+                    table_cells_live(&buffer),
+                    "{mode} {label}: the table UI returns"
+                );
+                let expected = format!("before\n{text}\n");
+                assert_eq!(
+                    buffer.text.get_untracked(),
+                    expected,
+                    "{mode} {label}: one empty line is inserted after a document-end table"
+                );
+                let end = expected.len();
+                assert_eq!(
+                    buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+                    Some((end, end)),
+                    "{mode} {label}: the caret is on the new trailing line"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn folio_source_down_at_eof_without_trailing_newline_escapes_without_prior_motion() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |";
+        for auto in [false, true] {
+            let mode = if auto { "auto" } else { "manual" };
+            let initial = if auto {
+                "before\n".to_owned()
+            } else {
+                format!("before\n{table}")
+            };
+            let before = format!("before\n{table}");
+            let source = FakeSource::new(&[("p1", "One", initial.as_str())]);
+            let state = FolioState::new(source, true);
+            let mut ui = mount(state.clone());
+            let buffer = buffer_of(&state, "p1");
+            let host = buffer.host.get().expect("editor host");
+            let source_id = if auto {
+                establish_auto_source_table_from_text(&mut ui, &buffer, initial.len(), table)
+            } else {
+                let source_id = open_manual_source_table(&mut ui, &buffer);
+                let len = source_editor_text(source_id).len();
+                set_source_editor_selection(&mut ui, source_id, len, len);
+                source_id
+            };
+            assert_eq!(
+                buffer.text.get_untracked(),
+                before,
+                "{mode}: the setup ends at the table without a newline"
+            );
+            assert_eq!(
+                source_editor_text(source_id),
+                table,
+                "{mode}: the source draft is unedited and has no trailing newline"
+            );
+            settle_redraw_frames(&mut ui);
+            assert_eq!(
+                focused_node(),
+                Some(source_id),
+                "{mode}: the source editor owns focus before the key"
+            );
+            assert!(
+                !ui.needs_redraw(),
+                "{mode}: the setup is settled before the key"
+            );
+
+            let requested =
+                press_named_through_redraw_loop(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+            assert!(
+                requested,
+                "{mode}: Down requests a frame without any mouse movement"
+            );
+            assert_eq!(
+                focused_node(),
+                Some(host),
+                "{mode}: the body owns focus after Down"
+            );
+            assert!(
+                table_source_editor_node(&buffer).is_none(),
+                "{mode}: the source view closes"
+            );
+            assert!(
+                table_cells_live(&buffer),
+                "{mode}: the table cell UI returns"
+            );
+            let expected = format!("{before}\n");
+            assert_eq!(
+                buffer.text.get_untracked(),
+                expected,
+                "{mode}: exactly one trailing newline is inserted"
+            );
+            let end = expected.len();
+            assert_eq!(
+                buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+                Some((end, end)),
+                "{mode}: the caret lands on the new trailing line"
+            );
+            settle_redraw_frames(&mut ui);
+            assert!(
+                !ui.needs_redraw(),
+                "{mode}: consuming the pending focus and caret scroll settles"
+            );
+        }
+    }
+
+    #[test]
+    fn folio_source_down_at_eof_with_one_trailing_newline_reuses_the_empty_last_line() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |";
+        let expected = format!("before\n{table}\n");
+        for auto in [false, true] {
+            let mode = if auto { "auto" } else { "manual" };
+            let initial = if auto {
+                "before\n\n".to_owned()
+            } else {
+                expected.clone()
+            };
+            let source = FakeSource::new(&[("p1", "One", initial.as_str())]);
+            let state = FolioState::new(source, true);
+            let mut ui = mount(state.clone());
+            let buffer = buffer_of(&state, "p1");
+            let host = buffer.host.get().expect("editor host");
+            let source_id = if auto {
+                establish_auto_source_table_from_text(&mut ui, &buffer, "before\n".len(), table)
+            } else {
+                let source_id = open_manual_source_table(&mut ui, &buffer);
+                let len = source_editor_text(source_id).len();
+                set_source_editor_selection(&mut ui, source_id, len, len);
+                source_id
+            };
+            assert_eq!(
+                buffer.text.get_untracked(),
+                expected,
+                "{mode}: the setup ends with one newline after the table"
+            );
+            assert_eq!(
+                source_editor_text(source_id),
+                table,
+                "{mode}: the source draft omits the hidden final newline"
+            );
+            settle_redraw_frames(&mut ui);
+            assert_eq!(
+                focused_node(),
+                Some(source_id),
+                "{mode}: the source editor owns focus before the key"
+            );
+            assert!(!ui.needs_redraw(), "{mode}: setup is settled");
+
+            let requested =
+                press_named_through_redraw_loop(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+            assert!(requested, "{mode}: Down requests a frame");
+            assert_eq!(
+                focused_node(),
+                Some(host),
+                "{mode}: the body owns focus after Down"
+            );
+            assert!(
+                table_source_editor_node(&buffer).is_none(),
+                "{mode}: the source view closes"
+            );
+            assert!(
+                table_cells_live(&buffer),
+                "{mode}: the table cell UI returns"
+            );
+            assert_eq!(
+                buffer.text.get_untracked(),
+                expected,
+                "{mode}: Down reuses the existing empty last line without adding a newline"
+            );
+            let end = expected.len();
+            assert_eq!(
+                buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+                Some((end, end)),
+                "{mode}: the caret lands on the existing empty last line"
+            );
+            settle_redraw_frames(&mut ui);
+            assert!(
+                !ui.needs_redraw(),
+                "{mode}: the escape settles without another frame"
+            );
+        }
+    }
+
+    #[test]
+    fn folio_source_down_escapes_only_from_the_last_visual_line_of_a_wrapped_row() {
+        let long = "長い列のテキスト".repeat(80);
+        let needle = "長い列のテキスト";
+        let table = format!("| H |\n| --- |\n| {long} |");
+        let body = format!("before\n{table}");
+        let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let host = buffer.host.get().expect("editor host");
+        let source_id = open_manual_source_table(&mut ui, &buffer);
+        let text = source_editor_text(source_id);
+        let line_start = text.rfind('\n').expect("data row") + 1;
+        let line_len = text.len() - line_start;
+        assert!(
+            text[line_start..].contains(needle),
+            "the last source row is the long row"
+        );
+
+        let point = source_editor_point_at(source_id, needle, 0);
+        click_point(&mut ui, point);
+        assert_eq!(focused_node(), Some(source_id));
+        assert_eq!(
+            source_editor_focus(source_id),
+            line_start,
+            "the click lands at the start of the wrapped data row"
+        );
+        let (start_y, end_y) =
+            source_editor_caret_and_end_y(source_id, needle, line_start, line_len);
+        assert!(
+            end_y > start_y,
+            "the data row wraps onto multiple visual lines: start={start_y} end={end_y}"
+        );
+
+        let mut stayed = 0usize;
+        let mut escaped = false;
+        for _ in 0..256 {
+            let (current_y, end_y) =
+                source_editor_caret_and_end_y(source_id, needle, line_start, line_len);
+            assert!(current_y <= end_y, "caret stays inside the wrapped row");
+            let on_last_visual_line = current_y == end_y;
+            press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+            if on_last_visual_line {
+                assert_eq!(
+                    focused_node(),
+                    Some(host),
+                    "Down on the final visual line leaves the source view"
+                );
+                assert!(
+                    table_source_editor_node(&buffer).is_none(),
+                    "the source editor is removed"
+                );
+                assert!(table_cells_live(&buffer), "the table cell UI returns");
+                let expected = format!("{body}\n");
+                assert_eq!(
+                    buffer.text.get_untracked(),
+                    expected,
+                    "Down on the final visual line inserts exactly one trailing newline"
+                );
+                let end = expected.len();
+                assert_eq!(
+                    buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+                    Some((end, end)),
+                    "the caret lands on the new trailing line"
+                );
+                escaped = true;
+                break;
+            }
+            assert_eq!(
+                focused_node(),
+                Some(source_id),
+                "Down on an intermediate visual line keeps source focus"
+            );
+            assert!(
+                table_source_editor_node(&buffer).is_some(),
+                "the source editor stays mounted on an intermediate visual line"
+            );
+            assert_eq!(
+                buffer.text.get_untracked(),
+                body,
+                "an intermediate visual line does not edit the body"
+            );
+            stayed += 1;
+        }
+        assert!(escaped, "the final visual line is reached");
+        assert!(
+            stayed >= 2,
+            "the wrapped row crossed multiple visual lines before escaping: stayed={stayed}"
+        );
+
+        let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let host = buffer.host.get().expect("editor host");
+        let source_id = open_manual_source_table(&mut ui, &buffer);
+        let text = source_editor_text(source_id);
+        let line_start = text.rfind('\n').expect("data row") + 1;
+        let point = source_editor_point_at(source_id, needle, 0);
+        click_point(&mut ui, point);
+        assert_eq!(
+            source_editor_focus(source_id),
+            line_start,
+            "the click lands on the wrapped data row"
+        );
+        press_named(
+            &mut ui,
+            NamedKey::End,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            source_editor_focus(source_id),
+            text.len(),
+            "Ctrl+End puts the caret at the end of the wrapped source"
+        );
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            Some(host),
+            "Down from the source end leaves the table"
+        );
+        assert!(
+            table_source_editor_node(&buffer).is_none(),
+            "the source editor is removed at the end"
+        );
+        let expected = format!("{body}\n");
+        assert_eq!(buffer.text.get_untracked(), expected);
+        let end = expected.len();
+        assert_eq!(
+            buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+            Some((end, end))
+        );
+    }
+
+    #[test]
+    fn folio_source_arrows_stay_inside_wrapped_lines_until_the_visual_edge() {
+        let long = "長い列のテキスト".repeat(30);
+        let table = format!("| {long} |\n| --- |\n| {long} |\n");
+        let body = format!("before\n{table}after\n");
+        let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let buffer = buffer_of(&state, "p1");
+        let source_id = open_manual_source_table(&mut ui, &buffer);
+        let text = source_editor_text(source_id);
+        let header_end = text.find('\n').expect("header line");
+        let header_mid = char_offset_near(&text[..header_end], 0.5);
+        let last_start = text.rfind('\n').expect("row line") + 1;
+        let last_mid = last_start + char_offset_near(&text[last_start..], 0.5);
+        let middle_line = header_end + 1;
+        for (label, offset, key) in [
+            ("up on a middle visual line", header_mid, NamedKey::ArrowUp),
+            (
+                "down on a middle visual line",
+                last_mid,
+                NamedKey::ArrowDown,
+            ),
+            ("left at a middle offset", header_mid, NamedKey::ArrowLeft),
+            ("right at a middle offset", header_mid, NamedKey::ArrowRight),
+            (
+                "up on a middle logical line",
+                middle_line,
+                NamedKey::ArrowUp,
+            ),
+            (
+                "down on a middle logical line",
+                middle_line,
+                NamedKey::ArrowDown,
+            ),
+        ] {
+            place_source_editor_caret(&mut ui, source_id, offset);
+            press_named(&mut ui, key, Modifiers::default());
+            assert_eq!(
+                focused_node(),
+                Some(source_id),
+                "{label}: the source editor keeps focus"
+            );
+            assert!(
+                table_source_editor_node(&buffer).is_some(),
+                "{label}: the source view stays mounted"
+            );
+            assert_eq!(
+                buffer.text.get_untracked(),
+                body,
+                "{label}: the body is untouched"
+            );
+            assert_eq!(
+                source_editor_text(source_id),
+                text,
+                "{label}: the source draft is untouched"
+            );
+        }
+        place_source_editor_caret(&mut ui, source_id, 0);
+        press_named(&mut ui, NamedKey::ArrowUp, Modifiers::default());
+        assert_eq!(
+            focused_node(),
+            buffer.host.get(),
+            "up from the first visual line still escapes"
+        );
+        assert_eq!(buffer.text.get_untracked(), body);
+        assert_eq!(
+            buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+            Some(("before".len(), "before".len())),
+            "the wrapped table still escapes to the previous line's end"
+        );
+    }
+
+    #[test]
+    fn folio_source_arrow_escape_respects_preedit_modifiers_and_selection() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        for auto in [false, true] {
+            let mode = if auto { "auto" } else { "manual" };
+            for key in [
+                NamedKey::ArrowUp,
+                NamedKey::ArrowDown,
+                NamedKey::ArrowLeft,
+                NamedKey::ArrowRight,
+            ] {
+                let body = if auto {
+                    "before\n\nafter\n".to_owned()
+                } else {
+                    format!("before\n{table}after\n")
+                };
+                let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+                let state = FolioState::new(source, true);
+                let mut ui = mount(state.clone());
+                let buffer = buffer_of(&state, "p1");
+                let source_id = if auto {
+                    let offset = body.find("\n\n").expect("blank line") + 1;
+                    establish_auto_source_table(&mut ui, &buffer, offset)
+                } else {
+                    open_manual_source_table(&mut ui, &buffer)
+                };
+                let body_before = buffer.text.get_untracked();
+                let draft = source_editor_text(source_id);
+                let len = draft.len();
+                let boundary = match key {
+                    NamedKey::ArrowUp | NamedKey::ArrowLeft => 0,
+                    _ => len,
+                };
+                let label = format!("{mode} {key:?}");
+
+                place_source_editor_caret(&mut ui, source_id, boundary);
+                ime_preedit(&mut ui, Some("にほ"));
+                press_named(&mut ui, key, Modifiers::default());
+                ime_preedit(&mut ui, None);
+                assert_eq!(
+                    focused_node(),
+                    Some(source_id),
+                    "{label}: preedit keeps the source editor focused"
+                );
+                assert!(
+                    table_source_editor_node(&buffer).is_some(),
+                    "{label}: preedit keeps the source view mounted"
+                );
+                assert_eq!(
+                    buffer.text.get_untracked(),
+                    body_before,
+                    "{label}: preedit does not commit the source"
+                );
+                assert_eq!(
+                    source_editor_text(source_id),
+                    draft,
+                    "{label}: preedit keeps the draft"
+                );
+
+                for modifiers in [
+                    Modifiers {
+                        shift: true,
+                        ..Modifiers::default()
+                    },
+                    Modifiers {
+                        ctrl: true,
+                        ..Modifiers::default()
+                    },
+                    Modifiers {
+                        alt: true,
+                        ..Modifiers::default()
+                    },
+                    Modifiers {
+                        logo: true,
+                        ..Modifiers::default()
+                    },
+                ] {
+                    place_source_editor_caret(&mut ui, source_id, boundary);
+                    press_named(&mut ui, key, modifiers);
+                    assert_eq!(
+                        focused_node(),
+                        Some(source_id),
+                        "{label}: {modifiers:?} keeps the source editor focused"
+                    );
+                    assert!(
+                        table_source_editor_node(&buffer).is_some(),
+                        "{label}: {modifiers:?} keeps the source view mounted"
+                    );
+                    assert_eq!(
+                        buffer.text.get_untracked(),
+                        body_before,
+                        "{label}: {modifiers:?} does not commit the source"
+                    );
+                    assert_eq!(
+                        source_editor_text(source_id),
+                        draft,
+                        "{label}: {modifiers:?} keeps the draft"
+                    );
+                }
+
+                let (anchor, focus) = if boundary == 0 {
+                    (2, 0)
+                } else {
+                    (len - 2, len)
+                };
+                set_source_editor_selection(&mut ui, source_id, anchor, focus);
+                press_named(&mut ui, key, Modifiers::default());
+                assert_eq!(
+                    focused_node(),
+                    Some(source_id),
+                    "{label}: a non-empty selection keeps the source editor focused"
+                );
+                assert!(
+                    table_source_editor_node(&buffer).is_some(),
+                    "{label}: a non-empty selection keeps the source view mounted"
+                );
+                assert_eq!(
+                    buffer.text.get_untracked(),
+                    body_before,
+                    "{label}: a non-empty selection does not commit the source"
+                );
+                assert_eq!(
+                    source_editor_text(source_id),
+                    draft,
+                    "{label}: a non-empty selection keeps the draft"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn folio_source_arrow_escape_after_broken_table_syntax_is_safe() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        for auto in [false, true] {
+            let mode = if auto { "auto" } else { "manual" };
+            for (label, key, before) in [
+                ("up", NamedKey::ArrowUp, true),
+                ("down", NamedKey::ArrowDown, false),
+            ] {
+                let body = if auto {
+                    "before\n\nafter\n".to_owned()
+                } else {
+                    format!("before\n{table}after\n")
+                };
+                let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+                let state = FolioState::new(source, true);
+                let mut ui = mount(state.clone());
+                let buffer = buffer_of(&state, "p1");
+                let host = buffer.host.get().expect("editor host");
+                if auto {
+                    let offset = body.find("\n\n").expect("blank line") + 1;
+                    establish_auto_source_table(&mut ui, &buffer, offset);
+                } else {
+                    open_manual_source_table(&mut ui, &buffer);
+                }
+                shortcut(&mut ui, "a");
+                type_text(&mut ui, "壊れたテキスト");
+                let source_id =
+                    table_source_editor_node(&buffer).expect("broken source stays mounted");
+                assert_eq!(
+                    focused_node(),
+                    Some(source_id),
+                    "{mode} {label}: the broken source owns focus"
+                );
+                assert_eq!(
+                    source_editor_text(source_id),
+                    "壊れたテキスト",
+                    "{mode} {label}: the draft is no longer a table"
+                );
+                let len = "壊れたテキスト".len();
+                let caret = if before { 0 } else { len };
+                place_source_editor_caret(&mut ui, source_id, caret);
+                press_named(&mut ui, key, Modifiers::default());
+                assert_eq!(
+                    focused_node(),
+                    Some(host),
+                    "{mode} {label}: the body owns focus after broken syntax"
+                );
+                assert!(
+                    table_source_editor_node(&buffer).is_none(),
+                    "{mode} {label}: the source view closes after broken syntax"
+                );
+                let expected = "before\n壊れたテキスト\nafter\n";
+                assert_eq!(
+                    buffer.text.get_untracked(),
+                    expected,
+                    "{mode} {label}: the broken text commits without an extra blank line"
+                );
+                let expected_caret = if before {
+                    "before".len()
+                } else {
+                    expected.find("after").expect("after line")
+                };
+                assert_eq!(
+                    buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+                    Some((expected_caret, expected_caret)),
+                    "{mode} {label}: the caret lands safely in the body"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn folio_source_arrow_escape_requests_redraw_and_keeps_focus() {
+        let table = "| A | B |\n| --- | --- |\n| a | b |\n";
+        for auto in [false, true] {
+            let mode = if auto { "auto" } else { "manual" };
+            let body = if auto {
+                "before\n\nafter\n".to_owned()
+            } else {
+                format!("before\n{table}after\n")
+            };
+            let source = FakeSource::new(&[("p1", "One", body.as_str())]);
+            let state = FolioState::new(source, true);
+            let mut ui = mount(state.clone());
+            let buffer = buffer_of(&state, "p1");
+            let host = buffer.host.get().expect("editor host");
+            let source_id = if auto {
+                let offset = body.find("\n\n").expect("blank line") + 1;
+                establish_auto_source_table(&mut ui, &buffer, offset)
+            } else {
+                open_manual_source_table(&mut ui, &buffer)
+            };
+            let len = source_editor_text(source_id).len();
+            place_source_editor_caret(&mut ui, source_id, len);
+            settle_redraw_frames(&mut ui);
+            assert!(!ui.needs_redraw(), "{mode}: setup is settled");
+            let requested =
+                press_named_through_redraw_loop(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+            assert!(requested, "{mode}: the escape requests a frame");
+            assert_eq!(
+                focused_node(),
+                Some(host),
+                "{mode}: the body focus lands in that frame"
+            );
+            assert!(
+                table_source_editor_node(&buffer).is_none(),
+                "{mode}: the source editor is removed"
+            );
+            let committed = buffer.text.get_untracked();
+            let after = committed.find("after").expect("after line");
+            assert_eq!(
+                buffer.editor.with(|edit| (edit.anchor, edit.focus)),
+                Some((after, after)),
+                "{mode}: the caret lands on the line after the table"
+            );
+            settle_redraw_frames(&mut ui);
+            assert!(
+                !ui.needs_redraw(),
+                "{mode}: consuming the pending focus settles without another redraw"
+            );
+        }
     }
 
     #[test]
