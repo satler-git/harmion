@@ -728,37 +728,15 @@ impl NodeAdapter {
         Ok(saved)
     }
 
-    /// Search through the node's standard Search API. Title, aliases, tags and
-    /// snippet metadata are searched before the body, matching the Wiki RPC
+    /// Search through the node's standard Search API. Title, aliases, snippet
+    /// name and metadata are searched before the body, matching the Wiki RPC
     /// summary fields that callers render.
     pub fn search(&mut self, query: &str) -> RpcResult<Vec<String>> {
         let text = query.trim();
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let fields = [
-            SearchField::Attribute {
-                namespace: "wiki".to_owned(),
-                key: "title".to_owned(),
-            },
-            SearchField::Attribute {
-                namespace: "wiki".to_owned(),
-                key: "aliases".to_owned(),
-            },
-            SearchField::Attribute {
-                namespace: "wiki".to_owned(),
-                key: "tags".to_owned(),
-            },
-            SearchField::Attribute {
-                namespace: "wiki".to_owned(),
-                key: "format".to_owned(),
-            },
-            SearchField::Attribute {
-                namespace: "wiki".to_owned(),
-                key: "language".to_owned(),
-            },
-            SearchField::Body,
-        ];
+        let fields = search_fields();
         let runtime = self.runtime.clone();
         let text = text.to_owned();
         let condition = Condition::Kind("wiki".to_owned());
@@ -889,6 +867,35 @@ impl NodeAdapter {
         .map_err(|error| RpcError::new(500, format!("cannot rebuild the node client: {error}")))?;
         Ok(())
     }
+}
+
+/// The Folio search field order is part of the ranking contract. It follows
+/// `docs/apps/folio/requirements.md` and the Android client: title, aliases,
+/// snippet name, format, language, then body. Legacy `wiki.tags` is not used.
+fn search_fields() -> Vec<SearchField> {
+    vec![
+        SearchField::Attribute {
+            namespace: "wiki".to_owned(),
+            key: "title".to_owned(),
+        },
+        SearchField::Attribute {
+            namespace: "wiki".to_owned(),
+            key: "aliases".to_owned(),
+        },
+        SearchField::Attribute {
+            namespace: "wiki".to_owned(),
+            key: "name".to_owned(),
+        },
+        SearchField::Attribute {
+            namespace: "wiki".to_owned(),
+            key: "format".to_owned(),
+        },
+        SearchField::Attribute {
+            namespace: "wiki".to_owned(),
+            key: "language".to_owned(),
+        },
+        SearchField::Body,
+    ]
 }
 
 fn create_fields(content: &Content) -> RpcResult<BTreeMap<Field, Value>> {
@@ -2690,5 +2697,28 @@ mod contract_tests {
         assert_eq!(validation.code, 502);
         assert_eq!(data["type"], "node_validation_failed");
         assert_eq!(data["retryable"], false);
+    }
+
+    #[test]
+    fn search_fields_match_the_folio_contract() {
+        let fields = search_fields();
+        let keys: Vec<_> = fields
+            .iter()
+            .map(|field| match field {
+                SearchField::Attribute { namespace, key } => format!("{namespace}.{key}"),
+                SearchField::Body => "body".to_owned(),
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "wiki.title",
+                "wiki.aliases",
+                "wiki.name",
+                "wiki.format",
+                "wiki.language",
+                "body",
+            ]
+        );
     }
 }
