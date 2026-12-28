@@ -164,6 +164,7 @@ impl WriteReceipt {
 struct Window {
     bodies: VecDeque<String>,
     versions: VecDeque<String>,
+    body_versions: VecDeque<String>,
 }
 
 type WriteKey = (String, String);
@@ -177,6 +178,7 @@ pub(crate) struct WriteLog {
     windows: BTreeMap<WriteKey, Window>,
     body_order: VecDeque<(WriteKey, String)>,
     version_order: VecDeque<(WriteKey, String)>,
+    body_version_order: VecDeque<(WriteKey, String)>,
 }
 
 impl WriteLog {
@@ -192,6 +194,14 @@ impl WriteLog {
         }
         let key = (connection.to_owned(), id.to_owned());
         self.insert_version(key, version.to_owned());
+    }
+
+    pub(crate) fn record_body_version(&mut self, connection: &str, id: &str, version: &str) {
+        if version.is_empty() {
+            return;
+        }
+        let key = (connection.to_owned(), id.to_owned());
+        self.insert_body_version(key, version.to_owned());
     }
 
     pub(crate) fn is_own_body(&self, connection: &str, id: &str, body: &str) -> bool {
@@ -212,10 +222,35 @@ impl WriteLog {
         let Some(window) = self.windows.get(&key) else {
             return false;
         };
-        (!update_id.is_empty() && window.versions.contains(&update_id.to_owned()))
-            || body_update_id.is_some_and(|version| {
-                !version.is_empty() && window.versions.contains(&version.to_owned())
-            })
+        if !update_id.is_empty() {
+            return window.versions.contains(&update_id.to_owned());
+        }
+        body_update_id.is_some_and(|version| {
+            !version.is_empty()
+                && (window.versions.contains(&version.to_owned())
+                    || window.body_versions.contains(&version.to_owned()))
+        })
+    }
+
+    /// Whether a Content change is this GUI's own write. A newer server
+    /// payload has a real `update_id`, and only that version identifies the
+    /// whole change: a title-only write keeps the old `body_update_id`, so
+    /// matching that (or the unchanged body) would mistake another writer's
+    /// title change for our own echo. The body forms are legacy fallbacks for
+    /// payloads without an `update_id`.
+    pub(crate) fn is_own_content(
+        &self,
+        connection: &str,
+        id: &str,
+        update_id: &str,
+        body_update_id: Option<&str>,
+        body: &str,
+    ) -> bool {
+        if !update_id.is_empty() {
+            return self.is_own_version(connection, id, update_id, None);
+        }
+        self.is_own_version(connection, id, "", body_update_id)
+            || self.is_own_body(connection, id, body)
     }
 
     fn insert_body(&mut self, key: WriteKey, value: String) {
@@ -260,9 +295,35 @@ impl WriteLog {
         self.prune_empty();
     }
 
+    fn insert_body_version(&mut self, key: WriteKey, value: String) {
+        let entry = (key.clone(), value.clone());
+        self.body_version_order
+            .retain(|existing| existing != &entry);
+        self.body_version_order.push_back(entry);
+        let window = self.windows.entry(key).or_default();
+        window.body_versions.retain(|existing| existing != &value);
+        window.body_versions.push_back(value);
+        while window.body_versions.len() > PER_PAGE {
+            window.body_versions.pop_front();
+        }
+        while self.body_version_order.len() > MAX_VERSIONS {
+            if let Some((old_key, old_value)) = self.body_version_order.pop_front()
+                && let Some(old_window) = self.windows.get_mut(&old_key)
+            {
+                old_window
+                    .body_versions
+                    .retain(|existing| existing != &old_value);
+            }
+        }
+        self.prune_empty();
+    }
+
     fn prune_empty(&mut self) {
-        self.windows
-            .retain(|_, window| !window.bodies.is_empty() || !window.versions.is_empty());
+        self.windows.retain(|_, window| {
+            !window.bodies.is_empty()
+                || !window.versions.is_empty()
+                || !window.body_versions.is_empty()
+        });
     }
 }
 
@@ -325,6 +386,26 @@ mod tests {
         assert!(log.is_own_version("server-a", "p1", "v1", None));
         assert!(!log.is_own_body("node-b", "p1", "body\n"));
         assert!(!log.is_own_version("server-a", "p2", "v1", None));
+    }
+
+    #[test]
+    fn a_body_version_does_not_make_a_foreign_update_id_an_own_echo() {
+        let mut log = WriteLog::default();
+        log.record_body("server-a", "p1", "body\n");
+        log.record_version("server-a", "p1", "u-body");
+        log.record_body_version("server-a", "p1", "b-body");
+        assert!(log.is_own_content("server-a", "p1", "u-body", Some("b-body"), "body\n"));
+        assert!(
+            !log.is_own_content("server-a", "p1", "u-foreign", Some("b-body"), "body\n"),
+            "a title-only foreign change keeps our body update id but has a new update id"
+        );
+
+        // Legacy payloads without an update id may still identify themselves
+        // through the body update id or the body they carry.
+        assert!(log.is_own_content("server-a", "p1", "", Some("b-body"), "changed"));
+        assert!(log.is_own_content("server-a", "p1", "", Some("u-body"), "changed"));
+        assert!(log.is_own_content("server-a", "p1", "", None, "body\n"));
+        assert!(!log.is_own_content("server-a", "p1", "", Some("b-foreign"), "changed"));
     }
 
     #[test]

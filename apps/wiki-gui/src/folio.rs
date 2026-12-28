@@ -2349,17 +2349,7 @@ impl FolioState {
             info,
             ..
         } = workspace;
-        let identity = self.source.identity();
-        let own = {
-            let log = self.write_log.borrow();
-            log.is_own_body(&identity, id, &page.body)
-                || log.is_own_version(
-                    &identity,
-                    id,
-                    &page.update_id,
-                    page.body_update_id.as_deref(),
-                )
-        };
+        let own = self.is_own_saved_content(id, &page);
         *buffer.basis.borrow_mut() = WriteBasis {
             edit_token: page.edit_token.clone(),
             update_id: page.update_id.clone(),
@@ -3149,14 +3139,47 @@ impl FolioState {
         let Some(content) = &change.content else {
             return false;
         };
+        self.is_own_saved_content(&change.id, content)
+    }
+
+    /// Whether a server Content is one of this GUI's own committed writes.
+    /// A node subscription view has no whole-change `update_id`; its body
+    /// version and body can still match ours after another writer changes the
+    /// title or attributes, so the fallback also checks the local committed
+    /// metadata before the write log can call it an own echo.
+    fn is_own_saved_content(&self, id: &str, content: &Content) -> bool {
+        if content.update_id.is_empty()
+            && !self.buffer(id).is_none_or(|buffer| {
+                content.title == *buffer.saved_title.borrow()
+                    && content.content_type == *buffer.saved_kind.borrow()
+                    && content.attributes == buffer.info.get_untracked().attributes
+            })
+        {
+            return false;
+        }
         let identity = self.source.identity();
         let log = self.write_log.borrow();
-        log.is_own_version(
+        log.is_own_content(
             &identity,
-            &change.id,
+            id,
             &content.update_id,
             content.body_update_id.as_deref(),
-        ) || log.is_own_body(&identity, &change.id, &content.body)
+            &content.body,
+        )
+    }
+
+    /// If an own echo still carries a newer server revision than the local
+    /// receipt (for example an older server without echo suppression), keep
+    /// the revision so the next revision-checked write does not fail stale.
+    fn keep_revision_from_own_echo(&self, id: &str, content: Option<&Content>) {
+        let Some(content) = content else {
+            return;
+        };
+        if let Some(buffer) = self.buffer(id)
+            && content.rev > buffer.rev.get()
+        {
+            buffer.rev.set(content.rev);
+        }
     }
 
     fn handle_subscription_changes(
@@ -3265,6 +3288,7 @@ impl FolioState {
             if own_ids.contains(&change.id) {
                 // Our receipt already applied this version. Skip it rather
                 // than moving a basis or body back to an older save.
+                self.keep_revision_from_own_echo(&change.id, change.content.as_ref());
                 self.set_subscription_position(&change.id, sequence);
                 continue;
             }
@@ -3656,6 +3680,7 @@ impl FolioState {
         if self.own_subscription_change(&deferred.change) && deferred.sequence > position {
             // An own echo whose sequence is not the receipt sequence has no
             // causal ordering to apply safely. Keep the newer local state.
+            self.keep_revision_from_own_echo(&id, deferred.change.content.as_ref());
             self.set_subscription_position(&id, deferred.sequence);
             return;
         }
@@ -3846,6 +3871,9 @@ impl FolioState {
                 let mut log = self.write_log.borrow_mut();
                 log.record_body(&identity, id, &stored);
                 log.record_version(&identity, id, &operation.update_id);
+                if let Some(body_update_id) = &operation.body_update_id {
+                    log.record_body_version(&identity, id, body_update_id);
+                }
             }
             self.finish_write(plan);
             let Some(buffer) = self.buffer(id) else {
@@ -7843,7 +7871,7 @@ impl FolioState {
                     log.record_body(&identity, id, &content.body);
                     log.record_version(&identity, id, &content.update_id);
                     if let Some(body_update_id) = &content.body_update_id {
-                        log.record_version(&identity, id, body_update_id);
+                        log.record_body_version(&identity, id, body_update_id);
                     }
                 }
                 // update_meta bumps the revision even though the body is unchanged.
@@ -20797,6 +20825,185 @@ mod tests {
         );
         assert!(buffer.dirty.get());
         assert_eq!(*buffer.saved_title.borrow(), "New");
+    }
+
+    #[test]
+    fn a_foreign_title_only_change_is_not_an_own_echo_and_the_next_title_update_succeeds() {
+        let source = FakeSource::new(&[("p1", "Old", "old body")]);
+        let subscription = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, subscription.clone());
+        let mut ui = mount(state.clone());
+        push_started(&subscription, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let buffer = buffer_of(&state, "p1");
+
+        edit_buffer(&state, "p1", "saved body");
+        state.save_document("p1");
+        assert_eq!(buffer.saved_body.borrow().as_str(), "saved body");
+        let saved = fake_content(&source, "p1");
+        let own_body_update_id = saved.body_update_id.clone().expect("own body version");
+
+        // Another writer changes only the title. The server rotates update_id
+        // but keeps the body version this client wrote.
+        let mut foreign = saved;
+        foreign.title = "Remote".to_owned();
+        foreign.rev += 1;
+        foreign.update_id = "foreign-title:u".to_owned();
+        foreign.edit_token = "foreign-title:t".to_owned();
+        foreign.body_update_id = Some(own_body_update_id);
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            workspaces.get_mut("p1").expect("p1 workspace").page = foreign.clone();
+        }
+        let foreign_summary = Summary::from(&foreign);
+        push_changes(
+            &subscription,
+            2,
+            vec![sub_change(&foreign)],
+            vec![foreign_summary],
+        );
+        state.pump_subscription_events();
+        ui.update();
+
+        assert_eq!(
+            buffer.saved_title.borrow().as_str(),
+            "Remote",
+            "the foreign title change is applied instead of being mistaken for an own echo"
+        );
+        assert_eq!(buffer.rev.get(), foreign.rev);
+        assert_eq!(buffer.title_draft.get_untracked(), "Remote");
+        assert_eq!(state.tabs.get_untracked()[0].title, "Remote");
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "p1" && summary.title == "Remote"),
+            "the summary reflects the foreign title"
+        );
+
+        submit_title(&mut ui, &state, "p1", "Mine");
+        ui.update();
+        assert!(
+            buffer.conflict.get_untracked().is_none(),
+            "the next title update uses the reflected revision and does not self-conflict"
+        );
+        assert_eq!(buffer.saved_title.borrow().as_str(), "Mine");
+        assert_eq!(
+            source.title_updates.borrow().as_slice(),
+            &[("p1".to_owned(), foreign.rev, "Mine".to_owned())],
+            "the title update is sent at the foreign revision"
+        );
+
+        // Our own title echo still matches by update_id and is skipped even
+        // while a body draft is dirty.
+        let own_title = fake_content(&source, "p1");
+        let title_rev = buffer.rev.get();
+        buffer.text.set("draft after title".to_owned());
+        state.on_buffer_change("p1", "draft after title");
+        let own_summary = Summary::from(&own_title);
+        push_changes(
+            &subscription,
+            3,
+            vec![sub_change(&own_title)],
+            vec![own_summary],
+        );
+        state.pump_subscription_events();
+        ui.update();
+        assert!(
+            buffer.conflict.get_untracked().is_none(),
+            "the own title echo is recognized and skipped"
+        );
+        assert_eq!(buffer.saved_title.borrow().as_str(), "Mine");
+        assert_eq!(buffer.rev.get(), title_rev);
+        assert_eq!(buffer.saved_body.borrow().as_str(), "saved body");
+        assert!(buffer.dirty.get(), "the local body draft stays dirty");
+    }
+
+    #[test]
+    fn a_node_title_change_with_empty_update_id_is_not_an_own_echo() {
+        let source = FakeSource::new(&[("p1", "Old", "old body")]);
+        let subscription = ManualSubscriptionRunner::new();
+        let state =
+            FolioState::new_with_subscription_runner(source.clone(), true, subscription.clone());
+        let mut ui = mount(state.clone());
+        push_started(&subscription, "sub", "c1", false, 1);
+        state.pump_subscription_events();
+        let buffer = buffer_of(&state, "p1");
+
+        edit_buffer(&state, "p1", "saved body");
+        state.save_document("p1");
+        let saved = fake_content(&source, "p1");
+        let own_body_update_id = saved.body_update_id.clone().expect("own body version");
+
+        // The node subscription view carries no whole-change update_id. Its
+        // body version is still ours, but the title changed on another
+        // writer, so this must not be treated as an own echo.
+        let mut foreign = saved;
+        foreign.title = "Remote".to_owned();
+        foreign.rev += 1;
+        foreign.update_id.clear();
+        foreign.edit_token = "foreign-title:empty-update-id".to_owned();
+        foreign.body_update_id = Some(own_body_update_id.clone());
+        {
+            let mut workspaces = source.workspaces.borrow_mut();
+            workspaces.get_mut("p1").expect("p1 workspace").page = foreign.clone();
+        }
+        let foreign_summary = Summary::from(&foreign);
+        push_changes(
+            &subscription,
+            2,
+            vec![sub_change(&foreign)],
+            vec![foreign_summary],
+        );
+        state.pump_subscription_events();
+        ui.update();
+        assert_eq!(buffer.saved_title.borrow().as_str(), "Remote");
+        assert_eq!(buffer.rev.get(), foreign.rev);
+        assert_eq!(buffer.title_draft.get_untracked(), "Remote");
+        assert_eq!(state.tabs.get_untracked()[0].title, "Remote");
+        assert!(
+            state
+                .summaries
+                .get_untracked()
+                .iter()
+                .any(|summary| summary.id == "p1" && summary.title == "Remote")
+        );
+
+        submit_title(&mut ui, &state, "p1", "Mine");
+        ui.update();
+        assert!(
+            buffer.conflict.get_untracked().is_none(),
+            "the next title update uses the revision adopted from the node echo"
+        );
+        assert_eq!(buffer.saved_title.borrow().as_str(), "Mine");
+        assert_eq!(
+            source.title_updates.borrow().as_slice(),
+            &[("p1".to_owned(), foreign.rev, "Mine".to_owned())]
+        );
+
+        // The same empty-update_id shape is still recognised as our own echo
+        // when the local title and attributes match and the body version is
+        // the one this GUI saved.
+        let mut own_echo = fake_content(&source, "p1");
+        own_echo.update_id.clear();
+        own_echo.body_update_id = Some(own_body_update_id);
+        let title_rev = buffer.rev.get();
+        buffer.text.set("draft after title".to_owned());
+        state.on_buffer_change("p1", "draft after title");
+        push_changes(
+            &subscription,
+            3,
+            vec![sub_change(&own_echo)],
+            vec![Summary::from(&own_echo)],
+        );
+        state.pump_subscription_events();
+        ui.update();
+        assert!(buffer.conflict.get_untracked().is_none());
+        assert_eq!(buffer.saved_title.borrow().as_str(), "Mine");
+        assert_eq!(buffer.rev.get(), title_rev);
+        assert!(buffer.dirty.get());
     }
 
     #[test]
