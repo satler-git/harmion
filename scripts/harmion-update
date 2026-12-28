@@ -205,7 +205,7 @@ if ((dry_run == 0)); then
     # Prefer the globally installed output monitors; rom and nom wrap
     # nix build and render the build tree instead of raw logs.
     if command -v rom >/dev/null 2>&1; then
-        rom build "$flake_ref#default" --out-link "$tmp"
+        rom build "$flake_ref#default" -- --out-link "$tmp"
     elif command -v nom >/dev/null 2>&1; then
         nom build "$flake_ref#default" --out-link "$tmp"
     else
