@@ -202,7 +202,15 @@ if ((dry_run == 0)); then
     tmp="$profiles/.tmp-$tag"
     rm -f "$tmp"
     log "building $flake_ref#default"
-    nix build "$flake_ref#default" --out-link "$tmp" --print-build-logs
+    # Prefer the globally installed output monitors; rom and nom wrap
+    # nix build and render the build tree instead of raw logs.
+    if command -v rom >/dev/null 2>&1; then
+        rom build "$flake_ref#default" --out-link "$tmp"
+    elif command -v nom >/dev/null 2>&1; then
+        nom build "$flake_ref#default" --out-link "$tmp"
+    else
+        nix build "$flake_ref#default" --out-link "$tmp" --print-build-logs
+    fi
     store_path="$(readlink -f "$tmp")"
     [ -d "$store_path" ] || die "build did not produce a store path"
     rm -f "$profile"
