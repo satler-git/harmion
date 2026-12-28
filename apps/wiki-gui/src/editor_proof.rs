@@ -3851,6 +3851,11 @@ pub(crate) trait EmbedResolver {
         false
     }
 
+    /// The known page titles/aliases for styling links in read-only previews.
+    fn titles(&self) -> TitleSet {
+        title_set(std::iter::empty())
+    }
+
     /// The editing view of a depth 1–2 target, or `None` for a read-only
     /// preview. `path` identifies this occurrence, so each embed in the
     /// document gets its own view handles over the shared buffer.
@@ -4098,6 +4103,10 @@ impl EmbedResolver for SeenResolver {
 
     fn edit(&self, _embed: &EmbedRef, _id: &str, _depth: usize, _path: &str) -> Option<EmbedEdit> {
         None
+    }
+
+    fn titles(&self) -> TitleSet {
+        self.inner.titles()
     }
 
     fn rerun(&self, embed: &EmbedRef) {
@@ -4549,7 +4558,9 @@ fn embed_cap(
         .flex_row()
         .items_center()
         .gap(8.0_f32)
-        .min_w(0.0_f32);
+        .min_w(0.0_f32)
+        .focusable()
+        .on_pointer_down(claim_pointer);
     if !title.is_empty() && !is_snippet {
         left = left.child(
             text(title.clone())
@@ -4557,7 +4568,8 @@ fn embed_cap(
                 .text_size(TYPE_EMBED_TITLE)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(title_color)
-                .max_w(480.0_f32),
+                .max_w(480.0_f32)
+                .select_text(),
         );
     }
     if !label.is_empty() {
@@ -4649,7 +4661,7 @@ fn embed_cap(
         let menu_unlink = unlink.clone();
         dyn_view(move || {
             if !menu_handle.is_open() {
-                return div().into_view();
+                return div().absolute().into_view();
             }
             let mut items = breakout_popup_right(
                 div()
@@ -5460,7 +5472,10 @@ fn collection_body_view(
                 .text_color(TEXT_FAINT),
         );
     }
-    column.into_view()
+    column
+        .focusable()
+        .on_pointer_down(claim_pointer)
+        .into_view()
 }
 
 fn collection_unreadable_view(item: &CollectionItem, sans: &str) -> View {
@@ -5492,20 +5507,14 @@ fn collection_unreadable_view(item: &CollectionItem, sans: &str) -> View {
         .into_view()
 }
 
-fn page_embed_cap(
-    content: &EmbedContent,
-    collapsed: Signal<bool>,
-    menu: Signal<bool>,
-    resolver: Rc<dyn EmbedResolver>,
-    unlink: Option<EmbedUnlink>,
+fn page_embed_cap_left(
+    title: &str,
+    sans: &str,
     read_only: bool,
+    collapsed: Signal<bool>,
+    menu_handle: MenuHandle,
 ) -> Div {
-    let sans = crate::fonts().0.clone();
-    let title = content.title.clone();
-    let id = content.id.clone();
-    let kind = content.kind.clone();
-    let menu_handle = MenuHandle::new(menu, resolver.clone());
-    let toggle_menu = menu_handle.clone();
+    let toggle_menu = menu_handle;
     let toggle = div()
         .size(HIT_TARGET)
         .flex_none()
@@ -5540,18 +5549,44 @@ fn page_embed_cap(
         .items_center()
         .gap(EMBED_TITLE_GAP)
         .min_w(0.0_f32)
+        .focusable()
+        .on_pointer_down(claim_pointer)
         .child(toggle);
     if !title.is_empty() {
         left = left.child(
-            text(title.clone())
-                .font_family(sans.as_str())
+            text(title.to_owned())
+                .font_family(sans)
                 .text_size(TYPE_EMBED_TITLE)
                 .line_height(LineHeight::Relative(LINE_TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if read_only { TEXT_MUTED } else { TEXT })
-                .max_w(480.0_f32),
+                .max_w(480.0_f32)
+                .select_text(),
         );
     }
+    left
+}
+
+fn page_embed_cap(
+    content: &EmbedContent,
+    collapsed: Signal<bool>,
+    menu: Signal<bool>,
+    resolver: Rc<dyn EmbedResolver>,
+    unlink: Option<EmbedUnlink>,
+    read_only: bool,
+) -> Div {
+    let sans = crate::fonts().0.clone();
+    let title = content.title.clone();
+    let id = content.id.clone();
+    let kind = content.kind.clone();
+    let menu_handle = MenuHandle::new(menu, resolver.clone());
+    let left = page_embed_cap_left(
+        title.as_str(),
+        sans.as_str(),
+        read_only,
+        collapsed,
+        menu_handle.clone(),
+    );
     let mut actions = div()
         .flex()
         .flex_row()
@@ -5613,7 +5648,7 @@ fn page_embed_cap(
         let menu_unlink = unlink.clone();
         dyn_view(move || {
             if read_only || !menu_handle.is_open() {
-                return div().into_view();
+                return div().absolute().into_view();
             }
             let mut items = div()
                 .absolute()
@@ -5760,6 +5795,10 @@ fn page_embed_body_view(
             .flex_col()
             .pt(EMBED_BODY_PAD_TOP)
             .pb(EMBED_BODY_PAD_BOTTOM)
+            .on_pointer_down(embed_editor_bottom_padding_handler(
+                editor,
+                EMBED_BODY_PAD_BOTTOM,
+            ))
             .child(editor_widget)
             .child(conflict_view)
             .child(error_view)
@@ -5769,6 +5808,7 @@ fn page_embed_body_view(
         return div().into_view();
     }
     let body = content.body.clone();
+    let titles = resolver.titles();
     let document = parse_document(&body).ok();
     let lines: Vec<String> = body.lines().map(str::to_owned).collect();
     let mut block_at: Vec<Option<usize>> = vec![None; lines.len()];
@@ -5824,18 +5864,104 @@ fn page_embed_body_view(
                 continue;
             }
         }
-        column = column.child(
-            text(lines[line].clone())
-                .font_family(sans.as_str())
-                .text_size(TYPE_EMBED_BODY)
-                .line_height(LineHeight::Relative(LINE_EMBED_BODY))
-                .text_color(TEXT_MUTED)
-                .select_text(),
-        );
+        column = column.child(embed_body_inline_view(&lines[line], &titles));
         line += 1;
     }
-    column.into_view()
+    column
+        .focusable()
+        .on_pointer_down(claim_pointer)
+        .into_view()
 }
+
+#[allow(clippy::too_many_arguments)]
+fn embed_body_inline_view(line: &str, titles: &TitleSet) -> View {
+    let sans = crate::fonts().0.clone();
+    let title_guard = titles.borrow();
+    let mut runs: Vec<Run> = Vec::new();
+    for piece in inline_spans(line) {
+        if matches!(piece.kind, InlineKind::Marker | InlineKind::Hidden) {
+            continue;
+        }
+        let slice = &line[piece.start..piece.end];
+        if slice.is_empty() {
+            continue;
+        }
+        let mut style = Style::default();
+        match piece.kind {
+            InlineKind::Code => {
+                style = style
+                    .bg(INLINE_CODE_BG)
+                    .text_color(INLINE_CODE_TEXT)
+                    .text_size(TYPE_INLINE_CODE)
+                    .px(1.5_f32);
+            }
+            InlineKind::Link => {
+                let missing = piece
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| link_is_missing(target, &title_guard));
+                style = if missing {
+                    style.text_color(MISSING_BODY).underline()
+                } else {
+                    style.text_color(ACCENT)
+                };
+            }
+            InlineKind::WebLink => {
+                style = style.text_color(ACCENT);
+            }
+            _ => {}
+        }
+        if piece.bold {
+            style = style.font_weight(FontWeight::BOLD);
+        }
+        if piece.italic {
+            style = style.italic();
+        }
+        if piece.strike {
+            style.strikethrough = Some(true);
+        }
+        runs.push(span(slice.to_owned()).shared_style(Rc::new(style)).into());
+    }
+    if runs.is_empty() {
+        return text(line.to_owned())
+            .font_family(sans.as_str())
+            .text_size(TYPE_EMBED_BODY)
+            .line_height(LineHeight::Relative(LINE_EMBED_BODY))
+            .text_color(TEXT_MUTED)
+            .select_text()
+            .into_view();
+    }
+    rich_text(runs)
+        .font_family(sans.as_str())
+        .text_size(TYPE_EMBED_BODY)
+        .line_height(LineHeight::Relative(LINE_EMBED_BODY))
+        .text_color(TEXT_MUTED)
+        .select_text()
+        .into_view()
+}
+
+fn embed_editor_bottom_padding_handler(
+    editor: EditorRef,
+    height: f32,
+) -> impl Fn(&PointerEvent) + 'static {
+    move |event| {
+        if event.button != Some(PointerButton::Primary) {
+            return;
+        }
+        let bottom = window_scale().px(height);
+        if event.local.y < (event.rect.height - bottom) as f32 {
+            return;
+        }
+        event.prevent_default();
+        event.stop_propagation();
+        event.prevent_drag();
+        let end = editor.with(|data| data.text.len()).unwrap_or(0);
+        editor.select(end, end);
+        editor.focus();
+    }
+}
+
+fn claim_pointer(_: &PointerEvent) {}
 
 #[allow(clippy::too_many_arguments)]
 fn embed_body_view(
@@ -5939,7 +6065,8 @@ fn embed_body_view(
             .bg(CODE_BG)
             .rounded_b(BLOCK_RADIUS)
             .pt(8.0_f32)
-            .pb(12.0_f32);
+            .pb(12.0_f32)
+            .on_pointer_down(embed_editor_bottom_padding_handler(editor, 12.0_f32));
         if !is_snippet {
             frame = frame.border_b(1.0_f32).border_color(HAIRLINE_STRONG);
         }
@@ -6075,7 +6202,10 @@ fn embed_body_view(
         }
         line += 1;
     }
-    column.into_view()
+    column
+        .focusable()
+        .on_pointer_down(claim_pointer)
+        .into_view()
 }
 
 /// The embed-local revision-conflict notice. It reuses the page notice's copy
@@ -6309,6 +6439,8 @@ fn quiet_embed_row(
         .items_center()
         .gap(8.0_f32)
         .min_w(0.0_f32)
+        .focusable()
+        .on_pointer_down(claim_pointer)
         .child(icon(icons::LINK_OFF, 14.0_f32).text_color(TEXT_FAINT));
     if !title.is_empty() {
         left = left.child(
@@ -6316,7 +6448,8 @@ fn quiet_embed_row(
                 .font_family(sans)
                 .text_size(TYPE_SMALL)
                 .text_color(TEXT_MUTED)
-                .max_w(560.0_f32),
+                .max_w(560.0_f32)
+                .select_text(),
         );
     }
     if let Some(message) = message {
@@ -6505,7 +6638,9 @@ fn interpreter_cap(
         .flex_row()
         .items_center()
         .gap(8.0_f32)
-        .min_w(0.0_f32);
+        .min_w(0.0_f32)
+        .focusable()
+        .on_pointer_down(claim_pointer);
     if let Some(collapsed) = collapsed {
         left = left.child(
             div()
@@ -6539,7 +6674,8 @@ fn interpreter_cap(
             .text_size(TYPE_SMALL)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(TEXT)
-            .max_w(480.0_f32),
+            .max_w(480.0_f32)
+            .select_text(),
     );
     if !kind.is_empty() {
         left = left.child(
@@ -6573,7 +6709,7 @@ fn interpreter_cap(
     let popup_menu = menu_handle.clone();
     let popup = dyn_view(move || {
         if !popup_menu.is_open() {
-            return div().into_view();
+            return div().absolute().into_view();
         }
         let copy = copy_text.clone();
         let copy_menu = popup_menu.clone();
@@ -6829,7 +6965,10 @@ fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) 
                 .select_text(),
         );
     }
-    column.into_view()
+    column
+        .focusable()
+        .on_pointer_down(claim_pointer)
+        .into_view()
 }
 
 const TABLE_COL_MIN: f32 = 120.0;
@@ -13628,6 +13767,81 @@ mod tests {
         rect
     }
 
+    fn more_button_rect(proof: &Proof) -> RectI {
+        let icon_node = find_text_node(proof, &icons::MORE_HORIZ.ch.to_string())
+            .expect("the more icon is drawn");
+        with_doc(|d| {
+            let mut id = icon_node;
+            while d.nodes[id].listeners.click.is_none() {
+                id = d.nodes[id].parent.expect("the icon sits in a button");
+            }
+            d.window_rect(id).expect("the more button is laid out")
+        })
+    }
+
+    fn assert_more_button_does_not_move(proof: Proof, menu_label: &str) {
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let before = more_button_rect(&proof);
+        click_text_node(&mut ui, &proof, &icons::MORE_HORIZ.ch.to_string());
+        let after = more_button_rect(&proof);
+        assert_eq!(
+            before, after,
+            "opening the embed menu must not move or resize the more button"
+        );
+        assert!(
+            text_nodes(&proof).iter().any(|text| text == menu_label),
+            "the menu did not open: {:?}",
+            text_nodes(&proof)
+        );
+    }
+
+    fn drag_select_and_copy(ui: &mut Ui, proof: &Proof, needle: &str) -> String {
+        let node = find_text_containing(proof, needle).expect("the selectable text");
+        let rect = with_doc(|d| d.window_rect(node).expect("the text is laid out"));
+        let from = PointF::new(
+            rect.x as f32 + 1.0,
+            rect.y as f32 + rect.height as f32 / 2.0,
+        );
+        let to = PointF::new(rect.x as f32 + rect.width as f32 - 1.0, from.y);
+        press(ui, from, 100);
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: to,
+            modifiers: Modifiers::default(),
+        });
+        release(ui, to, 105);
+        ui.update();
+        assert_ne!(
+            with_doc(|d| d.state.focused),
+            proof.host.get(),
+            "the host editor must not take the selection"
+        );
+        let selected = with_doc(|d| {
+            d.state
+                .selection
+                .map(|selection| anti_webui::core::text::selection::selected_text(d, &selection))
+                .unwrap_or_default()
+        });
+        assert!(
+            selected.contains(needle),
+            "the drag selected {selected:?}, expected {needle:?}"
+        );
+        ui.take_requests();
+        key(ui, Key::Character("c".into()), None, Modifiers::PRIMARY);
+        ui.take_requests()
+            .into_iter()
+            .find_map(|request| match request {
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: ClipboardKind::Clipboard,
+                    text,
+                } if text.contains(needle) => Some(text),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Ctrl+C did not copy the selected {selected:?}"))
+    }
+
     #[test]
     fn an_embed_away_from_the_caret_is_one_block_and_the_caret_shows_its_source() {
         let proof = Proof::new();
@@ -14115,6 +14329,49 @@ mod tests {
     }
 
     #[test]
+    fn opening_embed_menus_does_not_move_the_more_button() {
+        let page = Proof::new();
+        page.source.set("intro\n\n![[id:p2]]\n".to_owned());
+        page.resolver
+            .insert(&page_embed("p2"), resolved("p2", "Two", "body"));
+        assert_more_button_does_not_move(page, "ページで開く");
+
+        let snippet = Proof::new();
+        snippet.source.set("intro\n\n![[id:s1]]\n".to_owned());
+        snippet.resolver.insert(
+            &page_embed("s1"),
+            EmbedState::Resolved(EmbedContent {
+                id: "s1".to_owned(),
+                title: "Journal".to_owned(),
+                kind: "snippet".to_owned(),
+                language: "rust".to_owned(),
+                body: "let x = 1;".to_owned(),
+                partial: false,
+                attachment: None,
+            }),
+        );
+        assert_more_button_does_not_move(snippet, "ページで開く");
+
+        let interpreter = Proof::new();
+        interpreter
+            .source
+            .set("intro\n\n![wiki/backlinks()]\n".to_owned());
+        interpreter.resolver.insert(
+            &interpreter_embed("wiki/backlinks", ""),
+            EmbedState::Resolved(EmbedContent {
+                id: String::new(),
+                title: "wiki/backlinks".to_owned(),
+                kind: "interpreter".to_owned(),
+                language: "text/plain".to_owned(),
+                body: "linked pages".to_owned(),
+                partial: false,
+                attachment: None,
+            }),
+        );
+        assert_more_button_does_not_move(interpreter, "参照をコピー");
+    }
+
+    #[test]
     fn unlinking_a_page_embed_keeps_a_normal_link_and_one_undo_restores_it() {
         let proof = Proof::new();
         let source = "intro\n\n  ![[id:p2|Two#sec]]\n";
@@ -14304,6 +14561,133 @@ mod tests {
         assert!(
             texts.iter().any(|text| text == "読み込めません"),
             "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn query_collection_renders_inline_markdown_without_the_source_markers() {
+        let item = CollectionItem {
+            id: "a".to_owned(),
+            title: "Alpha".to_owned(),
+            kind: "page".to_owned(),
+            body: "[[id:abc|02:43]] **bold** `code`".to_owned(),
+            unreadable: false,
+        };
+        let query = EmbedRef::Query {
+            text: "kind=wiki".to_owned(),
+        };
+        let proof = Proof::new();
+        proof.source.set("intro\n\n!{{ kind=wiki }}\n".to_owned());
+        proof.resolver.insert(
+            &query,
+            EmbedState::Collection(CollectionContent {
+                query: "kind=wiki".to_owned(),
+                items: vec![item],
+                hidden: 0,
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        assert!(
+            texts.iter().any(|text| text == "02:43 bold code"),
+            "the item body is rendered as inline rich text: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| {
+                !text.contains("[[") && !text.contains("**") && !text.contains('`')
+            }),
+            "the inline source markers are hidden: {texts:?}"
+        );
+        let node = find_text_containing(&proof, "02:43").expect("the link label");
+        let (selectable, has_code_background) = with_doc(|document| {
+            let node = &document.nodes[node];
+            let NodeKind::Text(text) = &node.kind else {
+                panic!("the rendered link is text");
+            };
+            let spans = text.rich.as_ref().expect("rich text spans");
+            (
+                node.computed.user_select,
+                spans
+                    .spans
+                    .iter()
+                    .any(|span| span.style.background == Some(INLINE_CODE_BG)),
+            )
+        });
+        assert_eq!(
+            selectable,
+            UserSelect::Text,
+            "the rich preview keeps document text selection opt-in"
+        );
+        assert!(has_code_background, "inline code has its own background");
+        assert!(
+            rich_span_colors(&proof, "02:43").contains(&ACCENT),
+            "the resolved link label keeps the accent colour"
+        );
+    }
+
+    #[test]
+    fn read_only_embed_body_and_cap_title_can_be_selected_and_copied() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
+        proof.resolver.insert(
+            &page_embed("p2"),
+            resolved("p2", "Copy Me", "[[id:abc|02:43]] **bold** `code`"),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let title = drag_select_and_copy(&mut ui, &proof, "Copy Me");
+        assert!(title.contains("Copy Me"), "the cap title copied: {title:?}");
+
+        let body = drag_select_and_copy(&mut ui, &proof, "02:43");
+        assert!(body.contains("02:43"), "the body copied: {body:?}");
+        assert!(
+            !body.contains("[["),
+            "the copied body is the rendered text: {body:?}"
+        );
+    }
+
+    #[test]
+    fn tapping_read_only_embed_bottom_padding_keeps_the_host_caret() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![[id:p2]]\n".to_owned());
+        proof
+            .resolver
+            .insert(&page_embed("p2"), resolved("p2", "Two", "body text"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let body = find_text_containing(&proof, "body text").expect("the read-only body");
+        let point = with_doc(|document| {
+            let column = document.nodes[body]
+                .parent
+                .expect("the body line sits in its column");
+            let rect = document
+                .window_rect(column)
+                .expect("the body column is laid out");
+            PointF::new(
+                rect.x as f32 + rect.width as f32 / 2.0,
+                rect.y as f32 + rect.height as f32 - 4.0,
+            )
+        });
+        click(&mut ui, point, 0);
+
+        assert_eq!(
+            selection(&proof),
+            (0, 0),
+            "the host caret does not jump to the embed source line"
+        );
+        assert_ne!(
+            with_doc(|document| document.state.focused),
+            proof.host.get(),
+            "the read-only body takes focus instead of the host editor"
         );
     }
 

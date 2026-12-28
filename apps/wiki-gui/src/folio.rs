@@ -11589,6 +11589,10 @@ impl EmbedResolver for FolioEmbedResolver {
         self.can_edit(embed, id, depth)
     }
 
+    fn titles(&self) -> TitleSet {
+        self.state.titles.clone()
+    }
+
     fn edit(&self, embed: &EmbedRef, id: &str, depth: usize, path: &str) -> Option<EmbedEdit> {
         if !self.can_edit(embed, id, depth) {
             return None;
@@ -12477,6 +12481,7 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
             .rows(1)
             .w_full()
             .select_text()
+            .break_words()
             .px(0.0_f32)
             .py(2.0_f32)
             .bg(BG)
@@ -17626,6 +17631,54 @@ mod tests {
     }
 
     #[test]
+    fn tapping_an_editable_embed_bottom_padding_focuses_the_inner_editor_end() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "referenced"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        let p2 = buffer_of(&state, "p2");
+        let view = embed_view_of(&p2);
+        let inner_editor = view.host.get().expect("the inner editor is mounted");
+
+        p1.host.focus();
+        p1.editor.select(0, 0);
+        ui.update();
+        let point = with_doc(|document| {
+            let body = document.nodes[inner_editor]
+                .parent
+                .expect("the inner editor sits in its body");
+            let rect = document
+                .window_rect(body)
+                .expect("the editable embed body is laid out");
+            PointF::new(
+                rect.x as f32 + rect.width as f32 / 2.0,
+                rect.y as f32 + rect.height as f32 - 4.0,
+            )
+        });
+        click_point(&mut ui, point);
+
+        let end = p2.text.get_untracked().len();
+        assert_eq!(
+            focused_node(),
+            Some(inner_editor),
+            "the bottom padding focuses the inner editor"
+        );
+        assert_eq!(
+            view.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((end, end)),
+            "the caret moves to the inner editor's end"
+        );
+        assert_eq!(
+            p1.editor.with(|editor| (editor.anchor, editor.focus)),
+            Some((0, 0)),
+            "the host embed source line keeps its old caret"
+        );
+    }
+
+    #[test]
     fn an_embed_save_failure_stays_on_the_target_buffer() {
         let source = FakeSource::new(&[
             ("p1", "One", "intro\n\n![[id:p2]]\n"),
@@ -18844,7 +18897,7 @@ mod tests {
 
     #[test]
     fn long_titles_clip_in_the_tab_and_wrap_in_the_page_heading() {
-        let long_title = "0123456789abcdef".repeat(4);
+        let long_title = "0".repeat(64);
         let source = FakeSource::new(&[
             ("p1", long_title.as_str(), "first"),
             ("p2", "Beta", "second"),
