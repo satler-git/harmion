@@ -406,8 +406,7 @@ internal fun BackButton(onBack: () -> Unit) {
 
 
 @Composable
-internal fun DailyCard(onClick: () -> Unit) {
-    val today = LocalDate.now()
+internal fun DailyCard(onClick: () -> Unit, today: LocalDate) {
     val date = today.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.JAPANESE))
     Surface(
         onClick = onClick,
@@ -442,4 +441,3 @@ internal fun DailyCard(onClick: () -> Unit) {
         }
     }
 }
-

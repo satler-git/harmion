@@ -1,6 +1,7 @@
 package org.harmion.folio
 
 import java.time.LocalDate
+import java.time.LocalDateTime
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -31,5 +32,18 @@ class TemplateTest {
     @Test
     fun `braces without a name are left alone`() {
         assertEquals("{{ }} x", renderTemplate("{{ }} {title}", "x", today))
+    }
+
+    @Test
+    fun `now receives the current local time`() {
+        assertEquals(
+            "2026-11-29 04:30",
+            renderTemplate(
+                "{now|%Y-%m-%d %H:%M}",
+                "",
+                today,
+                templateNowString(today, today, LocalDateTime.of(2026, 11, 29, 4, 30)),
+            ),
+        )
     }
 }

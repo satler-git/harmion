@@ -314,7 +314,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     }
     internal data class CollectionKey(val session: HarmionSession, val identity: AuthorizationIdentity, val query: String)
     internal class CollectionRead {
-        val pages = MutableStateFlow<Result<List<Page>>?>(null)
+        val pages = MutableStateFlow<Result<CollectionResult>?>(null)
         var readers = 0
         lateinit var job: Job
     }

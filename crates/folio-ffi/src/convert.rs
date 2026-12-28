@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 pub(super) struct Utf16Offsets {
     byte_to_utf16: HashMap<usize, i32>,

@@ -5,13 +5,7 @@ import java.text.Normalizer
 import org.harmion.folio.core.PageRef as CorePageRef
 import org.harmion.folio.core.plainExcerpt
 import org.harmion.folio.core.isVisibleProperty as coreIsVisibleProperty
-import org.harmion.folio.core.linkGraphBacklinks as coreLinkGraphBacklinks
-import org.harmion.folio.core.linkGraphFree as coreLinkGraphFree
-import org.harmion.folio.core.linkGraphLinksOf as coreLinkGraphLinksOf
-import org.harmion.folio.core.linkGraphNew as coreLinkGraphNew
-import org.harmion.folio.core.linkGraphRelated as coreLinkGraphRelated
-import org.harmion.folio.core.linkGraphResolve as coreLinkGraphResolve
-import org.harmion.folio.core.linkGraphTitleCount as coreLinkGraphTitleCount
+import org.harmion.folio.core.LinkGraphHandle as CoreLinkGraph
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
@@ -42,6 +36,8 @@ data class PageAttribute(
     val namespace: String,
     val key: String,
     val value: String,
+    /** String members for list-valued attributes; a scalar is one value. */
+    val values: List<String> = listOf(value),
 ) {
     val id: String get() = "$namespace.$key"
     val editable: Boolean get() = coreIsVisibleProperty(namespace, key)
@@ -83,8 +79,8 @@ class LinkIndex(pages: List<Page>) {
 
     private val byId = pages.associateBy { it.id }
     private val byTitle = pages.filter { it.title.isNotEmpty() }.groupBy { it.title }
-    private val handle =
-        coreLinkGraphNew(
+    private val graph =
+        CoreLinkGraph(
             pages.map { page -> CorePageRef(page.id, page.title, page.updatedAt) },
             pages.associate { it.id to it.body },
         )
@@ -92,17 +88,17 @@ class LinkIndex(pages: List<Page>) {
     fun page(id: String): Page? = byId[id]
 
     /** How many pages carry this title; more than one makes a title link ambiguous. */
-    fun titleCount(title: String): Int = coreLinkGraphTitleCount(handle, title)
+    fun titleCount(title: String): Int = graph.titleCount(title)
 
     /** The pages carrying [title], in the order they were given to the index. */
     fun pagesWithTitle(title: String): List<Page> = byTitle[title.trim()].orEmpty()
 
     /** Canonical id for an authored target, or null when it is missing or ambiguous. */
-    fun resolve(target: String): String? = coreLinkGraphResolve(handle, target)
+    fun resolve(target: String): String? = graph.resolve(target)
 
-    fun linksOf(id: String): List<Link> = coreLinkGraphLinksOf(handle, id).map(::Link)
+    fun linksOf(id: String): List<Link> = graph.linksOf(id).map(::Link)
 
-    fun backlinks(id: String): List<Page> = coreLinkGraphBacklinks(handle, id).mapNotNull(byId::get)
+    fun backlinks(id: String): List<Page> = graph.backlinks(id).mapNotNull(byId::get)
 
     /**
      * Pages two steps away in the link graph, excluding direct neighbours (those
@@ -110,12 +106,7 @@ class LinkIndex(pages: List<Page>) {
      * intermediate pages reach them, then deterministically.
      */
     fun related(id: String, limit: Int = 40): List<Related> =
-        coreLinkGraphRelated(handle, id, limit).map { Related(it.page, it.via, it.weight) }
-
-    @Suppress("deprecation")
-    protected fun finalize() {
-        runCatching { coreLinkGraphFree(handle) }
-    }
+        graph.related(id, limit).map { Related(it.page, it.via, it.weight) }
 
     private companion object {
         val NEXT_GENERATION = AtomicLong(0)
@@ -152,8 +143,17 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
             if (updatedAt <= 0L) updatedAt = entry.optLong("value")
             continue
         }
-        val value = if (entry.isNull("value")) "" else entry.opt("value").toString()
-        attributes += PageAttribute(namespace, key, value)
+        val raw = if (entry.isNull("value")) null else entry.opt("value")
+        val value = raw?.toString().orEmpty()
+        val values =
+            if (raw is JSONArray) {
+                (0 until raw.length()).mapNotNull { index ->
+                    raw.opt(index)?.toString()?.takeIf { it.isNotEmpty() }
+                }
+            } else {
+                listOf(value)
+            }
+        attributes += PageAttribute(namespace, key, value, values)
     }
     val body = content.optString("body")
     Page(

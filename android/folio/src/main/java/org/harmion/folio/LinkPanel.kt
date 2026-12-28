@@ -98,9 +98,9 @@ internal fun LinksSheet(
                 hasRows = links.plainDirect.isNotEmpty()
 
                 links.groups.forEach { group ->
-                    item(key = "via-" + group.via.id) {
+                    item(key = "via-" + (group.via.id ?: group.via.target ?: group.via.title)) {
                         LinkRow(
-                            target = LinkTarget(group.via, group.via.title, null, false),
+                            target = group.via,
                             child = false,
                             showDivider = hasRows,
                             onOpen = open,
@@ -110,10 +110,13 @@ internal fun LinksSheet(
                     }
                     itemsIndexed(
                         group.targets,
-                        key = { _, target -> "h-" + group.via.id + "-" + target.id },
+                        key = { _, target ->
+                            "h-" + (group.via.id ?: group.via.target ?: group.via.title) + "-" +
+                                (target.id ?: target.target ?: target.title)
+                        },
                     ) { row, target ->
                         LinkRow(
-                            target = LinkTarget(target, target.title, null, false),
+                            target = target,
                             child = true,
                             showDivider = row > 0,
                             onOpen = open,

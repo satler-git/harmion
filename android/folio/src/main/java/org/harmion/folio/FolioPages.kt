@@ -31,6 +31,7 @@ import org.harmion.sdk.AuthorizationIdentity
 import org.harmion.sdk.AuthorizationRequest
 import org.harmion.sdk.CachedSubscriptionEvent
 import org.harmion.folio.core.parseTemplate as coreParseTemplate
+import org.harmion.folio.core.rewriteTitleLinks as coreRewriteTitleLinks
 import org.harmion.folio.core.CollectionTerm
 import org.harmion.folio.core.collectionMembers
 import org.harmion.sdk.Filter
@@ -40,7 +41,6 @@ import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
 import org.harmion.sdk.SaveResult
-import java.time.LocalDate
 import org.json.JSONObject
 import org.harmion.folio.FolioViewModel.Status
 import org.harmion.folio.FolioViewModel.Origin
@@ -64,21 +64,74 @@ internal fun FolioViewModel.rename(title: String) {
     if (trimmed.isEmpty() || trimmed == page.title) return
     if (dailyDate(page) != null) return
     val token = state.editToken ?: return
+    val oldTitle = page.title
     _state.value = state.copy(finishing = true, titleSaving = true, saving = true, saveFailed = false)
     viewModelScope.launch {
         // Only the title: sending the body here would add a body candidate
         // that can conflict with a concurrent body edit.
-        save(
-            page.id,
-            token,
-            null,
-            retryToken = true,
-            attributes = mapOf("title" to trimmed),
-            attributeNamespace = WIKI,
-        )
-        _state.value = _state.value.copy(finishing = false, titleSaving = false, saving = false)
+        var failed =
+            !save(
+                page.id,
+                token,
+                null,
+                retryToken = true,
+                attributes = mapOf("title" to trimmed),
+                attributeNamespace = WIKI,
+            )
+        if (!failed) {
+            val updates = rewriteTitleReferences(_state.value.pages, page.id, oldTitle, trimmed)
+            for (update in updates) {
+                val latest = _state.value.pages.firstOrNull { it.id == update.page.id } ?: continue
+                if (pendingDrafts.containsKey(latest.id)) {
+                    Log.w("Folio", "rename link update skipped for pending draft ${latest.id}")
+                    failed = true
+                    continue
+                }
+                if (!save(
+                        latest.id,
+                        latest.token,
+                        update.body,
+                        retryToken = true,
+                        allowClosed = true,
+                    )
+                ) {
+                    Log.w("Folio", "rename link update failed for ${latest.id}")
+                    failed = true
+                }
+            }
+        }
+        _state.value =
+            _state.value.copy(
+                finishing = false,
+                titleSaving = false,
+                saving = false,
+                saveFailed = _state.value.saveFailed || failed,
+            )
     }
 }
+
+internal data class RenameLinkUpdate(val page: Page, val body: String)
+
+/**
+ * Bodies of pages that reference [oldTitle] and can be rewritten for the
+ * renamed page. The source page is left alone, and code/embed rules come from
+ * `wiki-core::rewrite_title_links`.
+ */
+internal fun rewriteTitleReferences(
+    pages: List<Page>,
+    sourceId: String,
+    oldTitle: String,
+    newTitle: String,
+): List<RenameLinkUpdate> =
+    pages
+        .asSequence()
+        .filter { it.id != sourceId }
+        .mapNotNull { page ->
+            coreRewriteTitleLinks(page.body, oldTitle, newTitle)?.let { body ->
+                RenameLinkUpdate(page, body)
+            }
+        }
+        .toList()
 
 /**
  * Creates a page from the editor after flushing the current draft. Opening a
@@ -430,9 +483,10 @@ internal fun FolioViewModel.create(
 internal fun FolioViewModel.createFromTemplate(templateId: String, title: String) {
     val template = _state.value.index.page(templateId) ?: return
     val parsed = coreParseTemplate(template.body)
+    val today = dailyToday(_state.value.pages)
     createSaving(
         title = title,
-        body = renderTemplate(parsed.body, title.trim(), LocalDate.now()),
+        body = renderTemplate(parsed.body, title.trim(), today, templateNowString(today, today)),
         userAttributes = parsed.attributes.associate { it.key to it.value },
     )
 }
@@ -735,4 +789,3 @@ internal suspend fun FolioViewModel.saveEmbeddedBody(page: Page, body: String): 
 /** Saves the embedded page's `wiki.title`; its body is left untouched. */
 internal suspend fun FolioViewModel.saveEmbeddedTitle(page: Page, title: String): Page? =
     saveEmbedded(page, attributes = mapOf("title" to title), namespace = WIKI)
-

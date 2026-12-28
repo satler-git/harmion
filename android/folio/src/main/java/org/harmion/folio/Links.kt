@@ -18,10 +18,14 @@ internal data class LinkTarget(
     val id: String? get() = page?.id
 }
 
-/** A 2-hop route: the direct page that connects it, and the pages beyond it. */
+/**
+ * A 2-hop route: the direct node that connects it, and the nodes beyond it.
+ * Either side can be an uncreated title (`missing:<title>`), represented as a
+ * creatable [LinkTarget] instead of a stored [Page].
+ */
 internal data class LinkGroup(
-    val via: Page,
-    val targets: List<Page>,
+    val via: LinkTarget,
+    val targets: List<LinkTarget>,
 )
 
 /**
@@ -32,7 +36,7 @@ internal data class LinkList(
     val direct: List<LinkTarget>,
     val groups: List<LinkGroup>,
 ) {
-    private val viaIds = groups.mapTo(HashSet()) { it.via.id }
+    private val viaIds = groups.mapNotNullTo(HashSet()) { it.via.id }
 
     /** Direct links that are not already shown as a route's parent row. */
     val plainDirect: List<LinkTarget> = direct.filter { it.id == null || it.id !in viaIds }
@@ -74,18 +78,34 @@ internal fun buildLinkList(page: Page, index: LinkIndex): LinkList {
     }
 
     val directIds = direct.values.mapNotNullTo(HashSet()) { it.id }
-    val groupsByVia = LinkedHashMap<String, MutableList<Page>>()
+    val groupsByVia = LinkedHashMap<String, MutableList<LinkTarget>>()
     for (entry in index.related(page.id, limit = Int.MAX_VALUE)) {
         if (entry.page in directIds) continue
-        val target = index.page(entry.page) ?: continue
+        val target = linkTargetForNode(index, entry.page) ?: continue
         groupsByVia.getOrPut(entry.via) { mutableListOf() }.add(target)
     }
     val groups =
         groupsByVia.mapNotNull { (viaId, targets) ->
-            val via = index.page(viaId) ?: return@mapNotNull null
+            val via = linkTargetForNode(index, viaId) ?: return@mapNotNull null
             targets.takeIf { it.isNotEmpty() }?.let { LinkGroup(via, it) }
         }
     return LinkList(direct.values.toList(), groups)
+}
+
+/** A stored page, or a virtual creatable target for a `missing:<title>` node. */
+private fun linkTargetForNode(index: LinkIndex, node: String): LinkTarget? {
+    index.page(node)?.let { page ->
+        return LinkTarget(page, page.title, null, false)
+    }
+    if (!node.startsWith("missing:")) return null
+    val title = node.removePrefix("missing:").trim()
+    if (title.isEmpty()) return null
+    return LinkTarget(
+        page = null,
+        title = title,
+        target = title,
+        creatable = true,
+    )
 }
 
 /**

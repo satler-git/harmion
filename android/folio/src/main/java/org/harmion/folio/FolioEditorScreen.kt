@@ -1224,7 +1224,7 @@ internal fun EditorScreen(
                         EditorToolbar(
                             value = focusedValue,
                             pages = pages,
-                            visits = frecency,
+                            index = index,
                             enabled = !finishing,
                             canUndo = canUndo,
                             canRedo = canRedo,

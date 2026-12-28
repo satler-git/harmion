@@ -113,7 +113,12 @@ impl LinkGraph {
             graph.by_id.insert(page.id.clone(), page);
         }
         for (id, body) in bodies {
-            let links = parse_links(body);
+            // Embeds are rendered as embedded content, not as outgoing links
+            // and never contribute backlinks or 2-hop edges.
+            let links: Vec<_> = parse_links(body)
+                .into_iter()
+                .filter(|link| !link.embed)
+                .collect();
             let raw: Vec<String> = links.iter().map(|link| link.raw.clone()).collect();
             let mut resolved = Vec::new();
             let mut seen_outgoing = BTreeSet::new();
@@ -435,5 +440,24 @@ mod tests {
         assert_eq!(reverse.len(), 1);
         assert_eq!(reverse[0].page, "a");
         assert_eq!(reverse[0].via, "missing:X");
+    }
+
+    #[test]
+    fn embeds_are_not_outgoing_links_backlinks_or_two_hop_edges() {
+        let graph = graph(
+            &[("a", "A"), ("b", "B"), ("c", "C"), ("d", "D")],
+            &[("a", "[[B]] ![[C]]"), ("b", "[[A]]"), ("c", "[[D]]")],
+        );
+
+        assert_eq!(graph.links_of("a"), vec!["B"]);
+        assert_eq!(graph.backlinks("b"), vec!["a"]);
+        assert!(graph.backlinks("c").is_empty());
+        assert!(
+            graph
+                .related("a", 10)
+                .iter()
+                .all(|entry| entry.page != "d" && entry.via != "c"),
+            "the embedded page must not become a 2-hop route"
+        );
     }
 }

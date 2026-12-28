@@ -50,7 +50,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import java.time.LocalDate
 
 @Composable
 internal fun SearchScreen(
@@ -69,7 +68,7 @@ internal fun SearchScreen(
     val results = state.searchResults
     val needsCreate = state.searchNeedsCreate && !state.searchLoading && !state.searchFailed
     val now = remember { System.currentTimeMillis() * 1000L }
-    val today = remember { LocalDate.now().toString() }
+    val today = dailyToday(state.pages).toString()
     val daily = remember(visiblePages, today) {
         findDailyPage(visiblePages, today)
     }
@@ -279,4 +278,3 @@ internal fun SearchRow(hit: SearchHit, query: String, onOpen: (String) -> Unit) 
         }
     }
 }
-

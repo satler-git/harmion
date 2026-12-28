@@ -12,14 +12,15 @@ class LinkIndexTest {
     private fun page(id: String, title: String, body: String, updated: Long = 0) =
         Page(id, title, body, setOf("wiki"), updated)
 
-    private val a = page("a", "A", "see [[id:b|B]] and ![[id:c]]")
+    private val a = page("a", "A", "see [[id:b|B]] and [[id:c]] and ![[id:e]]")
     private val b = page("b", "B", "back to [[id:a]]")
     private val c = page("c", "C", "points at [[id:d]]")
     private val d = page("d", "D", "leaf")
+    private val e = page("e", "E", "embedded only")
 
     @Test
     fun `parses inline and embed links`() {
-        assertEquals(listOf("id:b|B", "id:c"), parseLinks(a.body).map { it.target })
+        assertEquals(listOf("id:b|B", "id:c", "id:e"), parseLinks(a.body).map { it.target })
     }
 
     @Test
@@ -41,7 +42,7 @@ class LinkIndexTest {
 
     @Test
     fun `resolves ids and unambiguous titles`() {
-        val index = LinkIndex(listOf(a, b, c, d))
+        val index = LinkIndex(listOf(a, b, c, d, e))
         assertEquals("b", index.resolve("id:b"))
         assertEquals("b", index.resolve("B"))
         assertNull(index.resolve("missing"))
@@ -50,7 +51,7 @@ class LinkIndexTest {
 
     @Test
     fun `canonical id links with a label or fragment resolve`() {
-        val index = LinkIndex(listOf(a, b, c, d))
+        val index = LinkIndex(listOf(a, b, c, d, e))
         assertEquals("b", index.resolve("id:b|B"))
         assertEquals("b", index.resolve("id:b#section"))
         // `a` links to `b` only through the canonical, labelled form.
@@ -59,7 +60,7 @@ class LinkIndexTest {
 
     @Test
     fun `a title fragment resolves to the page`() {
-        val index = LinkIndex(listOf(a, b, c, d))
+        val index = LinkIndex(listOf(a, b, c, d, e))
         assertEquals("b", index.resolve("B#section"))
     }
 
@@ -88,29 +89,32 @@ class LinkIndexTest {
 
     @Test
     fun `backlinks follow the body and exclude self links`() {
-        val index = LinkIndex(listOf(a, b, c, d))
+        val index = LinkIndex(listOf(a, b, c, d, e))
         assertEquals(listOf("b"), index.backlinks("a").map { it.id })
         assertEquals(listOf("c"), index.backlinks("d").map { it.id })
+        assertTrue(index.backlinks("e").isEmpty())
+        assertTrue(index.linksOf("a").none { it.target.startsWith("id:e") })
         val selfish = page("s", "S", "[[id:s]]")
         assertTrue(LinkIndex(listOf(selfish)).backlinks("s").isEmpty())
     }
 
     @Test
     fun `two hop finds pages two steps away and reports the route`() {
-        val index = LinkIndex(listOf(a, b, c, d))
+        val index = LinkIndex(listOf(a, b, c, d, e))
         assertEquals("c", index.related("a").firstOrNull { it.page == "d" }?.via)
     }
 
     @Test
     fun `direct neighbours are not repeated as related`() {
-        val ids = LinkIndex(listOf(a, b, c, d)).related("a").map { it.page }
+        val ids = LinkIndex(listOf(a, b, c, d, e)).related("a").map { it.page }
         assertFalse("b" in ids)
         assertFalse("c" in ids)
+        assertFalse("e" in ids)
     }
 
     @Test
     fun `a page never relates to itself`() {
-        assertTrue(LinkIndex(listOf(a, b, c, d)).related("a").none { it.page == "a" })
+        assertTrue(LinkIndex(listOf(a, b, c, d, e)).related("a").none { it.page == "a" })
     }
 
     @Test

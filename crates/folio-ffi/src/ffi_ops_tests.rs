@@ -20,7 +20,7 @@ fn outline_moves_a_subtree() {
 
 #[test]
 fn link_graph_resolves_and_frees() {
-    let handle = link_graph_new(
+    let graph = LinkGraphHandle::new(
         vec![
             PageRef {
                 id: "a".into(),
@@ -35,26 +35,19 @@ fn link_graph_resolves_and_frees() {
         ],
         HashMap::from([("a".to_owned(), "[[B]]".to_owned())]),
     );
-    assert_eq!(
-        link_graph_resolve(handle, "B".to_owned()).as_deref(),
-        Some("b")
-    );
-    assert_eq!(link_graph_backlinks(handle, "b".to_owned()), vec!["a"]);
-    link_graph_free(handle);
-    assert!(link_graph_resolve(handle, "B".to_owned()).is_none());
+    assert_eq!(graph.resolve("B".to_owned()).as_deref(), Some("b"));
+    assert_eq!(graph.backlinks("b".to_owned()), vec!["a"]);
 }
 
-/// CF-7 bounds the registry. A caller that holds more graphs than the bound
-/// (the Kotlin side frees only when the finalizer runs) must still receive a
-/// usable handle, so the registry evicts the least recently used entry instead
-/// of refusing the new one.
+/// UniFFI objects own their graph until the last reference is dropped. Creating
+/// more objects than the old registry bound must never invalidate a live one.
 #[test]
-fn link_graph_registry_evicts_instead_of_refusing() {
-    let mut handles = Vec::new();
-    for index in 0..(MAX_GRAPHS + 2) {
+fn many_live_link_graphs_stay_usable() {
+    let mut graphs = Vec::new();
+    for index in 0..10 {
         let id = format!("p{index}");
         let title = format!("T{index}");
-        let handle = link_graph_new(
+        let graph = LinkGraphHandle::new(
             vec![PageRef {
                 id: id.clone(),
                 title: title.clone(),
@@ -62,13 +55,134 @@ fn link_graph_registry_evicts_instead_of_refusing() {
             }],
             HashMap::from([(id.clone(), String::new())]),
         );
-        assert!(handle > 0, "the registry must not refuse a new graph");
-        assert_eq!(link_graph_resolve(handle, title), Some(id));
-        handles.push(handle);
+        graphs.push((graph, title, id));
     }
-    for handle in handles {
-        link_graph_free(handle);
+    for (graph, title, id) in graphs {
+        assert_eq!(graph.resolve(title), Some(id));
     }
+}
+
+#[test]
+fn rewrite_title_links_keeps_ids_and_code() {
+    let rewritten = rewrite_title_links(
+        "[[Old]] [[Old|alias]] ![[Old]] [[id:abc|Old]] `[[Old]]`".into(),
+        "Old".into(),
+        "New".into(),
+    )
+    .unwrap();
+    assert!(rewritten.contains("[[New]] [[New|alias]] ![[New]]"));
+    assert!(rewritten.contains("[[id:abc|Old]]"));
+    assert!(rewritten.contains("`[[Old]]`"));
+}
+
+#[test]
+fn link_completion_preserves_alias_and_skips_code() {
+    let completion = link_completion("see [[Target|alias]]".into(), 10).unwrap();
+    assert_eq!(completion.query, "Targ");
+    assert!(matches!(completion.part, LinkCompletionPart::Target));
+    let edit = apply_link_completion(
+        "see [[Target|alias]]".into(),
+        completion.start,
+        completion.end,
+        completion.part,
+        completion.embed,
+        completion.closed,
+        "New".into(),
+    );
+    assert_eq!(edit.text, "see [[New|alias]]");
+
+    assert!(link_completion("`[[foo`".into(), 6).is_none());
+    assert!(link_completion("```\n[[foo\n```".into(), 9).is_none());
+}
+
+#[test]
+fn completion_rank_uses_core_tie_breaks() {
+    let candidates = vec![
+        LinkCompletionCandidate {
+            id: "a".into(),
+            title: "Alpha".into(),
+            updated_at: 1,
+            link_count: 0,
+        },
+        LinkCompletionCandidate {
+            id: "b".into(),
+            title: "Alpine".into(),
+            updated_at: 2,
+            link_count: 0,
+        },
+    ];
+    let ranked = rank_link_candidates(candidates, "Al".into(), 2);
+    assert_eq!(ranked[0].id, "b", "more recently updated wins the tie");
+}
+
+#[test]
+fn daily_helpers_match_the_core_boundary() {
+    assert_eq!(daily_start_hour(Some(" 6 ".into())), 6);
+    assert_eq!(daily_start_hour(Some("7".into())), 0);
+    assert_eq!(daily_date_for_time("2026-12-22".into(), 4, 5), "2026-12-21");
+    assert_eq!(
+        daily_priority_match(
+            Some("daily".into()),
+            Some("2026-12-01".into()),
+            None,
+            "x".into(),
+            "2026-12-01".into(),
+        ),
+        3
+    );
+    assert_eq!(
+        daily_priority_match(
+            Some("weekly".into()),
+            Some("2026-12-02".into()),
+            None,
+            "2026-12-01".into(),
+            "2026-12-01".into(),
+        ),
+        0
+    );
+}
+
+#[test]
+fn template_now_is_explicit() {
+    let rendered = render_template(
+        "{now|%H:%M}".into(),
+        "T".into(),
+        "2026-12-01".into(),
+        "2026-11-30".into(),
+        Some("2026-12-01 04:30:00".into()),
+    );
+    assert_eq!(rendered, "04:30");
+}
+
+#[test]
+fn select_collection_applies_the_core_limit_hidden_and_ancestors() {
+    let candidates = vec![
+        CollectionCandidate {
+            id: "a".into(),
+            kinds: vec!["wiki".into()],
+            attributes: vec![],
+        },
+        CollectionCandidate {
+            id: "b".into(),
+            kinds: vec!["wiki".into()],
+            attributes: vec![],
+        },
+        CollectionCandidate {
+            id: "c".into(),
+            kinds: vec!["wiki".into()],
+            attributes: vec![],
+        },
+    ];
+    let selection = select_collection(
+        vec![CollectionTerm::Kind {
+            name: "wiki".into(),
+        }],
+        candidates,
+        vec!["a".into()],
+        1,
+    );
+    assert_eq!(selection.ids, vec!["b"]);
+    assert_eq!(selection.hidden, 1);
 }
 
 #[test]
@@ -79,6 +193,7 @@ fn templates_and_tables_round_trip() {
             "T".into(),
             "2026-12-01".into(),
             "2026-11-30".into(),
+            None,
         ),
         "T 2026/12/01"
     );

@@ -82,7 +82,7 @@ internal fun HomeScreen(
                 onRetry = onRetry,
             )
             ConnectionLines(state, onRetry)
-            DailyCard(onClick = onDaily)
+            DailyCard(onClick = onDaily, today = dailyToday(state.pages))
             if (visiblePages.isEmpty()) {
                 EmptyCreate(
                     ready = state.status == FolioViewModel.Status.Ready,
@@ -409,4 +409,3 @@ internal enum class AllPagesSort(@StringRes val label: Int) {
     Links(R.string.action_sort_links),
     Orphans(R.string.action_sort_orphans),
 }
-

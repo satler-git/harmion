@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import org.harmion.folio.core.LinkCompletionPart
 
 @Composable
 internal fun ConflictBanner(
@@ -123,7 +124,7 @@ internal enum class BottomBarMode {
 internal fun EditorToolbar(
     value: TextFieldValue?,
     pages: List<Page>,
-    visits: Map<String, Visit> = emptyMap(),
+    index: LinkIndex,
     enabled: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
@@ -143,22 +144,14 @@ internal fun EditorToolbar(
 ) {
     if (!enabled) return
     val visiblePages = remember(pages) { pages.filterNot { it.isSettings } }
-    val completion =
-        value?.let {
-            val cursor = it.selection.start
-            val openAt = it.text.lastIndexOf("[[", cursor - 1)
-            if (openAt >= 0 && cursor - openAt <= 512) {
-                linkCompletion(it.text, cursor)
-            } else {
-                null
-            }
-        }
-    val now = remember { System.currentTimeMillis() * 1000L }
+    val completion = value?.let { linkCompletion(it.text, it.selection.start) }
     val candidates =
-        remember(visiblePages, completion?.query, visits, now) {
-            completion?.let { linkCandidates(visiblePages, it.query, visits = visits, now = now) }.orEmpty()
+        remember(visiblePages, index, completion?.query) {
+            completion?.let { linkCandidates(visiblePages, it.query, index) }.orEmpty()
         }
-    val create = completion != null && completion.query.isNotBlank() &&
+    val create = completion != null &&
+        completion.part == LinkCompletionPart.TARGET &&
+        completion.query.isNotBlank() &&
         searchNeedsCreate(visiblePages, completion.query)
     Surface(
         color = FolioColors.Surface1,
@@ -166,7 +159,7 @@ internal fun EditorToolbar(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column {
-            if (completion != null && value != null) {
+            if (value != null && completion != null) {
                 for (page in candidates) {
                     Row(
                         modifier =

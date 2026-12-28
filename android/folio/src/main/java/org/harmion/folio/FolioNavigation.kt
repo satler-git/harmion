@@ -40,7 +40,6 @@ import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
 import org.harmion.sdk.SaveResult
-import java.time.LocalDate
 import org.json.JSONObject
 import org.harmion.folio.FolioViewModel.Status
 import org.harmion.folio.FolioViewModel.Origin
@@ -539,7 +538,7 @@ internal fun FolioViewModel.syncDailyTemplateToCluster(id: String?) {
 
 /** Opens today's daily page, creating it from the configured template if needed. */
 internal fun FolioViewModel.openDaily() {
-    val today = LocalDate.now()
+    val today = dailyToday(_state.value.pages)
     val title = today.toString()
     val origin = if (_state.value.search) Origin.Search else null
     findDailyPage(_state.value.pages, title)?.let {
@@ -547,11 +546,21 @@ internal fun FolioViewModel.openDaily() {
         return
     }
     val template = _state.value.dailyTemplateId?.let { _state.value.index.page(it) }
-    val body = template?.let { renderTemplate(it.body, title, today) } ?: ""
+    val parsed = template?.let { coreParseTemplate(it.body) }
+    val body =
+        parsed?.let {
+            renderTemplate(
+                it.body,
+                title,
+                today,
+                templateNowString(today, today),
+            )
+        } ?: ""
     createSaving(
         title = title,
         body = body,
         attributes = dailyAttributes(title, template?.id),
+        userAttributes = parsed?.attributes?.associate { attribute -> attribute.key to attribute.value }.orEmpty(),
     )
 }
 
@@ -579,11 +588,22 @@ internal fun FolioViewModel.openDay(days: Long) {
         return
     }
     val template = state.dailyTemplateId?.let(state.index::page)
-    val body = template?.let { renderTemplate(it.body, title, targetDate) } ?: ""
+    val effectiveToday = dailyToday(state.pages)
+    val parsed = template?.let { coreParseTemplate(it.body) }
+    val body =
+        parsed?.let {
+            renderTemplate(
+                it.body,
+                title,
+                targetDate,
+                templateNowString(targetDate, effectiveToday),
+            )
+        } ?: ""
     createSaving(
         title = title,
         body = body,
         attributes = dailyAttributes(title, template?.id),
+        userAttributes = parsed?.attributes?.associate { attribute -> attribute.key to attribute.value }.orEmpty(),
     )
 }
 

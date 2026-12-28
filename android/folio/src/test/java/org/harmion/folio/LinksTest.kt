@@ -70,6 +70,36 @@ class LinksTest {
     }
 
     @Test
+    fun `a shared uncreated title is kept as a 2-hop via`() {
+        val root = page("root", "Root", "[[Ghost]]")
+        val b = page("b", "B", "[[Ghost]]")
+        val index = LinkIndex(listOf(root, b))
+
+        val links = buildLinkList(index.page("root")!!, index)
+
+        assertEquals("Ghost", links.groups.single().via.title)
+        assertNull(links.groups.single().via.id)
+        assertTrue(links.groups.single().via.creatable)
+        assertEquals(listOf("b"), links.groups.single().targets.map { it.id })
+    }
+
+    @Test
+    fun `an uncreated 2-hop target through a backlink stays visible`() {
+        val root = page("root", "Root", "")
+        val c = page("c", "C", "[[Root]] [[Fresh]]")
+        val index = LinkIndex(listOf(root, c))
+
+        val links = buildLinkList(index.page("root")!!, index)
+
+        val group = links.groups.single()
+        assertEquals("c", group.via.id)
+        val target = group.targets.single()
+        assertEquals("Fresh", target.title)
+        assertNull(target.id)
+        assertTrue(target.creatable)
+    }
+
+    @Test
     fun `unresolved id links cannot be created`() {
         val a = page("a", "A", "[[id:0123]]")
         val index = LinkIndex(listOf(a))

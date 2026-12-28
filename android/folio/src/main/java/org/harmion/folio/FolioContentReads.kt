@@ -31,8 +31,11 @@ import org.harmion.sdk.AuthorizationIdentity
 import org.harmion.sdk.AuthorizationRequest
 import org.harmion.sdk.CachedSubscriptionEvent
 import org.harmion.folio.core.parseTemplate as coreParseTemplate
+import org.harmion.folio.core.CollectionAttribute
+import org.harmion.folio.core.CollectionCandidate
 import org.harmion.folio.core.CollectionTerm
-import org.harmion.folio.core.collectionMembers
+import org.harmion.folio.core.collectionMaxItems
+import org.harmion.folio.core.selectCollection
 import org.harmion.sdk.Filter
 import org.harmion.sdk.Harmion
 import org.harmion.sdk.HarmionException
@@ -100,11 +103,13 @@ internal suspend fun FolioViewModel.readLinkedContent(id: String): Page? {
     return result?.takeIf { identity == cachedIdentity && live === session }
 }
 
+internal data class CollectionResult(val pages: List<Page>, val hidden: Int)
+
 internal suspend fun FolioViewModel.readCollection(
     terms: List<CollectionTerm>,
     ancestors: Set<String>,
     connected: Boolean,
-    emit: (List<Page>) -> Unit,
+    emit: (CollectionResult) -> Unit,
 ) {
     val identity = cachedIdentity ?: return
     val condition = Requests.and(*terms.map { term ->
@@ -113,15 +118,14 @@ internal suspend fun FolioViewModel.readCollection(
             is CollectionTerm.StringEquals -> Requests.attributeEquals(term.namespace, term.key, term.value)
         }
     }.toTypedArray())
-    suspend fun project(items: Map<String, JSONObject>): List<Page> = withContext(Dispatchers.Default) {
-        val ids = collectionMembers(items.keys.toList(), ancestors.toList())
-        ids.mapNotNull { items[it]?.let(::pageFrom) }
-    }
+    suspend fun select(pages: List<Page>): CollectionResult =
+        withContext(Dispatchers.Default) { selectCollectionPages(terms, pages, ancestors) }
     if (!connected) {
         val saved = withContext(Dispatchers.IO) { Harmion.loadSaved(getApplication(), condition) }
         if (saved?.identity == identity) {
-            val pages = project(saved.items)
-            if (identity == cachedIdentity) emit(pages)
+            val pages = saved.items.values.mapNotNull(::pageFrom)
+            val result = select(pages)
+            if (identity == cachedIdentity) emit(result)
         }
         return
     }
@@ -136,7 +140,8 @@ internal suspend fun FolioViewModel.readCollection(
                             try {
                                 live.observeCached(condition, identity).collect { event ->
                                     if (event is CachedSubscriptionEvent.Snapshot) {
-                                        shared.pages.value = Result.success(paged(event.items).sortedBy(Page::id))
+                                        shared.pages.value =
+                                            Result.success(select(event.items.values.mapNotNull(::pageFrom)))
                                     }
                                 }
                             } catch (error: HarmionException) {
@@ -149,8 +154,8 @@ internal suspend fun FolioViewModel.readCollection(
                         querySlots.acquire()
                         try {
                             val items = live.queryAll(condition, identity)
-                            val pages = withContext(Dispatchers.Default) { items.mapNotNull(::pageFrom).sortedBy(Page::id) }
-                            shared.pages.value = Result.success(pages)
+                            val pages = items.mapNotNull(::pageFrom)
+                            shared.pages.value = Result.success(select(pages))
                         } catch (error: HarmionException) {
                             if (error.code != "http_429") throw error
                         } finally {
@@ -170,7 +175,7 @@ internal suspend fun FolioViewModel.readCollection(
     try {
         read.pages.collect { result ->
             if (result != null && identity == cachedIdentity && live === session) {
-                emit(result.getOrThrow().filterNot { it.id in ancestors })
+                emit(result.getOrThrow())
             }
         }
     } finally {
@@ -179,6 +184,38 @@ internal suspend fun FolioViewModel.readCollection(
             read.job.cancel()
         }
     }
+}
+
+/**
+ * Applies the shared collection rules to pages already matched by the node:
+ * exclude Folio settings, sort by Content ID, drop ancestors, and cap at
+ * [collectionMaxItems] while reporting the hidden count.
+ */
+internal fun selectCollectionPages(
+    terms: List<CollectionTerm>,
+    pages: List<Page>,
+    ancestors: Set<String>,
+): CollectionResult {
+    val candidates =
+        pages
+            .filterNot { it.isSettings }
+            .map { page ->
+                CollectionCandidate(
+                    page.id,
+                    page.kinds.toList(),
+                    page.attributes.map { attribute ->
+                        CollectionAttribute(
+                            attribute.namespace,
+                            attribute.key,
+                            attribute.value,
+                            attribute.values,
+                        )
+                    },
+                )
+            }
+    val selection = selectCollection(terms, candidates, ancestors.toList(), collectionMaxItems())
+    val byId = pages.associateBy(Page::id)
+    return CollectionResult(selection.ids.mapNotNull(byId::get), selection.hidden)
 }
 
 internal fun FolioViewModel.pruneImages(editingPage: String?) {

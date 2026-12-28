@@ -6,7 +6,8 @@
 uniffi::setup_scaffolding!();
 
 use harmion_wiki_core as core;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FolioError {
@@ -124,6 +125,52 @@ pub enum CollectionTerm {
     },
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CollectionAttribute {
+    pub namespace: String,
+    pub key: String,
+    pub value: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CollectionCandidate {
+    pub id: String,
+    pub kinds: Vec<String>,
+    pub attributes: Vec<CollectionAttribute>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CollectionSelection {
+    pub ids: Vec<String>,
+    pub hidden: i32,
+}
+
+struct Candidate {
+    id: String,
+    kinds: Vec<String>,
+    attributes: Vec<CollectionAttribute>,
+}
+
+impl core::CollectionCandidate for Candidate {
+    fn content_id(&self) -> &str {
+        &self.id
+    }
+
+    fn has_kind(&self, kind: &str) -> bool {
+        self.kinds.iter().any(|candidate| candidate == kind)
+    }
+
+    fn attribute_matches(&self, namespace: &str, key: &str, value: &str) -> bool {
+        self.attributes
+            .iter()
+            .filter(|attribute| attribute.namespace == namespace && attribute.key == key)
+            .any(|attribute| {
+                attribute.value == value || attribute.values.iter().any(|item| item == value)
+            })
+    }
+}
+
 #[uniffi::export]
 pub fn canonical_content_id(target: String) -> Option<String> {
     core::canonical_content_id(&target)
@@ -132,6 +179,50 @@ pub fn canonical_content_id(target: String) -> Option<String> {
 #[uniffi::export]
 pub fn collection_members(ids: Vec<String>, ancestors: Vec<String>) -> Vec<String> {
     core::collection_members(ids, &ancestors)
+}
+
+#[uniffi::export]
+pub fn collection_max_items() -> i32 {
+    core::COLLECTION_MAX_ITEMS as i32
+}
+
+#[uniffi::export]
+pub fn select_collection(
+    terms: Vec<CollectionTerm>,
+    candidates: Vec<CollectionCandidate>,
+    ancestors: Vec<String>,
+    limit: i32,
+) -> CollectionSelection {
+    let terms: Vec<core::CollectionTerm> = terms
+        .into_iter()
+        .map(|term| match term {
+            CollectionTerm::Kind { name } => core::CollectionTerm::Kind(name),
+            CollectionTerm::StringEquals {
+                namespace,
+                key,
+                value,
+            } => core::CollectionTerm::StringEquals {
+                namespace,
+                key,
+                value,
+            },
+        })
+        .collect();
+    let candidates: Vec<Candidate> = candidates
+        .into_iter()
+        .map(|candidate| Candidate {
+            id: candidate.id,
+            kinds: candidate.kinds,
+            attributes: candidate.attributes,
+        })
+        .collect();
+    let references: Vec<&Candidate> = candidates.iter().collect();
+    let (selected, hidden) =
+        core::select_collection(&terms, &references, &ancestors, limit.max(0) as usize);
+    CollectionSelection {
+        ids: selected.into_iter().map(|item| item.id.clone()).collect(),
+        hidden: hidden as i32,
+    }
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -163,6 +254,13 @@ pub fn parse_document(body: String) -> Result<Document, FolioError> {
 #[uniffi::export]
 pub fn normalize_body(body: String) -> String {
     core::normalize_body(&body)
+}
+
+/// Rewrite title-based wiki links to a renamed page. Canonical `id:` links,
+/// labels, fragments, code fences and inline code follow the core rules.
+#[uniffi::export]
+pub fn rewrite_title_links(text: String, old_title: String, new_title: String) -> Option<String> {
+    core::rewrite_title_links(&text, &old_title, &new_title)
 }
 
 mod convert;
@@ -544,99 +642,47 @@ pub struct Related {
     pub weight: i32,
 }
 
-static NEXT_GRAPH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// Monotonic tick stamped on every graph use; the smallest value is the oldest.
-static GRAPH_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-static GRAPHS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<u64, GraphEntry>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
-/// Bound the link-graph registry (CF-7).
-const MAX_GRAPHS: usize = 8;
-
-struct GraphEntry {
+#[derive(uniffi::Object)]
+pub struct LinkGraphHandle {
     graph: core::LinkGraph,
-    last_used: u64,
-}
-
-fn graph_with<R>(handle: u64, action: impl FnOnce(&core::LinkGraph) -> R) -> Option<R> {
-    let mut graphs = GRAPHS.lock().ok()?;
-    let tick = GRAPH_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let entry = graphs.get_mut(&handle)?;
-    entry.last_used = tick;
-    Some(action(&entry.graph))
 }
 
 #[uniffi::export]
-pub fn link_graph_new(pages: Vec<PageRef>, bodies: HashMap<String, String>) -> i64 {
-    let pages = pages
-        .into_iter()
-        .map(|page| core::PageRef {
-            id: page.id,
-            title: page.title,
-            updated_at: page.updated_at,
+impl LinkGraphHandle {
+    #[uniffi::constructor]
+    pub fn new(pages: Vec<PageRef>, bodies: HashMap<String, String>) -> Arc<Self> {
+        let pages = pages
+            .into_iter()
+            .map(|page| core::PageRef {
+                id: page.id,
+                title: page.title,
+                updated_at: page.updated_at,
+            })
+            .collect();
+        let bodies = bodies.into_iter().collect();
+        Arc::new(Self {
+            graph: core::LinkGraph::new(pages, &bodies),
         })
-        .collect();
-    let bodies = bodies.into_iter().collect();
-    let handle = NEXT_GRAPH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Ok(mut graphs) = GRAPHS.lock() {
-        // Bound the registry: a caller that never frees a graph must not grow it
-        // without limit (CF-7). Evict the least recently used graph rather than
-        // refusing, because the Kotlin caller releases its handle only when the
-        // finalizer runs: a refusal would leave every later index unusable.
-        if graphs.len() >= MAX_GRAPHS {
-            let oldest = graphs
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(handle, _)| *handle);
-            if let Some(oldest) = oldest {
-                graphs.remove(&oldest);
-            }
-        }
-        let last_used = GRAPH_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        graphs.insert(
-            handle,
-            GraphEntry {
-                graph: core::LinkGraph::new(pages, &bodies),
-                last_used,
-            },
-        );
     }
-    handle as i64
-}
 
-#[uniffi::export]
-pub fn link_graph_free(handle: i64) {
-    if let Ok(mut graphs) = GRAPHS.lock() {
-        graphs.remove(&(handle.max(0) as u64));
+    pub fn resolve(&self, authored: String) -> Option<String> {
+        self.graph.resolve(&authored)
     }
-}
 
-#[uniffi::export]
-pub fn link_graph_resolve(handle: i64, authored: String) -> Option<String> {
-    graph_with(handle.max(0) as u64, |graph| graph.resolve(&authored)).flatten()
-}
+    pub fn title_count(&self, title: String) -> i32 {
+        self.graph.title_count(&title) as i32
+    }
 
-#[uniffi::export]
-pub fn link_graph_title_count(handle: i64, title: String) -> i32 {
-    graph_with(handle.max(0) as u64, |graph| {
-        graph.title_count(&title) as i32
-    })
-    .unwrap_or(0)
-}
+    pub fn links_of(&self, id: String) -> Vec<String> {
+        self.graph.links_of(&id)
+    }
 
-#[uniffi::export]
-pub fn link_graph_links_of(handle: i64, id: String) -> Vec<String> {
-    graph_with(handle.max(0) as u64, |graph| graph.links_of(&id)).unwrap_or_default()
-}
+    pub fn backlinks(&self, id: String) -> Vec<String> {
+        self.graph.backlinks(&id)
+    }
 
-#[uniffi::export]
-pub fn link_graph_backlinks(handle: i64, id: String) -> Vec<String> {
-    graph_with(handle.max(0) as u64, |graph| graph.backlinks(&id)).unwrap_or_default()
-}
-
-#[uniffi::export]
-pub fn link_graph_related(handle: i64, id: String, limit: i32) -> Vec<Related> {
-    graph_with(handle.max(0) as u64, |graph| {
-        graph
+    pub fn related(&self, id: String, limit: i32) -> Vec<Related> {
+        self.graph
             .related(&id, limit.max(0) as usize)
             .into_iter()
             .map(|related| Related {
@@ -645,34 +691,117 @@ pub fn link_graph_related(handle: i64, id: String, limit: i32) -> Vec<Related> {
                 weight: related.weight as i32,
             })
             .collect()
-    })
-    .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct LinkCompletion {
     pub start: i32,
+    pub end: i32,
     pub query: String,
+    pub part: LinkCompletionPart,
+    pub embed: bool,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum LinkCompletionPart {
+    Target,
+    Label,
 }
 
 #[uniffi::export]
 pub fn link_completion(text: String, cursor: i32) -> Option<LinkCompletion> {
     let offsets = Utf16Offsets::new(&text);
-    core::link_completion(&text, offsets.byte_at(cursor)).map(|completion| LinkCompletion {
-        start: offsets.at(completion.start),
-        query: completion.query,
+    let cursor = offsets.byte_at(cursor);
+    let trigger = core::completion_trigger_at(&text, cursor)?;
+    let line_start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+    Some(LinkCompletion {
+        start: offsets.at(line_start + trigger.replace_range.start),
+        end: offsets.at(line_start + trigger.replace_range.end),
+        query: trigger.query,
+        part: match trigger.part {
+            core::CompletionPart::Target => LinkCompletionPart::Target,
+            core::CompletionPart::Label => LinkCompletionPart::Label,
+        },
+        embed: trigger.embed,
+        closed: trigger.closed,
     })
 }
 
 #[uniffi::export]
-pub fn apply_link_completion(text: String, start: i32, query: String, title: String) -> EditorEdit {
+pub fn apply_link_completion(
+    text: String,
+    start: i32,
+    end: i32,
+    part: LinkCompletionPart,
+    embed: bool,
+    closed: bool,
+    title: String,
+) -> EditorEdit {
     let offsets = Utf16Offsets::new(&text);
-    edit_json(core::apply_link_completion(
-        &text,
-        offsets.byte_at(start),
-        &query,
-        &title,
-    ))
+    let byte_start = offsets.byte_at(start);
+    let byte_end = offsets.byte_at(end).max(byte_start);
+    let line_start = text[..byte_start].rfind('\n').map_or(0, |at| at + 1);
+    let line_end = text[byte_start..]
+        .find('\n')
+        .map_or(text.len(), |at| byte_start + at);
+    let line = &text[line_start..line_end];
+    let trigger = core::CompletionTrigger {
+        query: String::new(),
+        replace_range: (byte_start - line_start)..(byte_end - line_start),
+        part: match part {
+            LinkCompletionPart::Target => core::CompletionPart::Target,
+            LinkCompletionPart::Label => core::CompletionPart::Label,
+        },
+        embed,
+        closed,
+    };
+    let patch = core::completion_patch(line, &trigger, &title);
+    let mut updated = String::with_capacity(text.len() + patch.insert.len());
+    updated.push_str(&text[..line_start + patch.range.start]);
+    updated.push_str(&patch.insert);
+    updated.push_str(&text[line_start + patch.range.end..]);
+    let caret = line_start + patch.caret;
+    edit_json(core::Edit {
+        text: updated,
+        start: caret,
+        end: caret,
+    })
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LinkCompletionCandidate {
+    pub id: String,
+    pub title: String,
+    pub updated_at: i64,
+    pub link_count: i32,
+}
+
+#[uniffi::export]
+pub fn rank_link_candidates(
+    candidates: Vec<LinkCompletionCandidate>,
+    query: String,
+    limit: i32,
+) -> Vec<LinkCompletionCandidate> {
+    let candidates: Vec<core::LinkCompletionCandidate> = candidates
+        .into_iter()
+        .map(|candidate| core::LinkCompletionCandidate {
+            id: candidate.id,
+            title: candidate.title,
+            updated_at: candidate.updated_at,
+            link_count: candidate.link_count.max(0) as usize,
+        })
+        .collect();
+    core::rank_link_candidates(&candidates, &query, limit.max(0) as usize)
+        .into_iter()
+        .map(|candidate| LinkCompletionCandidate {
+            id: candidate.id,
+            title: candidate.title,
+            updated_at: candidate.updated_at,
+            link_count: candidate.link_count as i32,
+        })
+        .collect()
 }
 
 #[uniffi::export]
@@ -923,8 +1052,19 @@ pub fn embed_removal_range(body: String, start: i32, length: i32) -> Option<Outl
 }
 
 #[uniffi::export]
-pub fn render_template(body: String, title: String, today: String, yesterday: String) -> String {
-    core::render_template(&body, &title, &today, &yesterday)
+pub fn render_template(
+    body: String,
+    title: String,
+    today: String,
+    yesterday: String,
+    now: Option<String>,
+) -> String {
+    let mut vars = core::TemplateVars::for_day(&title, &today);
+    vars.yesterday = yesterday;
+    if let Some(now) = now {
+        vars.now = now;
+    }
+    core::render_template_with(&body, &vars)
 }
 
 #[uniffi::export]
@@ -940,6 +1080,35 @@ pub fn daily_date(
         template.as_deref(),
         &title,
     )
+}
+
+#[uniffi::export]
+pub fn daily_start_hour(value: Option<String>) -> i32 {
+    i32::from(core::daily_start_hour(value.as_deref()))
+}
+
+#[uniffi::export]
+pub fn daily_date_for_time(local_date: String, hour: i32, start_hour: i32) -> String {
+    let hour = hour.clamp(0, 23) as u8;
+    let start_hour = start_hour.clamp(0, i32::from(u8::MAX)) as u8;
+    core::daily_date_for_time(&local_date, hour, start_hour)
+}
+
+#[uniffi::export]
+pub fn daily_priority_match(
+    period: Option<String>,
+    date: Option<String>,
+    template: Option<String>,
+    title: String,
+    wanted: String,
+) -> i32 {
+    i32::from(core::daily_priority_match(
+        period.as_deref(),
+        date.as_deref(),
+        template.as_deref(),
+        &title,
+        &wanted,
+    ))
 }
 
 #[uniffi::export]

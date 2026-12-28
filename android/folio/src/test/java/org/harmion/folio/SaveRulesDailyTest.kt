@@ -3,6 +3,7 @@ package org.harmion.folio
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.time.ZonedDateTime
 
 /** How a date title finds its daily page without taking over an ordinary page. */
 class SaveRulesDailyTest {
@@ -54,6 +55,34 @@ class SaveRulesDailyTest {
     fun `a daily for another day does not match`() {
         val daily = page("d", "2026-11-30", "period" to "daily", "date" to "2026-11-30")
         assertNull(findDailyPage(listOf(daily), "2026-12-01"))
+    }
+
+    @Test
+    fun `a page with a date for another day is not reused by its title`() {
+        val other = page("o", "2026-12-01", "date" to "2026-12-02")
+        assertNull(findDailyPage(listOf(other), "2026-12-01"))
+    }
+
+    @Test
+    fun `a non-daily period is never reused by its title`() {
+        val weekly = page("w", "2026-12-01", "period" to "weekly", "date" to "2026-12-02")
+        assertNull(findDailyPage(listOf(weekly), "2026-12-01"))
+    }
+
+    @Test
+    fun `the daily day start hour shifts the effective today`() {
+        val settings =
+            Page(
+                id = "s",
+                title = "",
+                body = "",
+                kinds = setOf("wiki", "folio-settings"),
+                updatedAt = 0,
+                attributes = listOf(PageAttribute("user", "daily-day-start-hour", "5")),
+            )
+        val now = ZonedDateTime.parse("2026-12-22T04:30:00+09:00")
+        assertEquals(5, dailyStartHour(listOf(settings)))
+        assertEquals("2026-12-21", dailyToday(listOf(settings), now).toString())
     }
 
     @Test

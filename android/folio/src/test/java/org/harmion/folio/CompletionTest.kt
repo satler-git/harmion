@@ -7,13 +7,14 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class CompletionTest {
-    private fun page(title: String) =
-        Page(id = title, title = title, body = "", kinds = emptySet(), updatedAt = 0)
+    private fun page(title: String, updated: Long = 0) =
+        Page(id = title, title = title, body = "", kinds = emptySet(), updatedAt = updated)
 
     @Test
     fun `an open bracket starts a completion`() {
         val completion = linkCompletion("abc [[foo", 9)!!
-        assertEquals(4, completion.start)
+        assertEquals(6, completion.start)
+        assertEquals(9, completion.end)
         assertEquals("foo", completion.query)
     }
 
@@ -25,19 +26,22 @@ class CompletionTest {
     }
 
     @Test
-    fun `a cursor inside a closed link keeps the whole inner query`() {
-        for (cursor in listOf(2, 5, 6)) {
-            val completion = linkCompletion("[[foo]]", cursor)!!
-            assertEquals(0, completion.start)
-            assertEquals("foo", completion.query)
-            assertEquals(7, completion.end)
-        }
+    fun `a cursor before the closing brackets keeps the whole inner query`() {
+        val atStart = linkCompletion("[[foo]]", 2)!!
+        assertEquals(2, atStart.start)
+        assertEquals(5, atStart.end)
+        assertEquals("", atStart.query)
+        val inside = linkCompletion("[[foo]]", 5)!!
+        assertEquals(2, inside.start)
+        assertEquals(5, inside.end)
+        assertEquals("foo", inside.query)
+        assertNull(linkCompletion("[[foo]]", 6))
     }
 
     @Test
     fun `applying from inside a closed link does not leave an extra bracket`() {
-        val value = TextFieldValue("[[foo]]", TextRange(6))
-        val result = applyLinkCompletion(value, linkCompletion(value.text, 6)!!, "Alpha")
+        val value = TextFieldValue("[[foo]]", TextRange(5))
+        val result = applyLinkCompletion(value, linkCompletion(value.text, 5)!!, "Alpha")
         assertEquals("[[Alpha]]", result.text)
         assertEquals(result.text.length, result.selection.start)
     }
@@ -55,25 +59,18 @@ class CompletionTest {
     }
 
     @Test
-    fun `equal match strength is ordered by frecency`() {
-        val now = 1_000_000_000_000L
-        val pages = listOf(page("Alpha"), page("Alpine"))
-        val visits = mapOf("Alpine" to Visit(10, now))
+    fun `equal match strength uses the core update-time tie break`() {
+        val pages = listOf(page("Alpha", updated = 1), page("Alpine", updated = 2))
         assertEquals(
             listOf("Alpine", "Alpha"),
-            linkCandidates(pages, "Al", visits = visits, now = now).map { it.title },
+            linkCandidates(pages, "Al").map { it.title },
         )
     }
 
     @Test
-    fun `an empty query starts with the most frecent page`() {
-        val now = 1_000_000_000_000L
-        val pages = (1..10).map { page("P$it") }
-        val visits = mapOf("P8" to Visit(20, now))
-        assertEquals(
-            "P8",
-            linkCandidates(pages, "", visits = visits, now = now).first().title,
-        )
+    fun `an empty query starts with the most recently updated page`() {
+        val pages = (1..10).map { page("P$it", updated = it.toLong()) }
+        assertEquals("P10", linkCandidates(pages, "").first().title)
     }
 
     @Test
@@ -122,6 +119,30 @@ class CompletionTest {
         val value = TextFieldValue("![[Al", TextRange(5))
         val result = applyLinkCompletion(value, linkCompletion(value.text, 5)!!, "Alpha")
         assertEquals("![[Alpha]]", result.text)
+    }
+
+    @Test
+    fun `code fences and inline code do not open completion`() {
+        assertNull(linkCompletion("`[[foo`", 6))
+        assertNull(linkCompletion("```\n[[foo\n```", 9))
+    }
+
+    @Test
+    fun `completing a target keeps the authored alias`() {
+        val value = TextFieldValue("[[Target|alias]]", TextRange(8))
+        val completion = linkCompletion(value.text, value.selection.start)!!
+        assertEquals("Target", completion.query)
+        val result = applyLinkCompletion(value, completion, "New")
+        assertEquals("[[New|alias]]", result.text)
+    }
+
+    @Test
+    fun `completing a label changes only the label`() {
+        val value = TextFieldValue("[[Target|alias]]", TextRange(12))
+        val completion = linkCompletion(value.text, value.selection.start)!!
+        assertEquals("ali", completion.query)
+        val result = applyLinkCompletion(value, completion, "Label")
+        assertEquals("[[Target|Label]]", result.text)
     }
 
     @Test

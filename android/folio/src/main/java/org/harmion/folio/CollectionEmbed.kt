@@ -68,7 +68,7 @@ internal fun CollectionEmbed(
         return
     }
     val state by model.state.collectAsStateWithLifecycle()
-    val result by produceState<Result<List<Page>>?>(null, model, terms, path, state.status, state.live, state.cached) {
+    val result by produceState<Result<CollectionResult>?>(null, model, terms, path, state.status, state.live, state.cached) {
         value = null
         try {
             model.readCollection(terms, path, state.live) { value = Result.success(it) }
@@ -78,8 +78,9 @@ internal fun CollectionEmbed(
             value = Result.failure(error)
         }
     }
-    val pages = result?.getOrNull().orEmpty()
-    if (pages.isEmpty() && onRemove == null && result?.isSuccess == true) return
+    val collection = result?.getOrNull()
+    val pages = collection?.pages.orEmpty()
+    if (collection != null && pages.isEmpty() && onRemove == null) return
     CapFrame(
         title = stringResource(R.string.embed_kind_query),
         kind = "",
@@ -105,6 +106,14 @@ internal fun CollectionEmbed(
                     Text(stringResource(R.string.action_open_page))
                 }
             }
+        }
+        val hidden = collection?.hidden ?: 0
+        if (hidden > 0) {
+            Text(
+                text = stringResource(R.string.embed_more_items, hidden),
+                color = FolioColors.OnSurfaceVariant,
+                fontSize = 13.sp,
+            )
         }
     }
     if (editing && onEditQuery != null) {
