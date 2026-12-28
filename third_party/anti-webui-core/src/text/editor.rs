@@ -289,6 +289,8 @@ pub type ShownPreedit = (Range<usize>, Option<(usize, usize)>);
 /// what of the selection, the pre-edit and the caret is on it.
 pub struct RowLink {
     pub host: NodeId,
+    /// The text version this link was made for.
+    version: u64,
     /// The parts that are shown: where each starts in the shown text and in the line, and how long
     /// it is, in order.
     pieces: Vec<(usize, usize, usize)>,
@@ -665,7 +667,18 @@ impl EditorData {
 
     pub fn selected_text(&self) -> &str {
         let (a, b) = self.selection_range();
-        &self.text[a..b]
+        debug_assert!(
+            a <= b
+                && b <= self.text.len()
+                && self.text.is_char_boundary(a)
+                && self.text.is_char_boundary(b),
+            "selection {a}..{b} is not on UTF-8 boundaries (anchor {}, focus {}, len {})",
+            self.anchor,
+            self.focus,
+            self.text.len()
+        );
+        let range = self.boundary_range(a..b);
+        &self.text[range]
     }
 
     fn moved(&mut self) {
@@ -678,10 +691,22 @@ impl EditorData {
         floor_char_boundary(&self.text, i.min(self.text.len()))
     }
 
-    /// Selects from one byte to another, kept inside of the text and on its characters.
-    pub fn select(&mut self, anchor: usize, focus: usize) {
+    /// A range clamped to the text and floored to UTF-8 character boundaries.
+    fn boundary_range(&self, range: Range<usize>) -> Range<usize> {
+        let start = floor_char_boundary(&self.text, range.start.min(self.text.len()));
+        let end = floor_char_boundary(&self.text, range.end.min(self.text.len())).max(start);
+        start..end
+    }
+
+    /// Keeps both selection ends on grapheme boundaries in the current text.
+    fn set_selection(&mut self, anchor: usize, focus: usize) {
         self.anchor = floor_grapheme_boundary(&self.text, anchor);
         self.focus = floor_grapheme_boundary(&self.text, focus);
+    }
+
+    /// Selects from one byte to another, kept inside of the text and on its characters.
+    pub fn select(&mut self, anchor: usize, focus: usize) {
+        self.set_selection(anchor, focus);
         self.goal_x = None;
         self.moved();
     }
@@ -787,6 +812,17 @@ impl EditorData {
 
     /// Replaces `range` with `s` as one step of undo, and puts the caret after it.
     fn edit(&mut self, range: Range<usize>, s: &str, kind: EditKind) {
+        debug_assert!(
+            range.start <= range.end
+                && range.end <= self.text.len()
+                && self.text.is_char_boundary(range.start)
+                && self.text.is_char_boundary(range.end),
+            "edit range {range:?} is not on UTF-8 boundaries (anchor {}, focus {}, len {})",
+            self.anchor,
+            self.focus,
+            self.text.len()
+        );
+        let range = self.boundary_range(range);
         let before = (self.anchor, self.focus);
         let removed = self.text[range.clone()].to_owned();
         self.apply(range.start, range.len(), s);
@@ -824,8 +860,7 @@ impl EditorData {
                 i
             }
         };
-        self.anchor = floor_grapheme_boundary(&self.text, follow(before.0));
-        self.focus = floor_grapheme_boundary(&self.text, follow(before.1));
+        self.set_selection(follow(before.0), follow(before.1));
         self.last_edit = EditKind::Other;
         self.record(
             EditKind::Other,
@@ -851,8 +886,7 @@ impl EditorData {
         focus: usize,
     ) -> EditorOutcome {
         let out = self.replace(range, s);
-        self.anchor = floor_grapheme_boundary(&self.text, anchor);
-        self.focus = floor_grapheme_boundary(&self.text, focus);
+        self.set_selection(anchor, focus);
         self.goal_x = None;
         self.scroll_to_caret = false;
         if out.changed {
@@ -945,8 +979,7 @@ impl EditorData {
         }
         let at = self.clamp(at);
         self.edit(at..at, &s, EditKind::Other);
-        self.anchor = at;
-        self.focus = at + s.len();
+        self.set_selection(at, at + s.len());
         if let Some(step) = self.undo.last_mut() {
             step.after = (self.anchor, self.focus);
         }
@@ -963,10 +996,9 @@ impl EditorData {
         let moved = self.text[a..b].to_owned();
         let at = self.clamp(at);
         self.apply(a, b - a, "");
-        let to = if at > b { at - moved.len() } else { at };
+        let to = self.clamp(if at > b { at - moved.len() } else { at });
         self.apply(to, 0, &moved);
-        self.anchor = to;
-        self.focus = to + moved.len();
+        self.set_selection(to, to + moved.len());
         self.redo.clear();
         self.undo.push(Step {
             changes: vec![
@@ -1053,13 +1085,12 @@ impl EditorData {
         if changes.is_empty() {
             return EditorOutcome::default();
         }
-        self.anchor = floor_grapheme_boundary(&self.text, anchor);
-        self.focus = floor_grapheme_boundary(&self.text, focus);
+        self.set_selection(anchor, focus);
         self.redo.clear();
         self.undo.push(Step {
             changes,
             before,
-            after: (anchor, focus),
+            after: (self.anchor, self.focus),
         });
         self.last_edit = EditKind::Other;
         EditorOutcome::CHANGED
@@ -1074,13 +1105,13 @@ impl EditorData {
             for c in step.changes.iter().rev() {
                 self.apply(c.at, c.inserted.len(), &c.removed);
             }
-            (self.anchor, self.focus) = step.before;
+            self.set_selection(step.before.0, step.before.1);
             self.redo.push(step);
         } else {
             for c in &step.changes {
                 self.apply(c.at, c.removed.len(), &c.inserted);
             }
-            (self.anchor, self.focus) = step.after;
+            self.set_selection(step.after.0, step.after.1);
             self.undo.push(step);
         }
         self.last_edit = EditKind::Other;
@@ -1177,8 +1208,8 @@ impl EditorData {
                 let sel = (self.anchor, self.focus);
                 self.edit(b..end, "", EditKind::Other);
                 self.edit(start..a, "", EditKind::Other);
-                self.anchor = start;
-                self.focus = start + (sel.1.max(sel.0) - sel.0.min(sel.1));
+                let selected = sel.1.max(sel.0) - sel.0.min(sel.1);
+                self.set_selection(start, start + selected);
                 out = EditorOutcome::CHANGED;
             }
         }
@@ -1210,13 +1241,11 @@ impl EditorData {
     pub fn ime_state(&self, caret: RectI) -> ImeState {
         const MAX: usize = 4000;
         let (lo, hi) = self.selection_range();
-        let mut start = lo.saturating_sub(MAX / 2);
-        let mut end = (hi + MAX / 2).min(self.text.len());
+        let start = floor_char_boundary(&self.text, lo.saturating_sub(MAX / 2));
+        let mut end = floor_char_boundary(&self.text, (hi + MAX / 2).min(self.text.len()));
         if end - start > MAX {
-            end = start + MAX;
+            end = floor_char_boundary(&self.text, start + MAX);
         }
-        start = floor_char_boundary(&self.text, start);
-        end = floor_char_boundary(&self.text, end);
         let clamp = |i: usize| i.clamp(start, end) - start;
         ImeState {
             surrounding: self.text[start..end].to_owned(),
@@ -1450,9 +1479,11 @@ fn link_of(
     d: &Display,
     preedit: Option<&Preedit>,
     hanging_indent: f32,
+    version: u64,
 ) -> RowLink {
     RowLink {
         host,
+        version,
         pieces: d.pieces.clone(),
         len: line.len(),
         shown: d.shown,
@@ -1517,7 +1548,7 @@ fn build_row(
                     baseline: None,
                 })
                 .collect();
-            let link = link_of(host, line, &d, preedit.map(|p| p.1), look.hanging_indent);
+            let link = link_of(host, line, &d, preedit.map(|p| p.1), look.hanging_indent, 0);
             let mut node = text_node(d.text);
             if let NodeKind::Text(t) = &mut node.kind {
                 t.rich = Some(Box::new(RichData {
@@ -1606,10 +1637,17 @@ fn refill(
         return;
     }
     let d = display(line, look, preedit.map(|(p, pe)| (p, pe.text.as_str())));
-    let link = link_of(host, line, &d, preedit.map(|p| p.1), look.hanging_indent);
     if let Some(n) = doc.nodes.get_mut(text)
         && let NodeKind::Text(t) = &mut n.kind
     {
+        let link = link_of(
+            host,
+            line,
+            &d,
+            preedit.map(|p| p.1),
+            look.hanging_indent,
+            t.version + 1,
+        );
         t.text = d.text;
         t.version += 1;
         t.rich = Some(Box::new(RichData {
@@ -2640,6 +2678,12 @@ pub(crate) fn dispose_rows(host: NodeId) {
 // ---------------------------------------------------------------------------------------------
 // Where things are
 
+/// Whether a text node's link and shaped layout are both for its current version.
+fn layout_matches(t: &TextData) -> bool {
+    t.row.as_deref().is_some_and(|row| row.version == t.version)
+        && t.layout.version() == Some(t.version)
+}
+
 /// A row's text node, with its layout and link, when it is laid out.
 fn laid_out<'a>(
     doc: &'a Document,
@@ -2650,7 +2694,7 @@ fn laid_out<'a>(
     }
     let n = doc.nodes.get(slot.text?)?;
     match &n.kind {
-        NodeKind::Text(t) => Some((n, &t.layout, t.row.as_deref()?)),
+        NodeKind::Text(t) if layout_matches(t) => Some((n, &t.layout, t.row.as_deref()?)),
         _ => None,
     }
 }
@@ -2675,6 +2719,9 @@ pub(crate) fn caret_rect(doc: &Document, host: NodeId, width: i32) -> Option<Rec
     let NodeKind::Text(t) = &n.kind else {
         return None;
     };
+    if !layout_matches(t) {
+        return None;
+    }
     let at = t.row.as_ref()?.caret?;
     if n.held {
         return None;
@@ -2695,6 +2742,9 @@ pub(crate) fn caret_on_edge_lines(doc: &Document, host: NodeId) -> Option<(bool,
     let NodeKind::Text(t) = &n.kind else {
         return None;
     };
+    if !layout_matches(t) {
+        return None;
+    }
     let at = t.row.as_ref()?.caret?;
     let lines = visual_lines(&t.layout);
     if lines.is_empty() {
@@ -2893,10 +2943,12 @@ pub(crate) fn move_caret(
                     let y = (c.y + c.height / 2 - n.abs.y) as f32;
                     let x = if end { 1e7 } else { -1e7 };
                     let (at, _) = layout.hit(x, y);
-                    let at = link.to_source(at);
+                    let line_text = &e.text[line.clone()];
+                    let at =
+                        floor_char_boundary(line_text, link.to_source(at).min(line_text.len()));
                     // The end of a line that wraps is before the space it wraps at.
                     let at = if end && at < link.len && line.start + at > e.focus {
-                        e.text[line.start..line.start + at]
+                        line_text[..at]
                             .trim_end_matches(' ')
                             .len()
                             .max(e.focus - line.start)
@@ -3009,10 +3061,10 @@ pub(crate) fn pointer_down(doc: &mut Document, host: NodeId, p: PointF, clicks: 
         }
     };
     if extend && granularity == Granularity::Char {
-        e.focus = at;
+        let anchor = e.anchor;
+        e.set_selection(anchor, at);
     } else {
-        e.anchor = a;
-        e.focus = b;
+        e.set_selection(a, b);
     }
     e.drag = Some((granularity, a, b));
     e.goal_x = None;
@@ -3040,15 +3092,14 @@ pub(crate) fn pointer_drag(doc: &mut Document, host: NodeId, p: PointF) -> bool 
             (r.start, (r.end + 1).min(e.text.len()))
         }
     };
-    if granularity == Granularity::Char {
-        e.focus = at;
+    let (anchor, focus) = if granularity == Granularity::Char {
+        (e.anchor, at)
     } else if a < ia {
-        e.anchor = ib;
-        e.focus = a;
+        (ib, a)
     } else {
-        e.anchor = ia;
-        e.focus = b;
-    }
+        (ia, b)
+    };
+    e.set_selection(anchor, focus);
     let moved = before != (e.anchor, e.focus);
     if moved {
         e.moved();
@@ -3157,6 +3208,11 @@ fn word_tokens(text: &str) -> Vec<(usize, usize, WordClass)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Ui;
+    use crate::event::{Key, KeyEvent, Modifiers, NamedKey, PointerButton, WindowEvent};
+    use crate::geometry::{Scale, SizeI};
+    use crate::reactive::signal;
+    use crate::view::{EditorRef, NodeRef, editor_ref, node_ref, text_editor};
 
     fn editor(text: &str) -> EditorData {
         let mut e = EditorData::new();
@@ -3164,6 +3220,110 @@ mod tests {
         e.undo.clear();
         e.select(0, 0);
         e
+    }
+
+    fn assert_boundaries(e: &EditorData) {
+        assert!(
+            e.anchor <= e.text.len(),
+            "anchor {} > len {}",
+            e.anchor,
+            e.text.len()
+        );
+        assert!(
+            e.focus <= e.text.len(),
+            "focus {} > len {}",
+            e.focus,
+            e.text.len()
+        );
+        assert!(
+            e.text.is_char_boundary(e.anchor),
+            "anchor {} is inside a character (len {})",
+            e.anchor,
+            e.text.len()
+        );
+        assert!(
+            e.text.is_char_boundary(e.focus),
+            "focus {} is inside a character (len {})",
+            e.focus,
+            e.text.len()
+        );
+    }
+
+    fn editor_ui(text: &str) -> (Ui, EditorRef, NodeRef) {
+        let value = signal(text.to_owned());
+        let editor = editor_ref();
+        let host = node_ref();
+        let mut ui = Ui::new(move || {
+            text_editor()
+                .value(value)
+                .editor_ref(editor)
+                .node_ref(host)
+                .w_full()
+        });
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(640, 900),
+            scale: Scale(100),
+        });
+        ui.handle_event(WindowEvent::Focused(true));
+        ui.update();
+        host.focus();
+        ui.update();
+        (ui, editor, host)
+    }
+
+    fn row_rect(host: NodeRef) -> RectI {
+        let host = host.get().expect("editor node");
+        with_doc(|d| {
+            let row = d.nodes[host].children.first().copied().expect("editor row");
+            d.window_rect(row).expect("row laid out")
+        })
+    }
+
+    fn assert_editor_boundaries(editor: EditorRef) {
+        let (anchor, focus, text) = editor
+            .with(|e| (e.anchor, e.focus, e.text.to_string()))
+            .expect("editor");
+        assert!(anchor <= text.len(), "anchor {anchor} > len {}", text.len());
+        assert!(focus <= text.len(), "focus {focus} > len {}", text.len());
+        assert!(
+            text.is_char_boundary(anchor),
+            "anchor {anchor} is inside a character"
+        );
+        assert!(
+            text.is_char_boundary(focus),
+            "focus {focus} is inside a character"
+        );
+    }
+
+    fn point_hitting(host: NodeRef, target: usize) -> PointF {
+        let id = host.get().expect("editor node");
+        let (x, y, caret) = with_doc(|d| {
+            let e = d.get(id)?.editor()?;
+            let (n, layout, _) = laid_out(d, &e.rows[0])?;
+            Some((
+                n.abs.x,
+                n.abs.y,
+                layout.caret_rect(target, Affinity::Downstream, 1),
+            ))
+        })
+        .expect("row text laid out");
+        let y = y as f32 + caret.y as f32 + caret.height as f32 / 2.0;
+        for dx in -4..=16 {
+            let p = PointF::new(x as f32 + caret.x as f32 + dx as f32, y);
+            if with_doc(|d| hit(d, id, p)) == Some(target) {
+                return p;
+            }
+        }
+        let rect = row_rect(host);
+        for y in (rect.y..rect.y + rect.height).step_by(4) {
+            for x in rect.x..rect.x + rect.width {
+                let p = PointF::new(x as f32 + 0.5, y as f32 + 0.5);
+                if with_doc(|d| hit(d, id, p)) == Some(target) {
+                    return p;
+                }
+            }
+        }
+        panic!("no point hits offset {target}");
     }
 
     #[test]
@@ -3335,7 +3495,7 @@ mod tests {
         assert_eq!(d.shown, 13);
         let spans: Vec<_> = d.spans.iter().map(|s| s.range.clone()).collect();
         assert_eq!(spans, [0..4, 9..13]);
-        let link = link_of(NodeId::default(), line, &d, None, 0.0);
+        let link = link_of(NodeId::default(), line, &d, None, 0.0, 0);
         assert_eq!(link.to_display(2), 0);
         assert_eq!(link.to_display(0), 0);
         assert_eq!(link.to_display(7), 4);
@@ -3376,7 +3536,7 @@ mod tests {
         assert_eq!(d.text, "a  b ");
         assert_eq!(d.boxes.len(), 1);
         assert_eq!(d.boxes[0].0, 2);
-        let link = link_of(NodeId::default(), "a ![x](y) b", &d, None, 0.0);
+        let link = link_of(NodeId::default(), "a ![x](y) b", &d, None, 0.0, 0);
         assert_eq!(link.to_source(2), 2);
         assert_eq!(link.to_source(3), 10);
     }
@@ -3450,7 +3610,220 @@ mod tests {
             ..Default::default()
         };
         let d = display("text", &look, None);
-        let link = link_of(NodeId::default(), "text", &d, None, look.hanging_indent);
+        let link = link_of(NodeId::default(), "text", &d, None, look.hanging_indent, 0);
         assert_eq!(link.hanging_indent, 18.0);
+    }
+
+    #[test]
+    fn non_boundary_caret_offsets_are_floored_before_insertion() {
+        let text = format!("{}き", "あ".repeat(97));
+        assert_eq!(text.find('き'), Some(291));
+        assert_eq!(&text.as_bytes()[291..294], "き".as_bytes());
+
+        let mut e = editor(&text);
+        e.select(292, 292);
+        assert_eq!((e.anchor, e.focus), (291, 291));
+        assert_boundaries(&e);
+        e.insert("きいうえお");
+        assert_boundaries(&e);
+
+        e.select(0, 292);
+        assert_eq!(e.focus, 291);
+        assert_eq!(e.selected_text(), &text[..291]);
+        e.insert("x");
+        assert_boundaries(&e);
+        for _ in 0..50 {
+            e.insert("あ");
+            e.delete(false, false);
+            assert_boundaries(&e);
+        }
+    }
+
+    #[test]
+    fn stale_layout_hit_does_not_map_an_old_offset_into_a_new_link() {
+        let (mut ui, editor, host) = editor_ui(&"a".repeat(400));
+        let p = point_hitting(host, 292);
+        let host_id = host.get().expect("editor node");
+        let new_text = format!("{}き", "あ".repeat(97));
+        let out = with_doc(|d| {
+            d.get_mut(host_id)
+                .and_then(Node::editor_mut)
+                .map(|e| e.set_text(&new_text))
+        })
+        .expect("editor");
+        assert!(out.changed);
+        crate::text::editor::after_edit(host_id, out);
+        assert!(
+            with_doc(|d| d.dirty.layout),
+            "the text change must leave the layout dirty"
+        );
+
+        let at = with_doc(|d| hit(d, host_id, p)).expect("hit in the stale layout");
+        let text = editor.text();
+        assert_eq!(text, new_text);
+        assert!(
+            text.is_char_boundary(at),
+            "stale hit returned {at}, inside a character of {text:?}"
+        );
+
+        ui.update();
+        let at = with_doc(|d| hit(d, host_id, p)).expect("hit after layout");
+        assert!(text.is_char_boundary(at));
+    }
+
+    #[test]
+    fn a_text_update_during_a_press_keeps_the_caret_on_character_boundaries() {
+        let (mut ui, editor, host) = editor_ui(&"a".repeat(400));
+        let p = point_hitting(host, 2);
+        ui.handle_event(WindowEvent::PointerButton {
+            position: p,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 1,
+        });
+        ui.handle_event(WindowEvent::Key(KeyEvent {
+            key: Key::Named(NamedKey::Home),
+            text: None,
+            modifiers: Modifiers::default(),
+            pressed: true,
+            repeat: false,
+        }));
+        let inserted = "あ".repeat(20);
+        ui.handle_event(WindowEvent::Key(KeyEvent {
+            key: Key::Character(inserted.clone()),
+            text: Some(inserted),
+            modifiers: Modifiers::default(),
+            pressed: true,
+            repeat: false,
+        }));
+        assert!(
+            with_doc(|d| d.dirty.layout),
+            "typing while the button is held must leave the layout dirty"
+        );
+
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: p,
+            modifiers: Modifiers::default(),
+        });
+        assert_editor_boundaries(editor);
+        ui.handle_event(WindowEvent::Ime(ImeUpdate {
+            preedit: None,
+            commit: Some("き".into()),
+            delete_surrounding: None,
+        }));
+        assert_editor_boundaries(editor);
+    }
+
+    #[test]
+    fn moving_a_multibyte_selection_floors_the_destination() {
+        let mut e = editor("aあbい");
+        e.select(1, 4);
+        assert_eq!(e.selected_text(), "あ");
+        assert!(e.move_selection(6).changed);
+        assert_eq!(&*e.text, "abあい");
+        assert_eq!((e.anchor, e.focus), (2, 5));
+        assert_eq!(e.selected_text(), "あ");
+        assert_boundaries(&e);
+    }
+
+    #[test]
+    fn undo_and_redo_of_indent_restore_grapheme_boundaries() {
+        for (text, inside) in [("  あ\u{3099}x", 5usize), ("  👩‍🔬x", 6usize)] {
+            let mut e = editor(text);
+            e.put_caret(inside, false);
+            assert_eq!(e.focus, inside);
+            assert!(e.indent(true).changed);
+            assert_boundaries(&e);
+            assert_eq!(
+                e.focus,
+                floor_grapheme_boundary(&e.text, e.focus),
+                "indent must floor the caret for {text:?}"
+            );
+            e.undo();
+            e.redo();
+            assert_boundaries(&e);
+            assert_eq!(
+                e.focus,
+                floor_grapheme_boundary(&e.text, e.focus),
+                "redo must restore a grapheme boundary for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_end_on_a_wrapped_japanese_line_stays_on_a_character_boundary() {
+        let text = format!("{} {}", "あ".repeat(120), "い".repeat(120));
+        let (mut ui, editor, _host) = editor_ui(&text);
+        ui.handle_event(WindowEvent::Key(KeyEvent {
+            key: Key::Named(NamedKey::End),
+            text: None,
+            modifiers: Modifiers::default(),
+            pressed: true,
+            repeat: false,
+        }));
+        let (anchor, focus, current) = editor
+            .with(|e| (e.anchor, e.focus, e.text.to_string()))
+            .expect("editor");
+        assert_eq!(anchor, focus);
+        assert!(focus > 0);
+        assert!(focus < current.len());
+        assert!(current.is_char_boundary(focus));
+    }
+
+    #[test]
+    fn ime_state_stays_within_four_thousand_bytes_after_flooring() {
+        let text = format!("{}{}", "あ".repeat(1000), "a".repeat(2001));
+        let mut e = editor(&text);
+        e.select(3000, 3001);
+        let state = e.ime_state(RectI::default());
+        assert!(
+            state.surrounding.len() <= 4000,
+            "surrounding was {} bytes",
+            state.surrounding.len()
+        );
+        assert!(state.cursor <= state.surrounding.len());
+        assert!(state.anchor <= state.surrounding.len());
+        assert!(state.surrounding.is_char_boundary(state.cursor));
+        assert!(state.surrounding.is_char_boundary(state.anchor));
+    }
+
+    #[test]
+    fn row_link_mappings_stay_on_character_boundaries() {
+        let line = "**あいう** と `コード` です";
+        let look = LineLook {
+            replace: vec![(0..2, None), (11..13, None), (18..19, None), (28..29, None)],
+            ..Default::default()
+        };
+        let preedit = Preedit {
+            text: "き".into(),
+            cursor: None,
+        };
+        let d = display(line, &look, Some((22, "き")));
+        let link = link_of(
+            NodeId::default(),
+            line,
+            &d,
+            Some(&preedit),
+            look.hanging_indent,
+            0,
+        );
+        for at in 0..=d.text.len() {
+            if d.text.is_char_boundary(at) {
+                let src = link.to_source(at);
+                assert!(src <= line.len());
+                assert!(line.is_char_boundary(src), "to_source({at}) returned {src}");
+            }
+        }
+        for at in 0..=line.len() {
+            if line.is_char_boundary(at) {
+                let disp = link.to_display(at);
+                assert!(disp <= d.text.len());
+                assert!(
+                    d.text.is_char_boundary(disp),
+                    "to_display({at}) returned {disp}"
+                );
+            }
+        }
     }
 }

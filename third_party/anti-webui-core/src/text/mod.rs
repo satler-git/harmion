@@ -671,6 +671,11 @@ pub struct TextLayout {
 }
 
 impl TextLayout {
+    /// The text version this layout was shaped from, if it has been shaped yet.
+    pub(crate) fn version(&self) -> Option<u64> {
+        self.key.as_ref().map(|key| key.version)
+    }
+
     /// Reshapes only if the text version or the style changed. Returns whether it reshaped.
     pub fn shape(
         &mut self,

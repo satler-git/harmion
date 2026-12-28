@@ -1089,11 +1089,13 @@ impl Ui {
         if self.drag_moved(p) {
             return;
         }
-        // Hit testing needs a fresh layout; during a drag the captured target is known and the
-        // previous frame's geometry is good enough, so moves don't force a re-layout each.
+        // Hit testing needs a fresh layout. During a drag the captured target is known, so moves
+        // only re-layout when a text edit has made the layout dirty since the last frame.
         if self.press.is_none() {
             self.ensure_layout();
             self.update_hover(p);
+        } else if with_doc(|d| d.dirty.layout) {
+            self.ensure_layout();
         }
         let drag = self.press.as_ref().map(|pr| pr.drag).unwrap_or(Drag::None);
         if let Drag::SelectedText(origin, start) = drag

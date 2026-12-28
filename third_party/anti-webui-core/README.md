@@ -25,9 +25,17 @@ Changes from upstream:
   `TextInput` and editors. Dashed underlines are supported through
   `LineLook::dashed`, `SpanData::dashed_underline` and painter runs of 2
   logical pixels on and 3 off at 65% opacity.
-- Text editing (`text/editor.rs`, `view.rs`): caret offsets selected or followed
-  by replace/undo are floored to grapheme cluster boundaries, so a caret mapped
-  from another view never lands inside a combining or emoji sequence.
+- Text editing (`text/editor.rs`, `text/mod.rs`, `ui.rs`, `view.rs`): caret
+  offsets selected or followed by replace/undo are floored to grapheme cluster
+  boundaries, and every selection write (pointer, IME delete-surrounding,
+  indent, undo/redo) uses the same normalization. `TextLayout` exposes its
+  shaped version and `RowLink` stores the text version it was built for, so
+  hit testing and caret movement fall back instead of mixing an old layout with
+  a new link; pointer moves also ensure a dirty layout before hit testing.
+  `edit` and `selected_text` debug-assert char boundaries and safely floor and
+  clamp in release builds. `ime_state` floors its endpoints before enforcing
+  the 4000-byte surrounding-text cap, and `LineEnd`/`move_selection` floor their
+  byte positions before slicing or moving text.
   `EditorRef::replace_and_select_without_scroll` edits data away from the caret
   without moving or scrolling it. Word motion and deletion use
   Neovim-style classes (whitespace, symbols, alphanumerics, hiragana, katakana,
