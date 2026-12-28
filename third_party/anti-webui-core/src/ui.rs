@@ -512,7 +512,12 @@ impl Ui {
     pub fn needs_redraw(&self) -> bool {
         crate::window::activate(self.window);
         self.animating()
-            || with_doc(|d| d.dirty.paint || !d.scrolled.is_empty() || Self::needs_update(d))
+            || with_doc(|d| {
+                d.dirty.paint
+                    || d.pending_focus.is_some()
+                    || !d.scrolled.is_empty()
+                    || Self::needs_update(d)
+            })
     }
 
     /// Whether frames must keep coming even if nothing else changes. See [`Ui::animate`].

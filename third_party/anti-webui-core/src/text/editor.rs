@@ -2823,12 +2823,17 @@ pub(crate) fn reveal_line(doc: &mut Document, host: NodeId, line: usize) {
     if s.lines == 0 || hs.tops.len() != s.len() + 1 {
         return;
     }
-    let row = s.row_of_line(line.min(s.lines - 1));
+    let line = line.min(s.lines - 1);
+    let row = s.row_of_line(line);
     let Some(top) = doc.window_rect(first) else {
         return;
     };
-    let height = (hs.tops[row + 1] - hs.tops[row]).max(1) as i32;
-    let y = top.y + hs.tops[row] as i32;
+    let row_height = (hs.tops[row + 1] - hs.tops[row]).max(1);
+    let row_lines = s.lines_of(row).max(1);
+    let line_in_row = line.saturating_sub(s.first_line(row)).min(row_lines - 1);
+    let line_height = (row_height / row_lines as i64).max(1);
+    let height = line_height as i32;
+    let y = top.y + hs.tops[row] as i32 + (line_in_row as i64 * line_height) as i32;
     let width = doc.get(first).map_or(1, |n| n.rect.width.max(1));
     crate::ui::scroll_rect_into_view(doc, host, RectI::new(top.x, y, width, height));
 }
