@@ -375,6 +375,19 @@ fn save_batch_rpc(
     }
 }
 
+/// Serializes a node write with other node writes and the node subscription
+/// pump's apply transactions. The gate is acquired without holding the store
+/// mutex, matching the save-batch path.
+fn with_node_gate<T>(
+    state: &Arc<Mutex<State>>,
+    operation: impl FnOnce(&mut State) -> RpcResult<T>,
+) -> RpcResult<T> {
+    let gate = state.lock().expect("state lock").node_gate();
+    let _gate = gate.lock().expect("node gate");
+    let mut state = state.lock().expect("state lock");
+    operation(&mut state)
+}
+
 /// Runs a node subscription pump until it resets, disconnects, or fails.
 /// `next()` waits without the store mutex; the mutex is taken only around the
 /// short apply transaction.
@@ -502,15 +515,17 @@ pub(super) fn dispatch_result(
             let rev = required_u64(params, "rev")?;
             let body = required_str(params, "body")?;
             let auto_convert = optional_bool(params, "auto_convert")?.unwrap_or(false);
-            let mut state = state.lock().expect("state lock");
-            if auto_convert {
-                Ok(
-                    serde_json::to_value(state.save_with_conversion(&id, rev, body)?)
-                        .expect("save report serializes"),
-                )
-            } else {
-                Ok(serde_json::to_value(state.save(&id, rev, body)?).expect("content serializes"))
-            }
+            with_node_gate(state, |state| {
+                if auto_convert {
+                    Ok(
+                        serde_json::to_value(state.save_with_conversion(&id, rev, body)?)
+                            .expect("save report serializes"),
+                    )
+                } else {
+                    Ok(serde_json::to_value(state.save(&id, rev, body)?)
+                        .expect("content serializes"))
+                }
+            })
         }
         "save_batch" => {
             let request_id = required_str(params, "request_id")?;
@@ -564,19 +579,20 @@ pub(super) fn dispatch_result(
             } else {
                 None
             };
-            let mut state = state.lock().expect("state lock");
-            let updated = match attributes {
-                Some(attributes) => state.update_meta_with_attributes(
-                    &id,
-                    rev,
-                    title,
-                    tags,
-                    aliases,
-                    Some(attributes),
-                )?,
-                None => state.update_meta(&id, rev, title, tags, aliases)?,
-            };
-            Ok(serde_json::to_value(updated).expect("content serializes"))
+            with_node_gate(state, |state| {
+                let updated = match attributes {
+                    Some(attributes) => state.update_meta_with_attributes(
+                        &id,
+                        rev,
+                        title,
+                        tags,
+                        aliases,
+                        Some(attributes),
+                    )?,
+                    None => state.update_meta(&id, rev, title, tags, aliases)?,
+                };
+                Ok(serde_json::to_value(updated).expect("content serializes"))
+            })
         }
         "create_page" => {
             let title = required_str(params, "title")?;
@@ -585,11 +601,12 @@ pub(super) fn dispatch_result(
             let aliases = optional_str_array(params, "aliases")?;
             let kinds = optional_str_array(params, "kinds")?;
             let attributes = optional_attributes(params, "attributes")?;
-            let mut state = state.lock().expect("state lock");
-            Ok(serde_json::to_value(
-                state.create_page_with(&title, body, tags, aliases, kinds, attributes)?,
-            )
-            .expect("content serializes"))
+            with_node_gate(state, |state| {
+                Ok(serde_json::to_value(
+                    state.create_page_with(&title, body, tags, aliases, kinds, attributes)?,
+                )
+                .expect("content serializes"))
+            })
         }
         "create_snippet" => {
             let title = required_str(params, "title")?;
@@ -597,11 +614,12 @@ pub(super) fn dispatch_result(
             let format = optional_str(params, "format")?;
             let language = optional_str(params, "language")?;
             let kinds = optional_str_array(params, "kinds")?;
-            let mut state = state.lock().expect("state lock");
-            Ok(
-                serde_json::to_value(state.create_snippet(&title, body, format, language, kinds)?)
-                    .expect("content serializes"),
-            )
+            with_node_gate(state, |state| {
+                Ok(serde_json::to_value(
+                    state.create_snippet(&title, body, format, language, kinds)?,
+                )
+                .expect("content serializes"))
+            })
         }
         "convert_fence" => {
             let page_id = required_str(params, "page_id")?;
@@ -638,16 +656,18 @@ pub(super) fn dispatch_result(
                 }
             };
             let title = optional_str(params, "title")?;
-            let mut state = state.lock().expect("state lock");
-            let report = state.convert_fence(&page_id, selection, title)?;
-            Ok(serde_json::to_value(report).expect("convert report serializes"))
+            with_node_gate(state, |state| {
+                let report = state.convert_fence(&page_id, selection, title)?;
+                Ok(serde_json::to_value(report).expect("convert report serializes"))
+            })
         }
         "delete" => {
             let id = required_str(params, "id")?;
             let rev = optional_u64(params, "rev")?;
-            let mut state = state.lock().expect("state lock");
-            let content = state.delete_with_rev(&id, rev)?;
-            Ok(json!({ "deleted": true, "id": id, "content": content }))
+            with_node_gate(state, |state| {
+                let content = state.delete_with_rev(&id, rev)?;
+                Ok(json!({ "deleted": true, "id": id, "content": content }))
+            })
         }
         "attachment_put" => {
             let name = required_str(params, "name")?;
@@ -748,6 +768,8 @@ pub(super) fn dispatch_result(
                     crate::store::gc_cas(&cas, &referenced)
                 }
                 crate::store::AttachmentGcSource::Node { node, referenced } => {
+                    let gate = state.lock().expect("state lock").node_gate();
+                    let _gate = gate.lock().expect("node gate");
                     node.lock().expect("node lock").attachment_gc(&referenced)
                 }
             }
@@ -1764,6 +1786,159 @@ mod tests {
         }
     }
 
+    struct EchoNodeState {
+        content: crate::model::Content,
+        next: u64,
+    }
+
+    impl EchoNodeState {
+        fn new(content: crate::model::Content) -> Self {
+            Self { content, next: 0 }
+        }
+
+        fn mint(&mut self, body_changed: bool) -> (String, String) {
+            self.next += 1;
+            let update_id = format!("echo-update-{}", self.next);
+            let edit_token = format!("echo-token-{}", self.next);
+            self.content.update_id = update_id.clone();
+            self.content.edit_token = edit_token.clone();
+            if body_changed {
+                self.content.body_update_id = Some(update_id.clone());
+            }
+            self.content.updated_at = 1000 + self.next as i64;
+            self.content.updated_label = "たった今".to_owned();
+            (update_id, edit_token)
+        }
+
+        fn saved(
+            &self,
+            update_id: String,
+            edit_token: String,
+            view: Option<crate::model::Content>,
+        ) -> crate::backend::NodeSavedOperation {
+            crate::backend::NodeSavedOperation {
+                update_id,
+                edit_token,
+                body_update_id: self.content.body_update_id.clone(),
+                conflicts: Vec::new(),
+                conflicts_omitted: false,
+                deletion_conflict: false,
+                updated_at: self.content.updated_at,
+                view,
+            }
+        }
+    }
+
+    struct EchoNode {
+        state: Arc<Mutex<EchoNodeState>>,
+    }
+
+    impl EchoNode {
+        fn new(content: crate::model::Content) -> (Self, Arc<Mutex<EchoNodeState>>) {
+            let state = Arc::new(Mutex::new(EchoNodeState::new(content)));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl crate::backend::NodeBackend for EchoNode {
+        fn dir(&self) -> &Path {
+            Path::new("/tmp/echo-node")
+        }
+
+        fn save_body(
+            &mut self,
+            id: &str,
+            body: &str,
+            expected_body: &str,
+        ) -> RpcResult<crate::backend::NodeSavedOperation> {
+            let mut state = self.state.lock().expect("echo node lock");
+            if state.content.id != id || state.content.body != expected_body {
+                return Err(RpcError::conflict("node body changed"));
+            }
+            state.content.body = body.to_owned();
+            let (update_id, edit_token) = state.mint(true);
+            let saved = state.saved(update_id, edit_token, Some(state.content.clone()));
+            Ok(saved)
+        }
+
+        fn save_edits(
+            &mut self,
+            _request_id: &str,
+            operations: &[SaveOperation],
+        ) -> RpcResult<Vec<crate::backend::NodeSavedOperation>> {
+            let mut state = self.state.lock().expect("echo node lock");
+            let mut saved = Vec::with_capacity(operations.len());
+            for operation in operations {
+                if state.content.id != operation.id {
+                    return Err(RpcError::not_found("node content not found"));
+                }
+                state.content.body = operation.body.clone();
+                let (update_id, edit_token) = state.mint(true);
+                saved.push(state.saved(update_id, edit_token, Some(state.content.clone())));
+            }
+            Ok(saved)
+        }
+
+        fn create_content(
+            &mut self,
+            _content: &crate::model::Content,
+        ) -> RpcResult<crate::model::Content> {
+            Err(RpcError::unsupported("echo-node"))
+        }
+
+        fn delete_content(&mut self, _id: &str, _expected_body: &str) -> RpcResult<()> {
+            Err(RpcError::unsupported("echo-node"))
+        }
+
+        fn update_meta(
+            &mut self,
+            id: &str,
+            expected_body: &str,
+            title: Option<&str>,
+            tags: Option<&[String]>,
+            aliases: Option<&[String]>,
+        ) -> RpcResult<crate::backend::NodeSavedOperation> {
+            let mut state = self.state.lock().expect("echo node lock");
+            if state.content.id != id || state.content.body != expected_body {
+                return Err(RpcError::conflict("node content changed"));
+            }
+            if let Some(title) = title {
+                state.content.title = title.to_owned();
+            }
+            if let Some(tags) = tags {
+                state.content.tags = tags.to_vec();
+            }
+            if let Some(aliases) = aliases {
+                state.content.aliases = aliases.to_vec();
+            }
+            let (update_id, edit_token) = state.mint(false);
+            let saved = state.saved(update_id, edit_token, Some(state.content.clone()));
+            Ok(saved)
+        }
+
+        fn search(&mut self, _query: &str) -> RpcResult<Vec<String>> {
+            Err(RpcError::unsupported("echo-node"))
+        }
+
+        fn fetch_content(&mut self, id: &str) -> RpcResult<crate::model::Content> {
+            let state = self.state.lock().expect("echo node lock");
+            if state.content.id == id {
+                Ok(state.content.clone())
+            } else {
+                Err(RpcError::not_found("node content not found"))
+            }
+        }
+
+        fn write_unsupported(&self, method: &str) -> RpcError {
+            RpcError::unsupported(method)
+        }
+    }
+
     struct DelayedAttachmentNode {
         entered: std::sync::mpsc::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
@@ -1984,6 +2159,243 @@ mod tests {
             .unwrap();
         let after_echo = resume_with(&state, &subscription, &cursor, 0, None);
         assert_eq!(after_echo["type"], "heartbeat");
+    }
+
+    fn echo_node_state(
+        id: &str,
+        title: &str,
+        body: &str,
+    ) -> (Arc<Mutex<State>>, Arc<Mutex<EchoNodeState>>) {
+        let mut page = crate::model::Content::fixture(id, "page", title, body.to_owned());
+        page.edit_token = "seed-token".to_owned();
+        page.update_id = "seed-update".to_owned();
+        page.body_update_id = Some("seed-body".to_owned());
+        let (node, node_state) = EchoNode::new(page.clone());
+        let state = State::with_node_for_test(
+            [(id.to_owned(), page)].into_iter().collect(),
+            Box::new(node),
+        );
+        (Arc::new(Mutex::new(state)), node_state)
+    }
+
+    fn subscribe_local(state: &Arc<Mutex<State>>, kind: &str) -> (String, String) {
+        let state = state.lock().unwrap();
+        let reply = state.subscribe(
+            SubscriptionScope {
+                kind: Some(kind.to_owned()),
+            },
+            false,
+        );
+        (reply.subscription, reply.cursor)
+    }
+
+    #[test]
+    fn own_node_echo_with_a_fresh_token_neither_advances_rev_nor_republishes() {
+        let (state, node) = echo_node_state("p1", "Old", "# Old\n\nbody");
+        let (subscription, mut cursor) = subscribe_local(&state, "wiki");
+        let token = state.lock().unwrap().open("p1").unwrap().edit_token;
+        let saved = rpc(
+            &state,
+            "save_batch",
+            json!({
+                "request_id": "b1".repeat(32),
+                "operations": [{
+                    "id": "p1",
+                    "edit_token": token,
+                    "body": "# Old\n\nsaved\n",
+                }],
+            }),
+        );
+        assert_eq!(saved["result"]["operations"][0]["status"], "saved");
+        let save_rev = saved["result"]["operations"][0]["rev"].as_u64().unwrap();
+        let save_token = saved["result"]["operations"][0]["edit_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let save_cursor = {
+            let event = resume_with(&state, &subscription, &cursor, 0, None);
+            assert_eq!(event["type"], "changes");
+            event["cursor"].as_str().unwrap().to_owned()
+        };
+        cursor = save_cursor;
+        let generation = state.lock().unwrap().current_generation();
+
+        let mut echo = node.lock().unwrap().content.clone();
+        echo.edit_token = "subscription-token-body".to_owned();
+        echo.update_id.clear();
+        state
+            .lock()
+            .unwrap()
+            .apply_node_changes(vec![echo], Vec::new())
+            .unwrap();
+        let after_save_echo = state.lock().unwrap().open("p1").unwrap();
+        assert_eq!(after_save_echo.rev, save_rev);
+        assert_eq!(
+            after_save_echo.edit_token, save_token,
+            "a subscription token must not roll back the saved token"
+        );
+        assert_eq!(state.lock().unwrap().current_generation(), generation);
+        let no_body_echo = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(no_body_echo["type"], "heartbeat");
+
+        let updated = rpc(
+            &state,
+            "update_meta",
+            json!({"id": "p1", "rev": save_rev, "title": "Renamed"}),
+        );
+        assert!(updated.get("error").is_none(), "{updated}");
+        let meta_rev = updated["result"]["rev"].as_u64().unwrap();
+        let meta_token = updated["result"]["edit_token"].as_str().unwrap().to_owned();
+        let event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(event["type"], "changes");
+        cursor = event["cursor"].as_str().unwrap().to_owned();
+        let generation = state.lock().unwrap().current_generation();
+
+        let mut echo = node.lock().unwrap().content.clone();
+        echo.edit_token = "subscription-token-meta".to_owned();
+        echo.update_id.clear();
+        state
+            .lock()
+            .unwrap()
+            .apply_node_changes(vec![echo], Vec::new())
+            .unwrap();
+        let after_meta_echo = state.lock().unwrap().open("p1").unwrap();
+        assert_eq!(after_meta_echo.rev, meta_rev);
+        assert_eq!(
+            after_meta_echo.edit_token, meta_token,
+            "the metadata echo does not replace the saved basis token"
+        );
+        assert_eq!(after_meta_echo.title, "Renamed");
+        assert_eq!(state.lock().unwrap().current_generation(), generation);
+        let no_meta_echo = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(no_meta_echo["type"], "heartbeat");
+    }
+
+    #[test]
+    fn foreign_title_only_node_change_advances_rev_without_fabricating_update_id() {
+        let (state, node) = echo_node_state("p1", "Old", "body\n");
+        let (subscription, mut cursor) = subscribe_local(&state, "wiki");
+        let token = state.lock().unwrap().open("p1").unwrap().edit_token;
+        let saved = rpc(
+            &state,
+            "save_batch",
+            json!({
+                "request_id": "b2".repeat(32),
+                "operations": [{
+                    "id": "p1",
+                    "edit_token": token,
+                    "body": "saved\n",
+                }],
+            }),
+        );
+        assert_eq!(saved["result"]["operations"][0]["status"], "saved");
+        let save_event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(save_event["type"], "changes");
+        cursor = save_event["cursor"].as_str().unwrap().to_owned();
+        let before = state.lock().unwrap().open("p1").unwrap();
+        let old_body_update_id = before.body_update_id.clone().expect("body version");
+        let mut foreign = node.lock().unwrap().content.clone();
+        foreign.title = "Remote".to_owned();
+        foreign.edit_token = "foreign-title-token".to_owned();
+        foreign.update_id.clear();
+        foreign.body_update_id = Some(old_body_update_id.clone());
+
+        state
+            .lock()
+            .unwrap()
+            .apply_node_changes(vec![foreign], Vec::new())
+            .unwrap();
+        let after = state.lock().unwrap().open("p1").unwrap();
+        assert_eq!(
+            after.rev,
+            before.rev + 1,
+            "a foreign title change advances the local revision"
+        );
+        assert_eq!(after.title, "Remote");
+        assert_eq!(after.edit_token, "foreign-title-token");
+        assert_eq!(
+            after.body_update_id.as_deref(),
+            Some(old_body_update_id.as_str())
+        );
+        assert!(
+            after.update_id.is_empty(),
+            "the old body_update_id must not be copied into update_id"
+        );
+
+        let event = resume_with(&state, &subscription, &cursor, 0, None);
+        assert_eq!(event["type"], "changes");
+        let change = event["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["id"] == "p1")
+            .expect("title change published");
+        assert_eq!(change["content"]["title"], "Remote");
+        assert!(
+            change["content"].get("update_id").is_none(),
+            "empty update_id stays absent in the published change: {change}"
+        );
+    }
+
+    #[test]
+    fn h1_rename_through_node_echo_and_update_meta_never_self_conflicts() {
+        let (state, node) = echo_node_state("p1", "Old", "# Old\n\nbody");
+        let token = state.lock().unwrap().open("p1").unwrap().edit_token;
+        let saved = rpc(
+            &state,
+            "save_batch",
+            json!({
+                "request_id": "b3".repeat(32),
+                "operations": [{
+                    "id": "p1",
+                    "edit_token": token,
+                    "body": "# New\n\nbody",
+                }],
+            }),
+        );
+        assert_eq!(saved["result"]["operations"][0]["status"], "saved");
+        let save_rev = saved["result"]["operations"][0]["rev"].as_u64().unwrap();
+
+        let mut echo = node.lock().unwrap().content.clone();
+        echo.edit_token = "h1-echo-token".to_owned();
+        echo.update_id.clear();
+        state
+            .lock()
+            .unwrap()
+            .apply_node_changes(vec![echo], Vec::new())
+            .unwrap();
+        assert_eq!(state.lock().unwrap().open("p1").unwrap().rev, save_rev);
+
+        let updated = rpc(
+            &state,
+            "update_meta",
+            json!({"id": "p1", "rev": save_rev, "title": "New"}),
+        );
+        assert!(
+            updated.get("error").is_none(),
+            "the H1 rename must not conflict with its own body echo: {updated}"
+        );
+        assert_eq!(updated["result"]["title"], "New");
+        let meta_rev = updated["result"]["rev"].as_u64().unwrap();
+        assert_eq!(state.lock().unwrap().open("p1").unwrap().rev, meta_rev);
+
+        let mut meta_echo = node.lock().unwrap().content.clone();
+        meta_echo.edit_token = "h1-meta-echo-token".to_owned();
+        meta_echo.update_id.clear();
+        state
+            .lock()
+            .unwrap()
+            .apply_node_changes(vec![meta_echo], Vec::new())
+            .unwrap();
+        assert_eq!(state.lock().unwrap().open("p1").unwrap().rev, meta_rev);
+
+        let next = rpc(
+            &state,
+            "update_meta",
+            json!({"id": "p1", "rev": meta_rev, "title": "Newer"}),
+        );
+        assert!(next.get("error").is_none(), "{next}");
+        assert_eq!(next["result"]["title"], "Newer");
     }
 
     #[test]

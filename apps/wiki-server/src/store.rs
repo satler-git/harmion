@@ -1697,27 +1697,27 @@ impl State {
 
     /// Applies node-originated upserts and removes as one transaction. A node
     /// echo of a write already committed through this server has the same
-    /// token and body version and is skipped.
+    /// semantic Content even though the subscription read mints a fresh
+    /// `edit_token`; it is skipped so it neither advances `rev` nor publishes
+    /// another change.
     pub(crate) fn apply_node_changes(
         &mut self,
         upserts: Vec<Content>,
         removes: Vec<String>,
     ) -> RpcResult<()> {
-        let mut changed = false;
-        {
-            let contents = &self.contents;
-            for content in &upserts {
-                let same = contents.get(&content.id).is_some_and(|existing| {
-                    existing.edit_token == content.edit_token
-                        && existing.body_update_id == content.body_update_id
-                });
-                changed |= !same;
-            }
-            for id in &removes {
-                changed |= contents.contains_key(id);
-            }
-        }
-        if !changed {
+        let upserts: Vec<Content> = upserts
+            .into_iter()
+            .filter(|content| {
+                self.contents
+                    .get(&content.id)
+                    .is_none_or(|existing| !same_node_content(existing, content))
+            })
+            .collect();
+        let removes: Vec<String> = removes
+            .into_iter()
+            .filter(|id| self.contents.contains_key(id))
+            .collect();
+        if upserts.is_empty() && removes.is_empty() {
             return Ok(());
         }
         self.transact(|contents, _, _| {
@@ -1727,11 +1727,12 @@ impl State {
                 } else {
                     content.rev = 1;
                 }
-                if content.update_id.is_empty()
-                    && let Some(body_update_id) = content.body_update_id.clone()
-                {
-                    content.update_id = body_update_id;
-                }
+                // A node subscription view carries only `body_update_id`.
+                // Never present that body version as the whole-change
+                // `update_id`: a remote title-only edit keeps our old body
+                // version, and copying it here would make the GUI mistake the
+                // foreign change for its own echo.
+                content.update_id.clear();
                 contents.insert(content.id.clone(), content);
             }
             for id in removes {
@@ -2185,6 +2186,25 @@ fn rotate_local_identity(content: &mut Content, body_changed: bool) {
     if body_changed {
         content.body_update_id = Some(content.update_id.clone());
     }
+}
+
+/// Whether two Contents carry the same substantive state for echo detection.
+/// Version identities (`rev`, `update_id`, `edit_token`) and time labels are
+/// deliberately excluded: every node subscription read mints a new
+/// `edit_token`, and node views do not preserve the local timestamp labels.
+fn same_node_content(existing: &Content, incoming: &Content) -> bool {
+    existing.id == incoming.id
+        && existing.content_type == incoming.content_type
+        && existing.title == incoming.title
+        && existing.body == incoming.body
+        && existing.format == incoming.format
+        && existing.language == incoming.language
+        && existing.kinds == incoming.kinds
+        && existing.tags == incoming.tags
+        && existing.aliases == incoming.aliases
+        && existing.attributes == incoming.attributes
+        && existing.extra == incoming.extra
+        && existing.body_update_id == incoming.body_update_id
 }
 
 pub(crate) fn new_content_id() -> String {

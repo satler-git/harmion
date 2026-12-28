@@ -618,6 +618,10 @@ impl NodeAdapter {
             ));
         }
         let token = read_edit_token(&view)?;
+        let current_body_update_id = view
+            .get("body_update_id")
+            .and_then(Json::as_str)
+            .map(str::to_owned);
         let mut fields = BTreeMap::new();
         let mut attribute = |key: &str, value: AttributeValue| {
             fields.insert(
@@ -660,7 +664,14 @@ impl NodeAdapter {
             },
         };
         let value = self.save_request(&request)?;
-        saved_operation(&value)
+        let mut saved = saved_operation(&value)?;
+        if saved.view.is_none() {
+            // A metadata edit does not create a new body version. If the node
+            // omits its view, keep the body version from the current view so
+            // the receipt still matches the subscription echo.
+            saved.body_update_id = current_body_update_id;
+        }
+        Ok(saved)
     }
 
     /// Replace the Content's arbitrary attributes on the node. Dedicated wiki
@@ -710,7 +721,11 @@ impl NodeAdapter {
             },
         };
         let value = self.save_request(&request)?;
-        saved_operation(&value)
+        let mut saved = saved_operation(&value)?;
+        if saved.view.is_none() {
+            saved.body_update_id = current_content.body_update_id;
+        }
+        Ok(saved)
     }
 
     /// Search through the node's standard Search API. Title, aliases, tags and
