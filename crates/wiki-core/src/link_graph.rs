@@ -25,12 +25,78 @@ pub struct Related {
     pub weight: usize,
 }
 
+/// Resolved node adjacency used by the shared undirected 2-hop rule.
+///
+/// Nodes are page ids or uncreated-title keys (`missing:<title>`); every
+/// returned neighbor is already resolved. Callers that index raw titles can
+/// implement the same trait over their own node keys.
+pub trait TwoHopGraph {
+    /// Nodes reached by outgoing links from `node`.
+    fn outgoing_nodes(&self, node: &str) -> &[String];
+    /// Nodes whose links point at `node`.
+    fn incoming_nodes(&self, node: &str) -> &[String];
+}
+
+/// Undirected 2-hop neighbors shared by Android, the server and the desktop.
+///
+/// For the target node `id`, `N1 = out(id) ∪ in(id)`. Every node reachable
+/// from a member of `N1` through `out(v) ∪ in(v)` is a candidate, except `id`
+/// itself and the direct neighbors in `N1`. An uncreated-title node is an
+/// ordinary node, so it can be either a `via` or a result.
+///
+/// The result has one entry per reached node. `via` is the smallest `via` node
+/// in key order, `weight` is the number of distinct `via` nodes reaching it,
+/// and entries are ordered by `via` then `page` so the order is deterministic.
+pub fn undirected_two_hop<G: TwoHopGraph + ?Sized>(graph: &G, id: &str) -> Vec<Related> {
+    let mut direct: BTreeSet<&str> = BTreeSet::new();
+    for node in graph
+        .outgoing_nodes(id)
+        .iter()
+        .chain(graph.incoming_nodes(id))
+    {
+        if node != id {
+            direct.insert(node.as_str());
+        }
+    }
+    let mut weight: BTreeMap<String, usize> = BTreeMap::new();
+    let mut via: BTreeMap<String, String> = BTreeMap::new();
+    for first in &direct {
+        let mut second: BTreeSet<&str> = BTreeSet::new();
+        for node in graph
+            .outgoing_nodes(first)
+            .iter()
+            .chain(graph.incoming_nodes(first))
+        {
+            second.insert(node.as_str());
+        }
+        for target in second {
+            if target == id || direct.contains(target) {
+                continue;
+            }
+            *weight.entry(target.to_owned()).or_default() += 1;
+            via.entry(target.to_owned())
+                .or_insert_with(|| (*first).to_owned());
+        }
+    }
+    let mut related: Vec<Related> = weight
+        .into_iter()
+        .map(|(page, weight)| Related {
+            via: via.get(&page).cloned().unwrap_or_default(),
+            page,
+            weight,
+        })
+        .collect();
+    related.sort_by(|a, b| a.via.cmp(&b.via).then_with(|| a.page.cmp(&b.page)));
+    related
+}
+
 #[derive(Debug, Default)]
 pub struct LinkGraph {
     by_id: BTreeMap<String, PageRef>,
     by_title: BTreeMap<String, Vec<String>>,
     outgoing: BTreeMap<String, Vec<String>>,
-    incoming: BTreeMap<String, BTreeSet<String>>,
+    resolved_outgoing: BTreeMap<String, Vec<String>>,
+    incoming: BTreeMap<String, Vec<String>>,
 }
 
 impl LinkGraph {
@@ -49,15 +115,25 @@ impl LinkGraph {
         for (id, body) in bodies {
             let links = parse_links(body);
             let raw: Vec<String> = links.iter().map(|link| link.raw.clone()).collect();
-            graph.outgoing.insert(id.clone(), raw);
-            for link in links {
+            let mut resolved = Vec::new();
+            let mut seen_outgoing = BTreeSet::new();
+            let mut seen_incoming = BTreeSet::new();
+            let mut senders = Vec::new();
+            for link in &links {
                 let Some(target) = graph.resolve_node(&link.raw) else {
                     continue;
                 };
-                if &target == id {
-                    continue;
+                if seen_outgoing.insert(target.clone()) {
+                    resolved.push(target.clone());
                 }
-                graph.incoming.entry(target).or_default().insert(id.clone());
+                if &target != id && seen_incoming.insert(target.clone()) {
+                    senders.push(target);
+                }
+            }
+            graph.outgoing.insert(id.clone(), raw);
+            graph.resolved_outgoing.insert(id.clone(), resolved);
+            for target in senders {
+                graph.incoming.entry(target).or_default().push(id.clone());
             }
         }
         graph
@@ -142,47 +218,10 @@ impl LinkGraph {
     }
 
     pub fn related(&self, id: &str, limit: usize) -> Vec<Related> {
-        let mut direct = BTreeSet::new();
-        for raw in self.links_of(id) {
-            if let Some(target) = self.resolve_node(&raw) {
-                direct.insert(target);
-            }
-        }
-        if let Some(incoming) = self.incoming.get(id) {
-            direct.extend(incoming.iter().cloned());
-        }
-        let mut weight: BTreeMap<String, usize> = BTreeMap::new();
-        let mut via: BTreeMap<String, String> = BTreeMap::new();
-        for first in &direct {
-            let mut second = BTreeSet::new();
-            for raw in self.links_of(first) {
-                if let Some(target) = self.resolve_node(&raw) {
-                    second.insert(target);
-                }
-            }
-            if let Some(incoming) = self.incoming.get(first) {
-                second.extend(incoming.iter().cloned());
-            }
-            for target in second {
-                if target.as_str() == id || direct.contains(&target) {
-                    continue;
-                }
-                *weight.entry(target.clone()).or_default() += 1;
-                via.entry(target).or_insert_with(|| first.clone());
-            }
-        }
-        let mut related: Vec<Related> = weight
+        let mut related: Vec<Related> = undirected_two_hop(self, id)
             .into_iter()
-            .filter_map(|(page, weight)| {
-                let known = self.by_id.contains_key(&page) || page.starts_with("missing:");
-                if !known {
-                    return None;
-                }
-                Some(Related {
-                    via: via.get(&page).cloned().unwrap_or_default(),
-                    page,
-                    weight,
-                })
+            .filter(|entry| {
+                self.by_id.contains_key(&entry.page) || entry.page.starts_with("missing:")
             })
             .collect();
         related.sort_by(|a, b| {
@@ -200,6 +239,19 @@ impl LinkGraph {
     }
 }
 
+impl TwoHopGraph for LinkGraph {
+    fn outgoing_nodes(&self, node: &str) -> &[String] {
+        self.resolved_outgoing
+            .get(node)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn incoming_nodes(&self, node: &str) -> &[String] {
+        self.incoming.get(node).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +262,15 @@ mod tests {
             title: title.to_owned(),
             updated_at: 0,
         }
+    }
+
+    fn graph(pages: &[(&str, &str)], bodies: &[(&str, &str)]) -> LinkGraph {
+        let pages = pages.iter().map(|(id, title)| page(id, title)).collect();
+        let bodies = bodies
+            .iter()
+            .map(|(id, body)| ((*id).to_owned(), (*body).to_owned()))
+            .collect();
+        LinkGraph::new(pages, &bodies)
     }
 
     #[test]
@@ -267,5 +328,112 @@ mod tests {
         assert_eq!(related.len(), 1);
         assert_eq!(related[0].page, "c");
         assert_eq!(related[0].via, "b");
+    }
+
+    #[test]
+    fn related_matches_the_survey_example() {
+        let graph = graph(
+            &[
+                ("example", "例1"),
+                ("merge", "Merge"),
+                ("p1", "P1"),
+                ("p2", "P2"),
+                ("p3", "P3"),
+                ("obs1", "Obsidian"),
+                ("obs2", "Obsidian"),
+            ],
+            &[
+                ("example", "[[Obsidian]]から[[Merge]]してきた[[Content]]"),
+                ("merge", "[[P1]] [[P2]] [[P3]]"),
+            ],
+        );
+
+        let example = graph.related("example", 10);
+        let reached: Vec<(&str, &str)> = example
+            .iter()
+            .map(|entry| (entry.via.as_str(), entry.page.as_str()))
+            .collect();
+        assert_eq!(
+            reached,
+            vec![("merge", "p1"), ("merge", "p2"), ("merge", "p3")],
+            "all three pages linked from Merge are 2-hop from 例1 via Merge"
+        );
+        assert!(example.iter().all(|entry| entry.weight == 1));
+        assert!(
+            example
+                .iter()
+                .all(|entry| !entry.page.starts_with("obs") && entry.page != "missing:Obsidian"),
+            "the two same-title Obsidian pages never resolve: {example:?}"
+        );
+        assert_eq!(graph.resolve("Obsidian"), None);
+        assert_eq!(graph.title_count("Obsidian"), 2);
+        assert!(graph.related("obs1", 10).is_empty());
+        assert!(graph.related("obs2", 10).is_empty());
+
+        let merge = graph.related("merge", 10);
+        assert_eq!(merge.len(), 1);
+        assert_eq!(merge[0].page, "missing:Content");
+        assert_eq!(merge[0].via, "example");
+        assert_eq!(merge[0].weight, 1);
+    }
+
+    #[test]
+    fn related_is_undirected_for_all_four_directions_and_excludes_self_and_direct_neighbors() {
+        let graph = graph(
+            &[
+                ("p", "P"),
+                ("a", "A"),
+                ("b", "B"),
+                ("c1", "C1"),
+                ("c2", "C2"),
+                ("c3", "C3"),
+                ("c4", "C4"),
+                ("d", "D"),
+            ],
+            &[
+                ("p", "[[A]] [[D]] [[P]]"),
+                // out -> out (P -> A -> C1) and A is a direct neighbor.
+                ("a", "[[C1]] [[D]] [[P]]"),
+                // in -> out (B -> P, B -> C3).
+                ("b", "[[P]] [[C3]]"),
+                // out -> in (P -> A <- C2).
+                ("c2", "[[A]]"),
+                // in -> in (C4 -> B -> P).
+                ("c4", "[[B]]"),
+                ("d", "[[P]]"),
+            ],
+        );
+        let related = graph.related("p", 20);
+        let pairs: Vec<(&str, &str)> = related
+            .iter()
+            .map(|entry| (entry.via.as_str(), entry.page.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("a", "c1"), ("a", "c2"), ("b", "c3"), ("b", "c4"),],
+            "out -> out, out -> in, in -> out and in -> in are all 2-hop"
+        );
+        for excluded in ["p", "a", "b", "d"] {
+            assert!(
+                related.iter().all(|entry| entry.page != excluded),
+                "self and direct neighbors are not 2-hop targets: {related:?}"
+            );
+        }
+        assert!(related.iter().all(|entry| entry.via != "p"));
+    }
+
+    #[test]
+    fn related_traverses_an_uncreated_title_as_via() {
+        let graph = graph(&[("a", "A"), ("b", "B")], &[("a", "[[X]]"), ("b", "[[X]]")]);
+        let related = graph.related("a", 10);
+        assert_eq!(related.len(), 1);
+        assert_eq!(related[0].page, "b");
+        assert_eq!(related[0].via, "missing:X");
+        assert_eq!(related[0].weight, 1);
+
+        let reverse = graph.related("b", 10);
+        assert_eq!(reverse.len(), 1);
+        assert_eq!(reverse[0].page, "a");
+        assert_eq!(reverse[0].via, "missing:X");
     }
 }

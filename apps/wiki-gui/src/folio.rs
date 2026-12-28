@@ -23565,6 +23565,47 @@ mod tests {
     }
 
     #[test]
+    fn outgoing_direct_link_can_anchor_a_two_hop_row_and_stays_in_the_top_row() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "body"),
+            ("p2", "Two", "two"),
+            ("child", "Child", "child"),
+        ]);
+        let p2 = source.summary("p2");
+        let child = source.summary("child");
+        let links = Links {
+            outgoing: vec![p2.clone()],
+            two_hop: vec![TwoHop {
+                via: p2.clone(),
+                target: child,
+                reason: String::new(),
+            }],
+            ..Links::default()
+        };
+        let summaries = source.summaries.borrow().clone();
+        let titles = BTreeMap::from([("p2".to_owned(), "Two".to_owned())]);
+        let rows = link_rows(&links, "", &summaries, &titles, "One", &|_| None);
+        assert_eq!(
+            rows.top
+                .iter()
+                .map(|card| card.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p2"],
+            "an outgoing link that anchors a 2-hop row is still a direct link"
+        );
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(rows.rows[0].anchor.id, "p2");
+        assert_eq!(
+            rows.rows[0]
+                .children
+                .iter()
+                .map(|card| card.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["child"]
+        );
+    }
+
+    #[test]
     fn ctrl_k_opens_the_palette_in_frecency_order_with_the_daily_row() {
         let source = FakeSource::new(&[
             ("p1", "Alpha", "alpha body"),

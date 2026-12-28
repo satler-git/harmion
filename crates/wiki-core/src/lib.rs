@@ -701,7 +701,7 @@ pub fn outline(doc: &str) -> Vec<OutlineItem> {
     items
 }
 
-/// A suggestion reached through a page that links to the current page.
+/// A suggestion reached in two undirected hops from the current page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TwoHopLink {
     pub via: String,
@@ -712,9 +712,6 @@ pub struct TwoHopLink {
 pub struct LinkIndex {
     pub outgoing: std::collections::BTreeMap<String, Vec<String>>,
     pub incoming: std::collections::BTreeMap<String, Vec<String>>,
-    /// The document ids the index was built from, so a target outside this
-    /// set can stand in as an uncreated title node.
-    documents: std::collections::BTreeSet<String>,
 }
 
 /// Normalize a stored link target for indexing: strip the canonical `id:`
@@ -731,10 +728,6 @@ impl LinkIndex {
         I: IntoIterator<Item = (String, String)>,
     {
         let mut index = Self::default();
-        let documents: Vec<(String, String)> = documents.into_iter().collect();
-        for (id, _) in &documents {
-            index.documents.insert(id.clone());
-        }
         for (id, body) in documents {
             let mut seen = std::collections::BTreeSet::new();
             for link in parse_links(&body) {
@@ -768,46 +761,29 @@ impl LinkIndex {
         self.outgoing.get(id).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// Pages reachable from a backlink, excluding the page itself and its
-    /// direct outgoing links. Backlinks themselves can be useful suggestions.
+    /// Undirected 2-hop nodes: follow `out ∪ in` from every direct neighbor
+    /// (`out ∪ in` of the page), excluding the page itself and its direct
+    /// neighbors. Nodes that are not document ids stand in as uncreated titles,
+    /// so they can be either a `via` or a target. One entry per target, ordered
+    /// deterministically by `via` then `target`.
     pub fn two_hop(&self, id: &str) -> Vec<TwoHopLink> {
-        let direct: std::collections::BTreeSet<&str> =
-            self.outgoing_links(id).iter().map(String::as_str).collect();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut out = Vec::new();
-        for via in self.backlinks(id) {
-            for target in self.outgoing_links(via) {
-                if target == id || direct.contains(target.as_str()) {
-                    continue;
-                }
-                if seen.insert(target.clone()) {
-                    out.push(TwoHopLink {
-                        via: via.clone(),
-                        target: target.clone(),
-                    });
-                }
-            }
-        }
-        // Uncreated titles are shared reference nodes: the other pages
-        // pointing at the same missing title form a 2-hop group under it.
-        for missing in self
-            .outgoing_links(id)
-            .iter()
-            .filter(|target| !self.documents.contains(*target))
-        {
-            for other in self.backlinks(missing) {
-                if other == id || direct.contains(other.as_str()) {
-                    continue;
-                }
-                if seen.insert(other.clone()) {
-                    out.push(TwoHopLink {
-                        via: missing.clone(),
-                        target: other.clone(),
-                    });
-                }
-            }
-        }
-        out
+        crate::link_graph::undirected_two_hop(self, id)
+            .into_iter()
+            .map(|entry| TwoHopLink {
+                via: entry.via,
+                target: entry.page,
+            })
+            .collect()
+    }
+}
+
+impl crate::link_graph::TwoHopGraph for LinkIndex {
+    fn outgoing_nodes(&self, node: &str) -> &[String] {
+        self.outgoing_links(node)
+    }
+
+    fn incoming_nodes(&self, node: &str) -> &[String] {
+        self.backlinks(node)
     }
 }
 
@@ -917,15 +893,21 @@ mod link_tests {
             ("c".to_owned(), "[[a]] [[Fresh]]".to_owned()),
         ]);
         let hops = index.two_hop("a");
-        assert!(
-            hops.iter()
-                .any(|hop| hop.via == "Ghost" && hop.target == "b"),
-            "pages sharing an uncreated title group under it: {hops:?}"
-        );
-        assert!(
-            hops.iter()
-                .any(|hop| hop.via == "c" && hop.target == "Fresh"),
-            "a missing target reached through a backlink stays visible: {hops:?}"
+        // The uncreated title is part of N1, so its other referrer and the
+        // missing target reached through the incoming neighbor both surface.
+        assert_eq!(
+            hops,
+            vec![
+                TwoHopLink {
+                    via: "Ghost".to_owned(),
+                    target: "b".to_owned(),
+                },
+                TwoHopLink {
+                    via: "c".to_owned(),
+                    target: "Fresh".to_owned(),
+                },
+            ],
+            "undirected 2-hop keeps shared uncreated titles and missing targets"
         );
     }
 
@@ -938,10 +920,83 @@ mod link_tests {
         ]);
         assert_eq!(index.backlinks("c"), ["a", "b"]);
         let hops = index.two_hop("c");
-        assert!(hops.iter().any(|hop| hop.via == "b" && hop.target == "d"));
-        assert!(
-            hops.iter()
-                .all(|hop| hop.target != "c" && hop.target != "a")
+        // `b` is a direct neighbor of `c` (it links to `c`), so the old
+        // `in -> out` route via `a` to `b` is no longer a 2-hop suggestion.
+        // The undirected rule keeps only `d`, reached via `b`.
+        assert_eq!(
+            hops,
+            vec![TwoHopLink {
+                via: "b".to_owned(),
+                target: "d".to_owned(),
+            }],
+            "direct neighbors are excluded from undirected 2-hop results"
+        );
+    }
+
+    #[test]
+    fn two_hop_is_undirected_and_excludes_self_and_direct_neighbors() {
+        let index = LinkIndex::from_documents([
+            ("p".to_owned(), "[[id:a]] [[id:d]] [[id:p]]".to_owned()),
+            (
+                "a".to_owned(),
+                "[[id:c1]] [[id:d]] [[id:p]] [[id:a]]".to_owned(),
+            ),
+            ("b".to_owned(), "[[id:p]] [[id:c3]]".to_owned()),
+            ("c2".to_owned(), "[[id:a]]".to_owned()),
+            ("c4".to_owned(), "[[id:b]]".to_owned()),
+            ("d".to_owned(), "[[id:p]]".to_owned()),
+        ]);
+        let hops = index.two_hop("p");
+        assert_eq!(
+            hops,
+            vec![
+                TwoHopLink {
+                    via: "a".to_owned(),
+                    target: "c1".to_owned(),
+                },
+                TwoHopLink {
+                    via: "a".to_owned(),
+                    target: "c2".to_owned(),
+                },
+                TwoHopLink {
+                    via: "b".to_owned(),
+                    target: "c3".to_owned(),
+                },
+                TwoHopLink {
+                    via: "b".to_owned(),
+                    target: "c4".to_owned(),
+                },
+            ],
+            "out -> out, out -> in, in -> out and in -> in are all 2-hop"
+        );
+        for excluded in ["p", "a", "b", "d"] {
+            assert!(
+                hops.iter().all(|hop| hop.target != excluded),
+                "self and direct neighbors are not 2-hop targets: {hops:?}"
+            );
+        }
+        assert!(hops.iter().all(|hop| hop.via != "p"));
+    }
+
+    #[test]
+    fn two_hop_traverses_an_uncreated_title_as_via() {
+        let index = LinkIndex::from_documents([
+            ("a".to_owned(), "[[X]]".to_owned()),
+            ("b".to_owned(), "[[X]]".to_owned()),
+        ]);
+        assert_eq!(
+            index.two_hop("a"),
+            vec![TwoHopLink {
+                via: "X".to_owned(),
+                target: "b".to_owned(),
+            }]
+        );
+        assert_eq!(
+            index.two_hop("b"),
+            vec![TwoHopLink {
+                via: "X".to_owned(),
+                target: "a".to_owned(),
+            }]
         );
     }
 }

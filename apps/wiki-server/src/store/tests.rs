@@ -1465,7 +1465,7 @@ fn workspace_two_hop_includes_missing_shared_targets_and_missing_children() {
         .two_hop
         .iter()
         .find(|hop| hop.target.id == "missing:Fresh")
-        .expect("a missing target survives through a backlink");
+        .expect("a missing target survives through an incoming neighbor");
     assert_eq!(fresh.via.id, "p3");
     assert_eq!(fresh.target.title, "Fresh");
     // Lists keep counting only resolved Content.
@@ -1475,6 +1475,146 @@ fn workspace_two_hop_includes_missing_shared_targets_and_missing_children() {
         .find(|summary| summary.id == "p1")
         .unwrap();
     assert_eq!(root_summary.outgoing_count, Some(0));
+}
+
+fn survey_contents() -> Vec<Content> {
+    vec![
+        Content::fixture(
+            "example",
+            "page",
+            "例1",
+            "[[Obsidian]]から[[Merge]]してきた[[Content]]\n".to_owned(),
+        ),
+        Content::fixture(
+            "merge",
+            "page",
+            "Merge",
+            "[[P1]] [[P2]] [[P3]]\n".to_owned(),
+        ),
+        Content::fixture("p1", "page", "P1", String::new()),
+        Content::fixture("p2", "page", "P2", String::new()),
+        Content::fixture("p3", "page", "P3", String::new()),
+        Content::fixture("obs1", "page", "Obsidian", String::new()),
+        Content::fixture("obs2", "page", "Obsidian", String::new()),
+    ]
+}
+
+fn survey_state() -> State {
+    State::from_contents(
+        survey_contents()
+            .into_iter()
+            .map(|content| (content.id.clone(), content))
+            .collect(),
+    )
+}
+
+#[test]
+fn workspace_two_hop_matches_the_survey_example() {
+    let state = survey_state();
+    let example = state.workspace("example").unwrap();
+    let hops: Vec<(&str, &str)> = example
+        .links
+        .two_hop
+        .iter()
+        .map(|hop| (hop.via.id.as_str(), hop.target.id.as_str()))
+        .collect();
+    assert_eq!(
+        hops,
+        vec![("merge", "p1"), ("merge", "p2"), ("merge", "p3")],
+        "all three pages linked from Merge are 2-hop from 例1 via Merge"
+    );
+    assert!(
+        example
+            .links
+            .two_hop
+            .iter()
+            .all(|hop| hop.via.title == "Merge")
+    );
+    assert!(
+        example.links.two_hop.iter().all(|hop| {
+            !matches!(hop.via.id.as_str(), "obs1" | "obs2")
+                && !matches!(hop.target.id.as_str(), "obs1" | "obs2")
+                && hop.via.id != "missing:Obsidian"
+                && hop.target.id != "missing:Obsidian"
+        }),
+        "the two same-title Obsidian pages never resolve: {:?}",
+        example.links.two_hop
+    );
+    // The public link lists stay resolved-Content only: `[[Content]]` is a
+    // 2-hop graph node but not an outgoing entry of the workspace API.
+    let outgoing: Vec<&str> = example
+        .links
+        .outgoing
+        .iter()
+        .map(|summary| summary.id.as_str())
+        .collect();
+    assert_eq!(outgoing, vec!["merge"]);
+
+    let merge = state.workspace("merge").unwrap();
+    let content = merge
+        .links
+        .two_hop
+        .iter()
+        .find(|hop| hop.target.id == "missing:Content")
+        .expect("例1 reaches Content, which was never created");
+    assert_eq!(content.via.id, "example");
+    assert_eq!(content.target.title, "Content");
+    assert_eq!(merge.links.two_hop.len(), 1);
+
+    let obsidian = state.workspace("obs1").unwrap();
+    assert!(
+        obsidian.links.two_hop.is_empty(),
+        "{:?}",
+        obsidian.links.two_hop
+    );
+    assert!(obsidian.links.backlinks.is_empty());
+}
+
+#[test]
+fn workspace_two_hop_matches_wiki_core_link_graph_on_the_same_fixture() {
+    let contents = survey_contents();
+    let state = State::from_contents(
+        contents
+            .iter()
+            .cloned()
+            .map(|content| (content.id.clone(), content))
+            .collect(),
+    );
+    let pages = contents
+        .iter()
+        .map(|content| harmion_wiki_core::PageRef {
+            id: content.id.clone(),
+            title: content.title.clone(),
+            updated_at: content.updated_at,
+        })
+        .collect();
+    let bodies: BTreeMap<String, String> = contents
+        .iter()
+        .map(|content| (content.id.clone(), content.body.clone()))
+        .collect();
+    let graph = harmion_wiki_core::LinkGraph::new(pages, &bodies);
+    for content in &contents {
+        let mut server: Vec<(String, String)> = state
+            .workspace(&content.id)
+            .unwrap()
+            .links
+            .two_hop
+            .into_iter()
+            .map(|hop| (hop.via.id, hop.target.id))
+            .collect();
+        let mut core: Vec<(String, String)> = graph
+            .related(&content.id, usize::MAX)
+            .into_iter()
+            .map(|entry| (entry.via, entry.page))
+            .collect();
+        server.sort();
+        core.sort();
+        assert_eq!(
+            server, core,
+            "wiki-server and wiki-core disagree on 2-hop for {}",
+            content.id
+        );
+    }
 }
 
 #[test]

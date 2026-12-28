@@ -13,7 +13,8 @@
 use std::collections::BTreeMap;
 
 use harmion_wiki_core::{
-    OutlineItem, TwoHopLink, WikiLink, outline, parse_links, scan_embedded_blocks,
+    OutlineItem, TwoHopGraph, TwoHopLink, WikiLink, outline, parse_links, scan_embedded_blocks,
+    undirected_two_hop,
 };
 use serde::Serialize;
 
@@ -268,56 +269,34 @@ impl<'a> LinkView<'a> {
         self.thumbnails.get(id).map(String::as_str)
     }
 
-    /// Pages reachable from a backlink, excluding the page itself and its
-    /// direct outgoing links. Uncreated titles are graph nodes too: a shared
-    /// missing reference is shown as a 2-hop anchor with the other pages that
-    /// refer to it as children, and a missing target through a backlink stays
-    /// visible as an uncreated card.
+    /// Undirected 2-hop nodes: follow `out ∪ in` from every direct neighbor
+    /// (`out ∪ in` of the page), excluding the page itself and its direct
+    /// neighbors. Uncreated titles are graph nodes too, so a shared missing
+    /// reference is shown as a 2-hop anchor with the other pages that refer to
+    /// it as children, and a missing target from any direction stays visible as
+    /// an uncreated card. One entry per target, ordered deterministically by
+    /// `via` then `target`.
     pub fn two_hop(&self, id: &str) -> Vec<TwoHopLink> {
-        let direct: std::collections::BTreeSet<&str> = self
-            .edges
-            .get(id)
-            .map(|targets| targets.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut out = Vec::new();
-        for via in self.backlinks(id) {
-            let targets = self.edges.get(via).map(Vec::as_slice).unwrap_or(&[]);
-            for target in targets {
-                if target == id || direct.contains(target.as_str()) {
-                    continue;
-                }
-                if seen.insert(target.clone()) {
-                    out.push(TwoHopLink {
-                        via: via.clone(),
-                        target: target.clone(),
-                    });
-                }
-            }
-        }
-        // Shared uncreated reference: pages that point at the same missing
-        // title are grouped under that missing title as their via.
-        if let Some(targets) = self.edges.get(id) {
-            for missing in targets.iter().filter(|target| is_missing_node(target)) {
-                let referrers = self
-                    .incoming_all
-                    .get(missing)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                for other in referrers {
-                    if other == id || direct.contains(other.as_str()) {
-                        continue;
-                    }
-                    if seen.insert(other.clone()) {
-                        out.push(TwoHopLink {
-                            via: missing.clone(),
-                            target: other.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        out
+        undirected_two_hop(self, id)
+            .into_iter()
+            .map(|entry| TwoHopLink {
+                via: entry.via,
+                target: entry.page,
+            })
+            .collect()
+    }
+}
+
+impl TwoHopGraph for LinkView<'_> {
+    fn outgoing_nodes(&self, node: &str) -> &[String] {
+        self.edges.get(node).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn incoming_nodes(&self, node: &str) -> &[String] {
+        self.incoming_all
+            .get(node)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 }
 
@@ -679,5 +658,60 @@ mod tests {
     fn rejects_depth_above_three() {
         let map = contents(vec![content("a", "page", "A", "")]);
         assert_eq!(transclude(&map, "a", 4).unwrap_err().code, 400);
+    }
+
+    #[test]
+    fn two_hop_is_undirected_and_excludes_self_and_direct_neighbors() {
+        let map = contents(vec![
+            content("p", "page", "P", "[[A]] [[D]] [[P]]"),
+            content("a", "page", "A", "[[C1]] [[D]] [[P]]"),
+            content("b", "page", "B", "[[P]] [[C3]]"),
+            content("c1", "page", "C1", ""),
+            content("c2", "page", "C2", "[[A]]"),
+            content("c3", "page", "C3", ""),
+            content("c4", "page", "C4", "[[B]]"),
+            content("d", "page", "D", "[[P]]"),
+        ]);
+        let links = LinkView::new(&map);
+        let hops = links.two_hop("p");
+        let pairs: Vec<(&str, &str)> = hops
+            .iter()
+            .map(|hop| (hop.via.as_str(), hop.target.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("a", "c1"), ("a", "c2"), ("b", "c3"), ("b", "c4"),],
+            "out -> out, out -> in, in -> out and in -> in are all 2-hop"
+        );
+        for excluded in ["p", "a", "b", "d"] {
+            assert!(
+                hops.iter().all(|hop| hop.target != excluded),
+                "self and direct neighbors are not 2-hop targets: {hops:?}"
+            );
+        }
+        assert!(hops.iter().all(|hop| hop.via != "p"));
+    }
+
+    #[test]
+    fn two_hop_traverses_an_uncreated_title_as_via() {
+        let map = contents(vec![
+            content("a", "page", "A", "[[X]]"),
+            content("b", "page", "B", "[[X]]"),
+        ]);
+        let links = LinkView::new(&map);
+        assert_eq!(
+            links.two_hop("a"),
+            vec![TwoHopLink {
+                via: "missing:X".to_owned(),
+                target: "b".to_owned(),
+            }]
+        );
+        assert_eq!(
+            links.two_hop("b"),
+            vec![TwoHopLink {
+                via: "missing:X".to_owned(),
+                target: "a".to_owned(),
+            }]
+        );
     }
 }
