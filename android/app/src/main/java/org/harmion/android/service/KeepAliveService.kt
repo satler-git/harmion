@@ -10,16 +10,19 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.harmion.android.HarmionApplication
 import org.harmion.android.R
 import org.harmion.android.core.NodeRuntimeController
 import org.harmion.android.core.RuntimeSettings
-import org.harmion.android.core.RuntimeSnapshot
+import org.harmion.android.core.widgetDisplayState
 import org.harmion.android.ui.MainActivity
 import androidx.glance.appwidget.updateAll
 import org.harmion.android.widget.HarmionWidget
@@ -74,7 +77,10 @@ class KeepAliveService : Service() {
                 stopSelf()
                 return@launch
             }
-            controller.snapshot.collect { snapshot -> update(snapshot) }
+            controller.snapshot
+                .map { snapshot -> snapshot.widgetDisplayState() }
+                .distinctUntilChanged()
+                .collect { state -> update(state) }
         }
     }
 
@@ -119,20 +125,20 @@ class KeepAliveService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun update(snapshot: RuntimeSnapshot?) {
-        val state =
-            when {
-                snapshot?.running != true -> "停止中"
-                snapshot.syncBlockedCode != null -> "同期待機"
-                snapshot.inflight.isNotEmpty() -> "同期中"
-                else -> "稼働中"
-            }
-        val peers = snapshot?.peers ?: 0
-        RuntimeSettings.writeWidgetState(this, state, peers)
-        scope.launch { HarmionWidget().updateAll(this@KeepAliveService) }
-        val text = "$state ・ peer $peers 台"
+    private suspend fun update(state: RuntimeSettings.WidgetState) {
+        RuntimeSettings.writeWidgetState(this, state.status, state.peers)
+        val text = "${state.status} ・ peer ${state.peers} 台"
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIFICATION_ID, notification(text))
+        // The collector is the single update job: a slow widget refresh must not
+        // spawn one launch per snapshot. StateFlow conflates newer snapshots.
+        try {
+            HarmionWidget().updateAll(this@KeepAliveService)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            // A widget refresh failure must not stop the keep-alive collector.
+        }
     }
 
     private fun notification(text: String): Notification {

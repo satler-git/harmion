@@ -14,11 +14,13 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import org.harmion.android.core.NetworkReturnAction
 import org.harmion.android.core.NodeRuntimeController
 import org.harmion.android.core.PolicyEvaluator
 import org.harmion.android.core.SyncPolicyStore
 import org.harmion.android.core.RuntimeSettings
 import org.harmion.android.core.SyncScheduler
+import org.harmion.android.core.networkReturnAction
 import org.harmion.android.owner.OwnerAdmin
 import org.harmion.android.owner.OwnerKeyStore
 
@@ -117,13 +119,16 @@ class HarmionApplication : Application() {
         val callback =
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    // Read the trigger switch before deciding anything: a running
+                    // runtime must not be nudged when network-return sync is off.
+                    val settings = policy.settings()
                     val decision = policy.evaluate()
                     runtime.applyPolicy(decision)
-                    if (!decision.permitted) return
-                    if (runtime.running) {
-                        runtime.requestSync("network_return")
-                    } else if (policy.settings().onNetworkReturn) {
-                        SyncScheduler.requestImmediate(this@HarmionApplication)
+                    when (networkReturnAction(settings, decision.permitted, runtime.running)) {
+                        NetworkReturnAction.NONE -> Unit
+                        NetworkReturnAction.REQUEST_RUNNING_SYNC -> runtime.requestSync("network_return")
+                        NetworkReturnAction.ENQUEUE_IMMEDIATE ->
+                            SyncScheduler.requestImmediate(this@HarmionApplication)
                     }
                 }
 

@@ -642,9 +642,14 @@ class NodeRuntimeController(
     }
 
     fun applyPolicy(decision: PolicyDecision) {
+        val previous = policyDecision
         policyDecision = decision
         val current = handle
         if (current == 0L) return
+        // Re-sending an unchanged policy still makes the runtime request a
+        // network-return pass; skip it so battery/capability callbacks do not
+        // become an alternate sync trigger.
+        if (decision == previous) return
         val reason =
             if (decision.permitted) {
                 ""
@@ -659,7 +664,9 @@ class NodeRuntimeController(
                 native(HarmionNative.setSyncPolicy(current, decision.permitted, reason))
             }.getOrNull()
         if (reply == null || !reply.ok) {
-            // Keep the previous gate; the scheduler re-checks before each round.
+            // Retry the same decision next time instead of mistaking the failed
+            // update for an already-applied gate.
+            policyDecision = previous
             android.util.Log.w("Harmion", "sync policy update failed: ${reply?.message ?: "bridge"}")
         }
     }
@@ -791,9 +798,18 @@ class NodeRuntimeController(
         if (pollJob?.isActive == true) return
         pollJob =
             scope.launch {
+                var lastSnapshot: RuntimeSnapshot? = null
+                var unchangedPolls = 0
                 while (isActive && handle != 0L) {
-                    runCatchingCancellable { refreshStatus() }
-                    delay(POLL_INTERVAL_MILLIS)
+                    val snapshot = runCatchingCancellable { refreshStatus() }.getOrNull()
+                    if (snapshot == lastSnapshot) {
+                        unchangedPolls =
+                            (unchangedPolls + 1).coerceAtMost(StatusPolling.IDLE_POLLS_BEFORE_MAX)
+                    } else {
+                        lastSnapshot = snapshot
+                        unchangedPolls = 0
+                    }
+                    delay(StatusPolling.delayMillis(snapshot, _health.value.phase, unchangedPolls))
                 }
             }
     }
@@ -832,6 +848,5 @@ class NodeRuntimeController(
     private companion object {
         const val IDLE_STOP_MILLIS = 30_000L
         const val WORKER_IDLE_STOP_MILLIS = 5_000L
-        const val POLL_INTERVAL_MILLIS = 2_000L
     }
 }

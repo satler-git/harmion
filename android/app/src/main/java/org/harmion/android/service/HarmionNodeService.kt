@@ -28,6 +28,7 @@ import org.harmion.android.R
 import org.harmion.android.approval.ApprovalRegistry
 import org.harmion.android.core.NodeRuntimeController
 import org.harmion.android.core.RuntimeSettings
+import org.harmion.android.core.appConnectAllowed
 import org.harmion.sdk.Hex
 import org.json.JSONObject
 
@@ -315,6 +316,8 @@ class HarmionNodeService : Service() {
             requireApproved()
             val uid = Binder.getCallingUid()
             if (!admit(syncThrottle, uid, SYNC_THROTTLE_MILLIS)) return
+            val settings = (application as HarmionApplication).policy.settings()
+            if (!appConnectAllowed(settings)) return
             controller.requestSync("app_connect")
         }
 

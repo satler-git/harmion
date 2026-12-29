@@ -31,19 +31,7 @@ object SyncScheduler {
             manager.cancelUniqueWork(PERIODIC_WORK)
             return
         }
-        val networkType =
-            when {
-                // Roaming is a hard rule; WorkManager can express one network
-                // condition, so the stricter one wins.
-                !settings.allowRoaming -> NetworkType.NOT_ROAMING
-                settings.network == NetworkRule.ANY -> NetworkType.CONNECTED
-                else -> NetworkType.UNMETERED
-            }
-        val constraints =
-            Constraints.Builder()
-                .setRequiredNetworkType(networkType)
-                .setRequiresCharging(settings.battery == BatteryRule.CHARGING_ONLY)
-                .build()
+        val constraints = constraintsFor(settings).toConstraints()
         val request =
             PeriodicWorkRequestBuilder<SyncWorker>(
                 settings.intervalMinutes.coerceIn(SyncSettings.MIN_INTERVAL, SyncSettings.MAX_INTERVAL)
@@ -62,8 +50,10 @@ object SyncScheduler {
 
     /** One-off pass, for example after the network came back. */
     fun requestImmediate(context: Context) {
+        val settings = SyncPolicyStore(context.applicationContext).load()
         val request =
             OneTimeWorkRequestBuilder<SyncWorker>()
+                .setConstraints(constraintsFor(settings).toConstraints())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
@@ -72,6 +62,38 @@ object SyncScheduler {
             request,
         )
     }
+}
+
+/** WorkManager constraints approximating [SyncSettings]; the runtime gate stays final. */
+internal data class SyncWorkConstraints(
+    val networkType: NetworkType,
+    val requiresCharging: Boolean,
+    val requiresBatteryNotLow: Boolean,
+) {
+    fun toConstraints(): Constraints =
+        Constraints.Builder()
+            .setRequiredNetworkType(networkType)
+            .setRequiresCharging(requiresCharging)
+            .setRequiresBatteryNotLow(requiresBatteryNotLow)
+            .build()
+}
+
+internal fun constraintsFor(settings: SyncSettings): SyncWorkConstraints {
+    val networkType =
+        when {
+            // WorkManager can express one network condition. Wi-Fi-only and
+            // metered-sensitive rules must not degrade to NOT_ROAMING, which
+            // still wakes on a metered non-roaming cellular network.
+            settings.network == NetworkRule.WIFI_ONLY -> NetworkType.UNMETERED
+            settings.network == NetworkRule.UNMETERED -> NetworkType.UNMETERED
+            !settings.allowRoaming -> NetworkType.NOT_ROAMING
+            else -> NetworkType.CONNECTED
+        }
+    return SyncWorkConstraints(
+        networkType = networkType,
+        requiresCharging = settings.battery == BatteryRule.CHARGING_ONLY,
+        requiresBatteryNotLow = settings.battery == BatteryRule.PAUSE_LOW,
+    )
 }
 
 class SyncWorker(

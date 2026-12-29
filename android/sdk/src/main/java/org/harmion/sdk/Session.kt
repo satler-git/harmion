@@ -47,6 +47,13 @@ class HarmionSession internal constructor(
      * and certificate are fetched again.
      */
     private val connectionCache = AtomicReference<NodeConnection?>(null)
+    // Native client/subscription/cache handles opened by this session. close()
+    // drains this registry so a cancelled or abandoned flow cannot leak handles
+    // into the native MAX_CLIENTS table.
+    private val resourceLock = Any()
+    private val resources = mutableMapOf<Long, SessionResource>()
+    private var resourcesClosed = false
+    private val nextResourceId = AtomicLong()
     // Foreground heartbeats refresh the node-side client lease. The lease is a
     // deadline, so a killed process expires without leaving a permanent hold.
     private val foregroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -325,10 +332,26 @@ class HarmionSession internal constructor(
         }
         foregroundScope.cancel()
         clearConnectionCache()
+        val drained =
+            synchronized(resourceLock) {
+                resourcesClosed = true
+                resources.values.toList().also { resources.clear() }
+            }
         val previous = handle.getAndSet(CLOSED_HANDLE)
         if (previous > 0L) HarmionNative.close(previous)
+        drained.forEach { resource -> runCatching { resource.release() } }
         node.close()
     }
+
+    /** Registers a native handle group owned by this session. Null once closed. */
+    internal fun trackResource(): SessionResource? =
+        synchronized(resourceLock) {
+            if (resourcesClosed || handle.get() == CLOSED_HANDLE) return null
+            val id = nextResourceId.incrementAndGet()
+            SessionResource(bridge) {
+                synchronized(resourceLock) { resources.remove(id) }
+            }.also { resources[id] = it }
+        }
 
     internal fun cachedConnection(): NodeConnection? = connectionCache.get()
 

@@ -1,9 +1,12 @@
 package org.harmion.sdk
 
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.harmion.sdk.core.HarmionNative
 import org.harmion.sdk.core.nativeReply
@@ -11,6 +14,21 @@ import org.harmion.sdk.core.nativeReply
 internal data class CheckedAuthorization(val connection: NodeConnection, val stored: StoredCredentials)
 
 private const val EXPIRY_SKEW_MILLIS = 60 * 1000L
+
+/**
+ * Process-wide refresh serialization per authorization identity.
+ *
+ * Separate [HarmionSession] instances can share one [TokenStore]. The node
+ * rotates refresh tokens on every use, so two sessions refreshing concurrently
+ * would consume the same token twice and lose one replacement. The mutex is
+ * keyed by the non-secret identity (cluster, node, client), not per session.
+ */
+internal object RefreshCoordinator {
+    private val mutexes = ConcurrentHashMap<AuthorizationIdentity, Mutex>()
+
+    suspend fun <T> withLock(identity: AuthorizationIdentity, block: suspend () -> T): T =
+        mutexes.computeIfAbsent(identity) { Mutex() }.withLock { block() }
+}
 
 internal fun HarmionSession.ensureRunning() {
     if (handle.get() == HarmionSession.CLOSED_HANDLE) {
@@ -169,27 +187,49 @@ private suspend fun HarmionSession.refresh(auth: CheckedAuthorization): CheckedA
     currentCoroutineContext().ensureActive()
     // The server rotates the refresh token. Don't lose its replacement to cancellation.
     return withContext(NonCancellable) {
-        val stored = auth.stored
-        val connection = auth.connection
-        val reply = nativeReply(
-            bridge.tokenRefresh(
-                connection.discoveryJson(),
-                stored.clientId,
-                stored.refreshToken,
-            ),
-        ) { it }
-        val current = checkedAuthorization(stored.identity())
-        if (current.stored != stored) return@withContext current
-        val refreshed = stored.copy(
-            accessToken = reply.getString("access_token"),
-            refreshToken = reply.getString("refresh_token"),
-            expiresAtMillis =
-                System.currentTimeMillis() + reply.optLong("expires_in", 600L) * 1000L,
-            scope = reply.optString("scope", stored.scope),
-        )
-        installCredentials(refreshed)
-        current.copy(stored = checkedCredentials(stored.identity()))
+        val identity = auth.stored.identity()
+        RefreshCoordinator.withLock(identity) {
+            // Always reload before refreshing: another session sharing the
+            // TokenStore may already have rotated the refresh token.
+            val latest = checkedCredentials(identity)
+            if (latest.accessToken != auth.stored.accessToken) {
+                adoptCredentials(latest)
+                return@withLock CheckedAuthorization(auth.connection, latest)
+            }
+            clearConnectionCache()
+            val connection = auth.connection
+            val reply = nativeReply(
+                bridge.tokenRefresh(
+                    connection.discoveryJson(),
+                    latest.clientId,
+                    latest.refreshToken,
+                ),
+            ) { it }
+            // A concurrent authorize() or another writer may have replaced the
+            // credentials while the refresh call was in flight. Adopt the newer
+            // value instead of overwriting it with this older response.
+            val current = checkedCredentials(identity)
+            if (current != latest) {
+                adoptCredentials(current)
+                return@withLock CheckedAuthorization(connection, current)
+            }
+            val refreshed = latest.copy(
+                accessToken = reply.getString("access_token"),
+                refreshToken = reply.getString("refresh_token"),
+                expiresAtMillis =
+                    System.currentTimeMillis() + reply.optLong("expires_in", 600L) * 1000L,
+                scope = reply.optString("scope", latest.scope),
+            )
+            installCredentials(refreshed)
+            CheckedAuthorization(connection, checkedCredentials(identity))
+        }
     }
+}
+
+private fun HarmionSession.adoptCredentials(stored: StoredCredentials) {
+    invalidate()
+    clearConnectionCache()
+    credentials = stored
 }
 
 internal fun HarmionSession.installCredentials(stored: StoredCredentials) {

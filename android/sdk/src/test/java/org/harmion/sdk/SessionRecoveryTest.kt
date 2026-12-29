@@ -1,8 +1,14 @@
 package org.harmion.sdk
 
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -262,6 +268,50 @@ class SessionRecoveryTest {
         assertTrue(reset.live)
     }
 
+    @Test
+    fun sessionCloseReleasesOpenSubscriptionHandle() = runBlocking {
+        val store = FakeStore(credentials())
+        val node = FakeNode(firstConnection)
+        val bridge = FakeBridge()
+        bridge.subscriptionNextGate = CountDownLatch(1)
+        val session = HarmionSession("/tmp/cache", node, store, bridge)
+        val collector =
+            launch(Dispatchers.Default) {
+                runCatching { session.observe(captureCondition(), identity).collect { } }
+            }
+        assertTrue(bridge.subscriptionNextEntered.await(2, TimeUnit.SECONDS))
+        assertEquals(1, bridge.subscriptionCalls)
+
+        session.close()
+
+        assertEquals(listOf(1L), bridge.unsubscribed.toList())
+        assertEquals(listOf(1L), bridge.closedHandles.toList())
+        bridge.subscriptionNextGate?.countDown()
+        collector.cancelAndJoin()
+    }
+
+    @Test
+    fun sessionCloseReleasesOpenCacheHandle() = runBlocking {
+        val store = FakeStore(credentials())
+        val node = FakeNode(firstConnection)
+        val bridge = FakeBridge()
+        bridge.cacheNextGate = CountDownLatch(1)
+        val session = HarmionSession("/tmp/cache", node, store, bridge)
+        val collector =
+            launch(Dispatchers.Default) {
+                runCatching { session.observeCached(captureCondition(), identity).collect { } }
+            }
+        assertTrue(bridge.cacheNextEntered.await(2, TimeUnit.SECONDS))
+        assertEquals(1, bridge.cacheOpenCalls)
+
+        session.close()
+
+        assertEquals(listOf(10L), bridge.closedCaches.toList())
+        assertEquals(listOf(1L), bridge.closedHandles.toList())
+        bridge.cacheNextGate?.countDown()
+        collector.cancelAndJoin()
+    }
+
     private fun captureCondition(): JSONObject =
         JSONObject().put("type", "kind").put("kind", "capture")
 
@@ -340,6 +390,13 @@ class SessionRecoveryTest {
         val cacheReplies = ArrayDeque<Any>()
         var cacheOpenCalls = 0
         val subscribedCaches = mutableListOf<Long>()
+        val unsubscribed = Collections.synchronizedList(mutableListOf<Long>())
+        val closedHandles = Collections.synchronizedList(mutableListOf<Long>())
+        val closedCaches = Collections.synchronizedList(mutableListOf<Long>())
+        @Volatile var subscriptionNextGate: CountDownLatch? = null
+        val subscriptionNextEntered = CountDownLatch(1)
+        @Volatile var cacheNextGate: CountDownLatch? = null
+        val cacheNextEntered = CountDownLatch(1)
         private var handles = 0L
         private var subscriptions = 0L
 
@@ -349,7 +406,10 @@ class SessionRecoveryTest {
             return """{"ok":true,"handle":${++handles}}"""
         }
 
-        override fun close(handle: Long): String = """{"ok":true}"""
+        override fun close(handle: Long): String {
+            closedHandles += handle
+            return """{"ok":true}"""
+        }
 
         override fun callRaw(handle: Long, operation: String, bodyHex: String): String {
             nextCallError?.let {
@@ -372,10 +432,16 @@ class SessionRecoveryTest {
             return """{"ok":true,"subscription":${++subscriptions}}"""
         }
 
-        override fun subscriptionNext(handle: Long, subscription: Long): String =
-            reply(subscriptionReplies)
+        override fun subscriptionNext(handle: Long, subscription: Long): String {
+            subscriptionNextEntered.countDown()
+            subscriptionNextGate?.await(2, TimeUnit.SECONDS)
+            return reply(subscriptionReplies)
+        }
 
-        override fun unsubscribe(handle: Long, subscription: Long): String = """{"ok":true}"""
+        override fun unsubscribe(handle: Long, subscription: Long): String {
+            unsubscribed += subscription
+            return """{"ok":true}"""
+        }
 
         override fun cacheOpen(directory: String, principal: String, condition: String): String {
             cacheOpenCalls++
@@ -387,9 +453,16 @@ class SessionRecoveryTest {
             return """{"ok":true,"resumed":false}"""
         }
 
-        override fun cacheNext(handle: Long, cache: Long): String = reply(cacheReplies)
+        override fun cacheNext(handle: Long, cache: Long): String {
+            cacheNextEntered.countDown()
+            cacheNextGate?.await(2, TimeUnit.SECONDS)
+            return reply(cacheReplies)
+        }
 
-        override fun cacheClose(handle: Long, cache: Long): String = """{"ok":true}"""
+        override fun cacheClose(handle: Long, cache: Long): String {
+            closedCaches += cache
+            return """{"ok":true}"""
+        }
 
         private fun reply(queue: ArrayDeque<Any>): String {
             val next = queue.removeFirstOrNull()

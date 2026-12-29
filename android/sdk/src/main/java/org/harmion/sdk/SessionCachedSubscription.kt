@@ -6,6 +6,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import org.harmion.sdk.core.nativeReply
 import org.json.JSONObject
@@ -33,7 +34,7 @@ internal fun HarmionSession.observeCachedEvents(
 
     // The offline-first handle is kept open and reused by the live subscription
     // when it belongs to the same principal, so startup reads the cache file once.
-    var pendingCache: NativeCache? = null
+    var pendingCache: TrackedCache? = null
     var pendingIdentity: AuthorizationIdentity? = null
     var index: MutableMap<String, JSONObject>? = null
 
@@ -70,6 +71,14 @@ internal fun HarmionSession.observeCachedEvents(
             ) {
                 val handle = preloaded.takeHandle()
                 if (handle != 0L) {
+                    val resource = trackResource()
+                    if (resource == null) {
+                        runCatching { nativeReply(bridge.cacheClose(0L, handle)) { it } }
+                        throw HarmionException("node_unavailable", "the Harmion session is closed")
+                    }
+                    if (!resource.attachCache(handle)) {
+                        throw HarmionException("node_unavailable", "the Harmion session is closed")
+                    }
                     val opened =
                         NativeCache(
                             handle = handle,
@@ -77,7 +86,7 @@ internal fun HarmionSession.observeCachedEvents(
                             items = preloaded.items,
                             savedAtMicros = preloaded.savedAtMicros,
                         )
-                    pendingCache = opened
+                    pendingCache = TrackedCache(opened, resource)
                     pendingIdentity = preloadedIdentity
                     emit(
                         CachedSubscriptionEvent.Snapshot(
@@ -95,16 +104,16 @@ internal fun HarmionSession.observeCachedEvents(
             val localIdentity = loadLocal()
             if (localIdentity != null && (expected == null || localIdentity == expected)) {
                 try {
-                    val opened = withContext(Dispatchers.IO) { openCache(localIdentity, conditionJson) }
-                    pendingCache = opened
+                    val tracked = openTrackedCache(localIdentity, conditionJson)
+                    pendingCache = tracked
                     pendingIdentity = localIdentity
-                    if (opened.state == "unavailable") {
+                    if (tracked.cache.state == "unavailable") {
                         emit(CachedSubscriptionEvent.Unavailable)
                     } else {
                         emit(
                             CachedSubscriptionEvent.Snapshot(
-                                opened.items,
-                                opened.savedAtMicros ?: 0L,
+                                tracked.cache.items,
+                                tracked.cache.savedAtMicros ?: 0L,
                                 live = false,
                             ),
                         )
@@ -124,46 +133,51 @@ internal fun HarmionSession.observeCachedEvents(
             if (attempted) clearConnectionCache()
             attempted = true
             var subscription: LiveCachedSubscription? = null
-            var unattachedCache = 0L
+            var unattached: TrackedCache? = null
             var reconnect = false
             try {
                 val live = serialized {
                     ensureRunning()
                     val current = readyAuthorization(identity)
                     identity = current.stored.identity()
-                    val opened = if (pendingCache != null && pendingIdentity == identity) {
-                        val taken = pendingCache!!
+                    val taken = if (pendingCache != null && pendingIdentity == identity) {
+                        val cache = pendingCache!!
                         pendingCache = null
                         pendingIdentity = null
-                        taken
+                        cache
                     } else {
                         val stale = pendingCache
                         pendingCache = null
                         pendingIdentity = null
-                        if (stale != null && stale.handle != 0L) {
-                            runCatching { nativeReply(bridge.cacheClose(0L, stale.handle)) { it } }
+                        stale?.resource?.release()
+                        openTrackedCache(identity, conditionJson)
+                    }
+                    unattached = taken
+                    index =
+                        if (taken.cache.state == "unavailable") {
+                            null
+                        } else {
+                            taken.cache.items.toMutableMap()
                         }
-                        openCache(identity, conditionJson)
-                    }
-                    index = if (opened.state == "unavailable") null else opened.items.toMutableMap()
-                    unattachedCache = opened.handle
                     val handle = connect(current)
-                    try {
-                        nativeReply(bridge.cacheSubscribe(handle, opened.handle)) { }
-                    } catch (error: Throwable) {
-                        bridge.close(handle)
-                        throw error
+                    if (!taken.resource.attachClient(handle)) {
+                        throw HarmionException("node_unavailable", "the Harmion session is closed")
                     }
-                    // Ownership of the cache handle transfers to the live subscription.
-                    unattachedCache = 0L
-                    LiveCachedSubscription(
-                        handle = handle,
-                        cache = opened.handle,
-                        identity = current.stored.identity(),
-                        accessToken = current.stored.accessToken,
-                    )
+                    nativeReply(bridge.cacheSubscribe(handle, taken.cache.handle)) { }
+                    val opened =
+                        LiveCachedSubscription(
+                            resource = taken.resource,
+                            handle = handle,
+                            cache = taken.cache.handle,
+                            identity = current.stored.identity(),
+                            accessToken = current.stored.accessToken,
+                        )
+                    // Publish before leaving the IO context: cancellation at the
+                    // boundary must not strand the native handles.
+                    subscription = opened
+                    unattached = null
+                    opened
                 }
-                subscription = live
                 var resets = 0
                 while (true) {
                     val event = try {
@@ -241,18 +255,12 @@ internal fun HarmionSession.observeCachedEvents(
             } finally {
                 subscription?.let { live ->
                     withContext(NonCancellable + Dispatchers.IO) {
-                        try {
-                            runCatching { nativeReply(bridge.cacheClose(live.handle, live.cache)) { it } }
-                        } finally {
-                            bridge.close(live.handle)
-                        }
+                        runCatching { live.resource.release() }
                     }
                 }
-                if (unattachedCache != 0L) {
+                unattached?.let { tracked ->
                     withContext(NonCancellable + Dispatchers.IO) {
-                        runCatching {
-                            nativeReply(bridge.cacheClose(0L, unattachedCache)) { it }
-                        }
+                        runCatching { tracked.resource.release() }
                     }
                 }
             }
@@ -262,23 +270,47 @@ internal fun HarmionSession.observeCachedEvents(
         val leftover = pendingCache
         pendingCache = null
         pendingIdentity = null
-        if (leftover != null && leftover.handle != 0L) {
+        if (leftover != null) {
             withContext(NonCancellable + Dispatchers.IO) {
-                runCatching {
-                    nativeReply(bridge.cacheClose(0L, leftover.handle)) { it }
-                }
+                runCatching { leftover.resource.release() }
             }
         }
     }
-}
+}.flowOn(Dispatchers.Default)
 
 /** The cache handle owns the native subscription and its resume cursor. */
 private data class LiveCachedSubscription(
+    val resource: SessionResource,
     val handle: Long,
     val cache: Long,
     val identity: AuthorizationIdentity,
     val accessToken: String,
 )
+
+/** A native cache handle together with its session-owned resource registration. */
+private data class TrackedCache(
+    val cache: NativeCache,
+    val resource: SessionResource,
+)
+
+private suspend fun HarmionSession.openTrackedCache(
+    identity: AuthorizationIdentity,
+    condition: String,
+): TrackedCache {
+    val resource =
+        trackResource()
+            ?: throw HarmionException("node_unavailable", "the Harmion session is closed")
+    try {
+        val cache = withContext(Dispatchers.IO) { openCache(identity, condition) }
+        if (!resource.attachCache(cache.handle)) {
+            throw HarmionException("node_unavailable", "the Harmion session is closed")
+        }
+        return TrackedCache(cache, resource)
+    } catch (error: Throwable) {
+        resource.release()
+        throw error
+    }
+}
 
 private fun HarmionSession.openCache(identity: AuthorizationIdentity, condition: String): NativeCache {
     val reply =
