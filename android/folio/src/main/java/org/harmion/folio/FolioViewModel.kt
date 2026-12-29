@@ -321,7 +321,11 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     internal class CollectionRead {
         val pages = MutableStateFlow<Result<CollectionResult>?>(null)
         var readers = 0
-        lateinit var job: Job
+        var job: Job? = null
+        /** The session this reader was created for; a reconnect replaces it. */
+        var live: HarmionSession? = null
+        /** Relaunches the subscription after a background stop. */
+        var restart: (() -> Unit)? = null
     }
 
     // Accessed on the main dispatcher by collection composables. Leave subscription slots for other apps.
@@ -334,6 +338,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         job?.cancel()
         preloadedHandoff.discard()
+        // Close the native link graph instead of waiting for GC to finalize it.
+        _state.closeStateIndex()
+        stopCollectionReads(collections.values)
+        collections.clear()
         // The debounced write-log save lives in viewModelScope, which dies with
         // this ViewModel; write the last snapshot once on the flush thread.
         writeLogJob?.cancel()

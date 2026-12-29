@@ -214,7 +214,7 @@ internal suspend fun FolioViewModel.saveAttempt(
                             refreshedDraft = updated
                         }
                     }
-                    _state.value =
+                    _state.publishState(
                         latest.copy(
                             pages = ordered,
                             index = newIndex,
@@ -227,29 +227,32 @@ internal suspend fun FolioViewModel.saveAttempt(
                             deletedRemotely = false,
                             status =
                                 if (latest.status == Status.Failed) Status.Ready else latest.status,
-                        )
+                        ),
+                    )
                 }
                 FreshBasisOutcome.Conflict -> {
                     conflicted = true
                     editEpoch++
-                    _state.value =
+                    _state.publishState(
                         latest.copy(
                             pages = ordered,
                             index = newIndex,
                             saving = false,
                             saveFailed = false,
                             externalChange = true,
-                        )
+                        ),
+                    )
                 }
                 FreshBasisOutcome.Unwritable -> {
                     unwritable = true
-                    _state.value =
+                    _state.publishState(
                         latest.copy(
                             pages = ordered,
                             index = newIndex,
                             saving = false,
                             saveFailed = true,
-                        )
+                        ),
+                    )
                 }
                 FreshBasisOutcome.Proceed -> {
                     writeToken = decision.token
@@ -262,13 +265,14 @@ internal suspend fun FolioViewModel.saveAttempt(
                             refreshedDraft = updated
                         }
                     }
-                    _state.value =
+                    _state.publishState(
                         latest.copy(
                             pages = ordered,
                             index = newIndex,
                             savedBody = decision.base,
                             editToken = decision.token,
-                        )
+                        ),
+                    )
                 }
             }
         }
@@ -408,7 +412,7 @@ internal suspend fun FolioViewModel.saveAttempt(
                     compareByDescending<Page> { it.updatedAt }.thenBy { it.id },
                 )
             val newIndex = withContext(Dispatchers.Default) { LinkIndex(ordered) }
-            _state.value =
+            _state.publishState(
                 state.copy(
                     pages = ordered,
                     index = newIndex,
@@ -422,7 +426,8 @@ internal suspend fun FolioViewModel.saveAttempt(
                     // A successful write proves the node is reachable even
                     // when the live subscription had reported a failure.
                     status = if (state.status == Status.Failed) Status.Ready else state.status,
-                )
+                ),
+            )
         } else if (allowClosed) {
             val state = _state.value
             val ordered =
@@ -431,7 +436,7 @@ internal suspend fun FolioViewModel.saveAttempt(
                         compareByDescending<Page> { it.updatedAt }.thenBy { it.id },
                     )
             val newIndex = withContext(Dispatchers.Default) { LinkIndex(ordered) }
-            _state.value = state.copy(pages = ordered, index = newIndex)
+            _state.publishState(state.copy(pages = ordered, index = newIndex))
         }
         }
         if (!appliedHere) return false
@@ -480,7 +485,7 @@ internal suspend fun FolioViewModel.saveAttempt(
                                 compareByDescending<Page> { it.updatedAt }.thenBy { it.id },
                             )
                     val newIndex = withContext(Dispatchers.Default) { LinkIndex(ordered) }
-                    _state.value =
+                    _state.publishState(
                         state.copy(
                             pages = ordered,
                             index = newIndex,
@@ -490,7 +495,8 @@ internal suspend fun FolioViewModel.saveAttempt(
                                 } else {
                                     state.editToken
                                 },
-                        )
+                        ),
+                    )
                 }
                 // Only a body write is compared against the node's body; a
                 // title or property edit is independent of it.

@@ -23,6 +23,67 @@ private const val KEY_SCHEDULED = "scheduled"
 private const val KEY_PENDING = "pending"
 private const val ALARM_ACTION = "org.harmion.mote.action.SNOOZE"
 
+/** One future snooze reminder as persisted in the pending snapshot. */
+internal data class SnoozeAlarm(
+    val id: String,
+    val untilMicros: Long,
+    val preview: String,
+) {
+    val key: String get() = "$id|$untilMicros|$preview"
+}
+
+/** The minimal alarm work needed to reconcile the stored snapshot with a capture list. */
+internal data class SnoozeSyncPlan(
+    val schedule: List<SnoozeAlarm>,
+    val cancel: Set<String>,
+    val scheduledIds: Set<String>,
+    val pending: Set<String>,
+)
+
+internal fun parseSnoozeAlarm(entry: String): SnoozeAlarm? {
+    val parts = entry.split('|', limit = 3)
+    if (parts.size < 2) return null
+    val id = parts[0]
+    val until = parts[1].toLongOrNull() ?: return null
+    return SnoozeAlarm(id, until, parts.getOrElse(2) { "" })
+}
+
+/**
+ * Diffs the previous scheduled snapshot against the current captures so only
+ * new reminders, changed deadlines/previews and removed ids touch the alarm
+ * manager (L-2). An unrelated capture update schedules nothing.
+ */
+internal fun planSnoozeSync(
+    captures: List<Capture>,
+    previousPending: Set<String>,
+    nowMicros: Long,
+    previousScheduled: Set<String> = emptySet(),
+): SnoozeSyncPlan {
+    val planned = LinkedHashMap<String, SnoozeAlarm>()
+    for (capture in captures) {
+        if (capture.archived) continue
+        val until = capture.snoozedUntilMicros ?: continue
+        if (until <= nowMicros) continue
+        planned[capture.id] = SnoozeAlarm(capture.id, until, previewOf(capture.body))
+    }
+    val previous = LinkedHashMap<String, SnoozeAlarm>()
+    for (entry in previousPending) {
+        val alarm = parseSnoozeAlarm(entry) ?: continue
+        previous[alarm.id] = alarm
+    }
+    val schedule = planned.values.filter { alarm -> previous[alarm.id]?.key != alarm.key }
+    val cancel =
+        (previous.keys + previousScheduled)
+            .filterTo(LinkedHashSet()) { it !in planned }
+    val pending = planned.values.mapTo(HashSet()) { it.key }
+    return SnoozeSyncPlan(
+        schedule = schedule,
+        cancel = cancel,
+        scheduledIds = planned.keys.toSet(),
+        pending = pending,
+    )
+}
+
 /**
  * Per-device snooze reminders. The capture attribute is the source of truth;
  * the alarm and the announced set only decide when this device speaks.
@@ -56,23 +117,21 @@ internal object MoteSnoozes {
         val pruned = announced.filterTo(HashSet()) { it in valid }
         if (pruned != announced) prefs.edit { putStringSet(KEY_ANNOUNCED, pruned) }
 
-        val future = captures.filter { capture ->
-            !capture.archived && (capture.snoozedUntilMicros ?: Long.MIN_VALUE) > nowMicros
-        }
-        val futureIds = future.mapTo(HashSet()) { it.id }
         val scheduled = prefs.getStringSet(KEY_SCHEDULED, emptySet()).orEmpty()
-        for (id in scheduled - futureIds) cancel(context, id)
-        val pending = future.mapTo(HashSet()) { capture ->
-            "${capture.id}|${capture.snoozedUntilMicros}|${previewOf(capture.body)}"
+        val pending = prefs.getStringSet(KEY_PENDING, emptySet()).orEmpty()
+        val plan =
+            planSnoozeSync(
+                captures = captures,
+                previousPending = pending,
+                nowMicros = nowMicros,
+                previousScheduled = scheduled,
+            )
+        for (id in plan.cancel) cancel(context, id)
+        for (alarm in plan.schedule) {
+            schedule(context, alarm.id, alarm.untilMicros, alarm.preview)
         }
-        for (capture in future) {
-            val until = capture.snoozedUntilMicros ?: continue
-            schedule(context, capture.id, until, previewOf(capture.body))
-        }
-        if (scheduled != futureIds) prefs.edit { putStringSet(KEY_SCHEDULED, futureIds) }
-        if (prefs.getStringSet(KEY_PENDING, emptySet()).orEmpty() != pending) {
-            prefs.edit { putStringSet(KEY_PENDING, pending) }
-        }
+        if (scheduled != plan.scheduledIds) prefs.edit { putStringSet(KEY_SCHEDULED, plan.scheduledIds) }
+        if (pending != plan.pending) prefs.edit { putStringSet(KEY_PENDING, plan.pending) }
 
         for (capture in captures) {
             val until = capture.snoozedUntilMicros ?: continue
@@ -91,12 +150,12 @@ internal object MoteSnoozes {
         val pending = prefs(context).getStringSet(KEY_PENDING, emptySet()).orEmpty()
         val now = currentMicros()
         for (entry in pending) {
-            val parts = entry.split('|', limit = 3)
-            if (parts.size < 2) continue
-            val id = parts[0]
-            val until = parts[1].toLongOrNull() ?: continue
-            val preview = parts.getOrElse(2) { "" }
-            if (until > now) schedule(context, id, until, preview) else announce(context, id, until, preview)
+            val alarm = parseSnoozeAlarm(entry) ?: continue
+            if (alarm.untilMicros > now) {
+                schedule(context, alarm.id, alarm.untilMicros, alarm.preview)
+            } else {
+                announce(context, alarm.id, alarm.untilMicros, alarm.preview)
+            }
         }
     }
 

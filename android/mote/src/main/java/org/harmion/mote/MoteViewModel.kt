@@ -6,6 +6,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.IOException
 import java.time.LocalDate
+import java.util.Collections
+import java.util.IdentityHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -66,6 +68,11 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
     val hapticEvents: SharedFlow<MoteHapticEvent> = _hapticEvents
     internal var connectionJob: Job? = null
     internal var connectionGeneration = 0L
+    /** The session opened by the current connection generation. */
+    internal var connectionSession: HarmionSession? = null
+    /** Sessions already closed by [closeConnectionSession]; guarded by [sessionUse]. */
+    internal val closedConnectionSessions: MutableSet<HarmionSession> =
+        Collections.newSetFromMap(IdentityHashMap())
     internal var autoReconnectJob: Job? = null
     internal var appForeground = false
     internal var lastConnectionMessage: String? = null

@@ -11,6 +11,39 @@ internal data class TimelineEntry(
     val check: PendingCheck = PendingCheck.Idle,
 )
 
+/** Everything the timeline derives from the capture list for one frame. */
+internal data class TimelineDerivation(
+    val entries: List<TimelineEntry>,
+    val byId: Map<String, Capture>,
+)
+
+/**
+ * Runs the full-timeline derivation off the main thread (M-1): preview
+ * projection, conflict isolation, filtering/sorting and the ID lookup map.
+ */
+internal fun deriveTimeline(
+    captures: List<Capture>,
+    sending: List<PendingRowUi>,
+    previews: CapturePreviews,
+    archiveView: ArchiveView,
+    pinnedOnly: Boolean,
+    nowMicros: Long,
+    localLongId: String? = null,
+): TimelineDerivation =
+    TimelineDerivation(
+        entries =
+            buildTimelineEntries(
+                captures = captures,
+                sending = sending,
+                previews = previews,
+                archiveView = archiveView,
+                pinnedOnly = pinnedOnly,
+                nowMicros = nowMicros,
+                localLongId = localLongId,
+            ),
+        byId = captures.associateBy(Capture::id),
+    )
+
 /**
  * Builds the visible timeline with one row per display key.
  *

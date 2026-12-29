@@ -40,6 +40,7 @@ import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
 
 internal const val WATCHDOG_TIMEOUT_MILLIS = 35_000L
+internal const val PREVIOUS_CONNECTION_JOIN_MILLIS = 1_500L
 
 /**
  * Arms a single timeout for the live subscription's first confirmation. Every
@@ -134,7 +135,21 @@ internal fun MoteViewModel.onAppForeground() {
 
 internal fun MoteViewModel.onAppBackground() {
     appForeground = false
-    cancelAutoReconnect()
+    val next =
+        MoteAppLifecycle.background(
+            connection = _state.value.connection,
+            cancelAutoReconnect = { cancelAutoReconnect() },
+            cancelConnection = { connectionJob?.cancel() },
+            cancelSyncPoll = {
+                syncPollJob?.cancel()
+                syncPollJob = null
+            },
+        )
+    if (next != _state.value.connection) {
+        // Returning to the foreground reopens this through the bounded
+        // reconnect policy; cached captures stay visible meanwhile.
+        updateConnection(next, preserveTransient = true)
+    }
 }
 
 internal fun MoteViewModel.connect() = startConnection(approve = false)
@@ -152,6 +167,23 @@ internal fun MoteViewModel.reconnect() {
 internal fun MoteViewModel.retryAuthorization() {
     cancelAutoReconnect()
     startConnection(approve = true, force = true)
+}
+
+private suspend fun MoteViewModel.registerConnectionSession(session: HarmionSession) {
+    withContext(NonCancellable) {
+        sessionUse.withLock { connectionSession = session }
+    }
+}
+
+/** Closes one opened session exactly once, releasing its native handle. */
+internal suspend fun MoteViewModel.closeConnectionSession(session: HarmionSession) {
+    withContext(NonCancellable) {
+        sessionUse.withLock {
+            if (!closedConnectionSessions.add(session)) return@withLock
+            if (connectionSession === session) connectionSession = null
+            runCatching { withContext(Dispatchers.IO) { session.close() } }
+        }
+    }
 }
 
 internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = false, quiet: Boolean = false) {
@@ -172,9 +204,21 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
         preserveTransient = quiet,
     )
     connectionJob = viewModelScope.launch {
-        // A cancelled native long-poll may not return promptly. Never let it block a fresh
-        // connection; the generation guard below keeps late results from publishing.
-        withTimeoutOrNull(1_500L) { previous?.cancelAndJoin() }
+        val previousSession = connectionSession
+        if (previous != null) {
+            previous.cancel()
+            val joined =
+                withTimeoutOrNull(PREVIOUS_CONNECTION_JOIN_MILLIS) { previous.join() } != null
+            if (!joined) {
+                // A cancelled native long-poll may not return promptly. Close
+                // the old session directly so its handle and refresh grant are
+                // released before a fresh session is opened (H-3).
+                previousSession?.let { closeConnectionSession(it) }
+                withTimeoutOrNull(PREVIOUS_CONNECTION_JOIN_MILLIS) { previous.join() }
+            }
+        }
+        // A superseded generation may have left its session registered.
+        connectionSession?.let { closeConnectionSession(it) }
         if (generation != connectionGeneration) return@launch
         val self = coroutineContext[Job]
         val connectionScope = this
@@ -244,6 +288,8 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                 }
             }
             val session = withTimeout(8_000L) { Harmion.connect(getApplication()).also { opened = it } }
+            if (generation != connectionGeneration) return@launch
+            registerConnectionSession(session)
             // The preloaded file may belong to a node this app no longer
             // targets. Compare the local node identity before trusting it.
             cachedIdentity?.let { saved ->
@@ -289,7 +335,7 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
             armWatchdog()
             captures.observe().retryWhen { failure, attempt ->
                 val retryable = (failure as? HarmionException)?.code in setOf("transport", "timeout", "reauthorize")
-                if (generation == connectionGeneration && retryable && attempt < 2L) {
+                if (appForeground && generation == connectionGeneration && retryable && attempt < 2L) {
                     // Reopen only the read subscription. Outstanding saves are never replayed here.
                     delay(650)
                     true
@@ -409,11 +455,7 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                 syncPollJob?.cancel()
                 syncPollJob = null
             }
-            opened?.let { session ->
-                withContext(NonCancellable) {
-                    sessionUse.withLock { withContext(Dispatchers.IO) { session.close() } }
-                }
-            }
+            opened?.let { closeConnectionSession(it) }
         }
     }
 }
@@ -549,7 +591,7 @@ internal fun MoteViewModel.scheduleAutoReconnect() {
 internal fun MoteViewModel.startSyncPolling(captures: CaptureRepository) {
     syncPollJob?.cancel()
     syncPollJob = viewModelScope.launch {
-        while (repository === captures) {
+        while (isActive && appForeground && repository === captures) {
             runCatchingCancellable { captures.syncStatus() }
                 .onSuccess { status -> change { copy(sync = status.toSyncUi()) } }
             delay(5_000L)

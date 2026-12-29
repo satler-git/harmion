@@ -740,7 +740,7 @@ internal suspend fun FolioViewModel.applyRecoveredBody(
             saveFailed = if (openSame) false else state.saveFailed,
             status = if (state.status == Status.Failed) Status.Ready else state.status,
         )
-    _state.value = next
+    _state.publishState(next)
     val draft = pendingDrafts[pageId]
     if (draft != null) {
         val draftBody = if (pending.body != null) bodyForState else page.body

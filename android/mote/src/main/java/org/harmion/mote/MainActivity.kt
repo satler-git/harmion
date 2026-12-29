@@ -25,6 +25,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val mote by lazy { ViewModelProvider(this)[MoteViewModel::class.java] }
@@ -50,7 +52,10 @@ class MainActivity : ComponentActivity() {
                 // an unavailable cache; only a loaded snapshot is authoritative.
                 LaunchedEffect(state.captures, state.snapshotLoaded, state.cacheLoaded) {
                     if (state.snapshotLoaded || state.cacheLoaded) {
-                        MoteSnoozes.sync(this@MainActivity, state.captures)
+                        // Alarm manager binder calls and preferences stay off the main thread (L-2).
+                        withContext(Dispatchers.IO) {
+                            MoteSnoozes.sync(this@MainActivity, state.captures)
+                        }
                     }
                 }
                 val screenState = rememberSaveableStateHolder()
