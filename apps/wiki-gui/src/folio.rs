@@ -7202,12 +7202,14 @@ impl FolioState {
     }
 
     /// Whether `mode` keeps the palette open for the next consecutive open.
+    /// Sending to another window keeps it open even when no other window
+    /// exists yet and a new one is created: the source window's palette state
+    /// is not disturbed.
     fn palette_mode_keeps_open(&self, mode: PaletteOpenMode) -> bool {
-        match mode {
-            PaletteOpenMode::BackgroundKeep => true,
-            PaletteOpenMode::SendToWindow => self.core.other_window(self.window_id).is_some(),
-            _ => false,
-        }
+        matches!(
+            mode,
+            PaletteOpenMode::BackgroundKeep | PaletteOpenMode::SendToWindow
+        )
     }
 
     fn palette_mode_notice(&self, mode: PaletteOpenMode) -> Option<&'static str> {
@@ -15388,38 +15390,45 @@ fn palette_view(state: &FolioState) -> View {
         .into_view()
 }
 
-/// The palette's bottom notice / key-hint strip. A continuous open or a
-/// failed command shows a short confirmation here; otherwise the visible key
-/// hints match the palette's actual Enter modifiers.
+/// The palette's bottom key-hint strip. The visible key hints match the
+/// palette's actual Enter modifiers and stay visible even when a continuous
+/// open or a failed command shows a short notice. The notice gets its own
+/// quiet line above the hint so it never replaces the shortcuts.
 fn palette_footer(state: &FolioState) -> View {
+    const HINTS: &str = "Enter 開く · Shift+Enter 背面タブ · Ctrl+Shift+Enter 前面タブ · Ctrl+Alt+Enter 別窓 · Ctrl+Enter 作成";
     let state = state.clone();
     dyn_view(move || {
-        let (message, color) = match state.palette_notice.get() {
-            Some(message) => (message, TEXT_MUTED),
-            None => (
-                "Enter 開く · Shift+Enter 背面タブ · Ctrl+Shift+Enter 前面タブ · Ctrl+Alt+Enter 別窓 · Ctrl+Enter 作成"
-                    .to_owned(),
-                TEXT_FAINT,
-            ),
-        };
-        div()
+        let mut footer = div()
             .w_full()
             .flex_none()
             .flex()
-            .flex_row()
-            .items_center()
+            .flex_col()
+            .gap(3.0_f32)
             .px(16.0_f32)
             .py(8.0_f32)
             .border_t(1.0_f32)
-            .border_color(HAIRLINE)
-            .child(
-                text(message)
+            .border_color(HAIRLINE);
+        if let Some(message) = state.palette_notice.get() {
+            footer = footer.child(
+                div().w_full().flex().flex_row().justify_end().child(
+                    text(message)
+                        .font_family(sans())
+                        .text_size(TYPE_LABEL)
+                        .text_color(TEXT_MUTED)
+                        .whitespace_nowrap(),
+                ),
+            );
+        }
+        footer = footer.child(
+            div().w_full().flex().flex_row().child(
+                text(HINTS)
                     .font_family(sans())
                     .text_size(TYPE_LABEL)
-                    .text_color(color)
+                    .text_color(TEXT_FAINT)
                     .whitespace_nowrap(),
-            )
-            .into_view()
+            ),
+        );
+        footer.into_view()
     })
     .into_view()
 }
@@ -25748,8 +25757,12 @@ mod tests {
         );
         ui.update();
         assert!(
-            !state.palette_open.get_untracked(),
-            "creating the only other window closes the palette"
+            state.palette_open.get_untracked(),
+            "creating the only other window keeps the source window's palette open"
+        );
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("別ウィンドウへ送りました")
         );
         let opens = anti_webui::core::window::take_opens();
         assert_eq!(opens.len(), 1, "a new window is requested");
@@ -25757,6 +25770,88 @@ mod tests {
             state.all_tabs().iter().any(|tab| tab.id == "p2"),
             "the requested window opens the page"
         );
+    }
+
+    #[test]
+    fn palette_footer_keeps_key_hints_with_shift_enter_notice_and_empty_heading_notice() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let hints = "Enter 開く · Shift+Enter 背面タブ";
+
+        shortcut_with(&mut ui, "o", Modifiers::PRIMARY.with_shift());
+        let text = visible_text();
+        assert!(text.contains("見出しがありません"), "{text}");
+        assert!(
+            text.contains(hints),
+            "the key hints stay visible with the empty-heading notice: {text}"
+        );
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+
+        shortcut(&mut ui, "k");
+        state.set_palette_query("Alpha");
+        advance_ui(&mut ui, 200);
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("新しいタブで開きました")
+        );
+        let text = visible_text();
+        assert!(text.contains("新しいタブで開きました"), "{text}");
+        assert!(
+            text.contains(hints),
+            "the confirmation notice must not replace the key hints: {text}"
+        );
+        assert!(text.contains("Ctrl+Alt+Enter 別窓"), "{text}");
+    }
+
+    #[test]
+    fn palette_footer_keeps_key_hints_with_ctrl_alt_enter_notice() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a"), ("p2", "Beta", "b")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let _ = anti_webui::core::window::take_opens();
+        shortcut(&mut ui, "k");
+        state.set_palette_query("Beta");
+        advance_ui(&mut ui, 200);
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert!(
+            state.palette_open.get_untracked(),
+            "Ctrl+Alt+Enter keeps the palette open even when it creates a window"
+        );
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("別ウィンドウへ送りました")
+        );
+        assert_eq!(
+            anti_webui::core::window::take_opens().len(),
+            1,
+            "a new window opens the page when no other window exists"
+        );
+        let text = visible_text();
+        assert!(text.contains("別ウィンドウへ送りました"), "{text}");
+        assert!(
+            text.contains("Enter 開く · Shift+Enter 背面タブ"),
+            "the key hints stay visible: {text}"
+        );
+        assert!(text.contains("Ctrl+Alt+Enter 別窓"), "{text}");
     }
 
     #[test]
@@ -39693,6 +39788,207 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["p1", "p2"],
             "a middle click (or three-finger tap) opens a background tab"
+        );
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn middle_clicking_a_body_link_keeps_caret_selection_body_and_focus() {
+        use anti_webui::core::platform::PlatformRequest;
+
+        let paste_requests = |ui: &mut Ui| -> usize {
+            ui.take_requests()
+                .iter()
+                .filter(|request| matches!(request, PlatformRequest::Paste(_)))
+                .count()
+        };
+
+        // Unfocused editor: a middle click must not steal focus, move the
+        // caret or paste, but still opens the target in a background tab.
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro [[Two]] tail"),
+            ("p2", "Two", "two body"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        p1.editor.select(1, 3);
+        state.root.focus();
+        ui.update();
+        assert_eq!(focused_node(), state.root.get());
+        let selection_before = p1.editor.with(|editor| (editor.anchor, editor.focus));
+        let body_before = p1.text.get_untracked();
+        let _ = ui.take_requests();
+        let point = editor_text_point(&state, "p1", 0, "Two");
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Middle,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        ui.update();
+        assert_eq!(
+            p1.editor.with(|editor| (editor.anchor, editor.focus)),
+            selection_before,
+            "pointer_down keeps the selection"
+        );
+        assert_eq!(p1.text.get_untracked(), body_before);
+        assert_eq!(focused_node(), state.root.get());
+        assert_eq!(paste_requests(&mut ui), 0, "a middle press must not paste");
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Middle,
+            pressed: false,
+            modifiers: Modifiers::default(),
+            time: 5,
+        });
+        ui.update();
+        assert_eq!(
+            p1.editor.with(|editor| (editor.anchor, editor.focus)),
+            selection_before
+        );
+        assert_eq!(p1.text.get_untracked(), body_before);
+        assert_eq!(focused_node(), state.root.get());
+        assert_eq!(paste_requests(&mut ui), 0, "pointer_up must not paste");
+        assert_eq!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1", "p2"],
+            "the link opens in a background tab"
+        );
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+
+        // Focused editor: selection, body and focus are also untouched.
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro [[Two]] tail"),
+            ("p2", "Two", "two body"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        p1.editor.select(1, 3);
+        p1.host.focus();
+        ui.update();
+        assert_eq!(focused_node(), p1.host.get());
+        let selection_before = p1.editor.with(|editor| (editor.anchor, editor.focus));
+        let body_before = p1.text.get_untracked();
+        let _ = ui.take_requests();
+        let point = editor_text_point(&state, "p1", 0, "Two");
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Middle,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        ui.update();
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Middle,
+            pressed: false,
+            modifiers: Modifiers::default(),
+            time: 5,
+        });
+        ui.update();
+        assert_eq!(
+            p1.editor.with(|editor| (editor.anchor, editor.focus)),
+            selection_before
+        );
+        assert_eq!(p1.text.get_untracked(), body_before);
+        assert_eq!(focused_node(), p1.host.get());
+        assert_eq!(paste_requests(&mut ui), 0);
+        assert_eq!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1", "p2"]
+        );
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn middle_clicking_a_link_inside_an_embed_keeps_its_caret_and_focus_and_opens_a_background_tab()
+    {
+        use anti_webui::core::platform::PlatformRequest;
+
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![[id:p2]]\n"),
+            ("p2", "Two", "[[Three]]"),
+            ("p3", "Three", "three body"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let p1 = buffer_of(&state, "p1");
+        let p2 = buffer_of(&state, "p2");
+        let view = embed_view_of(&p2);
+        view.editor.select(0, 0);
+        ui.update();
+        assert_eq!(focused_node(), p1.host.get());
+        let selection_before = view.editor.with(|editor| (editor.anchor, editor.focus));
+        let body_before = p2.text.get_untracked();
+        let text_node = with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            while let Some(id) = stack.pop() {
+                if let NodeKind::Text(text) = &document.nodes[id].kind
+                    && text.text.contains("Three")
+                {
+                    return Some(id);
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            None
+        })
+        .expect("the embedded link line is drawn");
+        let rect = with_doc(|document| {
+            document
+                .window_rect(text_node)
+                .expect("embedded link line laid out")
+        });
+        let point = PointF::new(
+            rect.x as f32 + 2.0,
+            rect.y as f32 + rect.height as f32 * 0.5,
+        );
+        let _ = ui.take_requests();
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Middle,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        ui.update();
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Middle,
+            pressed: false,
+            modifiers: Modifiers::default(),
+            time: 5,
+        });
+        ui.update();
+        assert_eq!(
+            view.editor.with(|editor| (editor.anchor, editor.focus)),
+            selection_before,
+            "the embedded editor caret and selection stay as they were"
+        );
+        assert_eq!(p2.text.get_untracked(), body_before);
+        assert_eq!(focused_node(), p1.host.get(), "the host editor keeps focus");
+        assert!(
+            !ui.take_requests()
+                .iter()
+                .any(|request| matches!(request, PlatformRequest::Paste(_))),
+            "a middle click on an embedded link must not paste"
+        );
+        assert!(
+            state.tabs.get_untracked().iter().any(|tab| tab.id == "p3"),
+            "the embedded link opens in a background tab"
         );
         assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
     }

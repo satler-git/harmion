@@ -683,6 +683,13 @@ fn card_root(card: &Card, on_click: &CardClick) -> Div {
             let on_click = on_click.clone();
             move |event| on_click(link_gesture(event.modifiers))
         })
+        .on_pointer_down(|event| {
+            if matches!(event.button, Some(PointerButton::Middle)) {
+                // Keep the press from moving focus (or starting any selection
+                // gesture); the background tab opens on auxclick.
+                event.prevent_default();
+            }
+        })
         .on_aux_click({
             let on_click = on_click.clone();
             move |event| {
@@ -716,6 +723,11 @@ fn anchor_card(card: &Card, on_click: &CardClick) -> Div {
         .on_click({
             let on_click = on_click.clone();
             move |event| on_click(link_gesture(event.modifiers))
+        })
+        .on_pointer_down(|event| {
+            if matches!(event.button, Some(PointerButton::Middle)) {
+                event.prevent_default();
+            }
         })
         .on_aux_click({
             let on_click = on_click.clone();
@@ -1403,6 +1415,51 @@ mod tests {
                 (0, LinkGesture::Background),
             ]
         );
+    }
+
+    #[test]
+    fn a_middle_click_on_a_card_keeps_focus_and_opens_a_background_tab() {
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        let control_ref = node_ref();
+        let mut ui = Ui::new(move || {
+            let sink = sink.clone();
+            div()
+                .w_full()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(div().size(40.0_f32).focusable().node_ref(control_ref))
+                .child(card_grid_with_gesture(
+                    || vec![card("Alpha", "")],
+                    move |index, gesture| sink.borrow_mut().push((index, gesture)),
+                ))
+        });
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1440, 900),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        ui.update();
+        let control = control_ref.get().expect("focusable control");
+        control_ref.focus();
+        ui.update();
+        assert_eq!(with_doc(|d| d.state.focused), Some(control));
+
+        let card_node = card_root("Alpha");
+        click_button(
+            &mut ui,
+            card_node,
+            PointerButton::Middle,
+            Modifiers::default(),
+        );
+
+        assert_eq!(
+            with_doc(|d| d.state.focused),
+            Some(control),
+            "a middle click on a card must not move or clear focus"
+        );
+        assert_eq!(opened.borrow().as_slice(), &[(0, LinkGesture::Background)]);
     }
 
     #[test]
