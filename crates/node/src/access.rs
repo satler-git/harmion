@@ -38,10 +38,11 @@ impl Grants {
         }
     }
     pub fn is_administrator(&self) -> bool {
-        // Administrator capability is the full read/write plus full
-        // provide/call namespace grant. Management operations themselves are
-        // owner-only (contract §2.2); this predicate only controls the
-        // historical Content conflict/restore visibility.
+        // Full read/write plus full provide/call namespace grant. This is a
+        // legacy Content-visibility predicate only: it is not a management
+        // privilege and does not identify a retired bootstrap admin row
+        // (contract §2.2). Management operations are owner-only, and migrated
+        // bootstrap admin rows are revoked by the v26 migration itself.
         self.read == Some(Filter::All)
             && self.write == Some(Filter::All)
             && self.provide_patterns.iter().any(|pattern| pattern == "*")

@@ -339,23 +339,22 @@ fn normalize_connection_grants(text: &str) -> Option<String> {
         .get("provide")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let mut names: Vec<String> = object
+    let names: BTreeSet<String> = object
         .get("provide_names")
         .and_then(serde_json::Value::as_array)
         .map(|items| {
             items
                 .iter()
                 .filter_map(|item| item.as_str().map(ToOwned::to_owned))
+                .filter(|name| harmion_protocol::interpreter::validate_provider_name(name).is_ok())
                 .collect()
         })
         .unwrap_or_default();
-    names.sort();
-    let provide_patterns = if provide {
-        if names.is_empty() {
-            vec!["*".to_owned()]
-        } else {
-            names
-        }
+    // v1 treated an empty `provide_names` as "any name". v2 treats `*` as a
+    // standing delegation, so the migration must fail closed instead of
+    // widening the old grant.
+    let provide_patterns: Vec<String> = if provide {
+        names.into_iter().collect()
     } else {
         Vec::new()
     };
@@ -372,6 +371,61 @@ fn normalize_connection_grants(text: &str) -> Option<String> {
     });
     let spec: harmion_protocol::GrantSpec = serde_json::from_value(value).ok()?;
     serde_json::to_string(&spec).ok()
+}
+
+/// Normalize one legacy v1 provider name into the v2 hierarchy grammar.
+fn legacy_provider_name(name: &str) -> String {
+    if harmion_protocol::interpreter::validate_provider_name(name).is_ok() {
+        return name.to_owned();
+    }
+    let mut sanitized = String::with_capacity(name.len());
+    for ch in name.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '.' | '_' | '-')
+        {
+            sanitized.push(lower);
+        } else {
+            sanitized.push('-');
+        }
+    }
+    let sanitized =
+        sanitized.trim_start_matches(|ch: char| !(ch.is_ascii_lowercase() || ch.is_ascii_digit()));
+    let mut segment = if sanitized.is_empty() {
+        "provider".to_owned()
+    } else {
+        sanitized.to_owned()
+    };
+    const PREFIX: &str = "legacy/";
+    let max_segment = harmion_protocol::interpreter::MAX_NAME_BYTES.saturating_sub(PREFIX.len());
+    if segment.len() > max_segment {
+        segment.truncate(max_segment);
+    }
+    format!("{PREFIX}{segment}")
+}
+
+/// Minimal valid v2 manifest stored for a legacy v1 history row.
+fn legacy_provider_placeholder(name: &str) -> Result<Vec<u8>, Error> {
+    let value = serde_json::json!({
+        "contract_version": 2,
+        "name": name,
+        "title": "Legacy v1 provider",
+        "description": "Migrated from Interpreter v1 (superseded)",
+        "reads": [],
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+    });
+    let bytes = serde_json::to_vec(&value).map_err(|_| Error::CorruptLog)?;
+    harmion_protocol::interpreter::decode_manifest(&bytes).map_err(|_| Error::CorruptLog)?;
+    Ok(bytes)
+}
+
+struct LegacyInterpreterRow {
+    provider_id: Vec<u8>,
+    app_id: Vec<u8>,
+    name: String,
+    manifest: Vec<u8>,
+    created_at: i64,
+    approved_at: Option<i64>,
 }
 
 /// v26 migrations (contract `interpreter-v2.md` §9):
@@ -401,7 +455,7 @@ fn migrate_v26(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
         && has_column(tx, "apps", "provide")?
         && has_column(tx, "apps", "manage_apps")?
         && has_column(tx, "apps", "manage_nodes")?;
-    if (add_provide || add_call) && has_legacy_flags {
+    if has_legacy_flags {
         let rows: Vec<(Vec<u8>, bool, bool, bool, bool)> = {
             let mut statement = tx
                 .prepare(
@@ -423,14 +477,35 @@ fn migrate_v26(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
                 .map_err(db)?
         };
         for (app_id, call, provide, manage_apps, manage_nodes) in rows {
-            // Historical administrator rows were defined by both management
-            // flags plus full read/write. Under the v2 predicate they must
-            // carry the full wildcard patterns instead of referencing the
-            // retired management columns.
-            let administrator = manage_apps && manage_nodes;
-            let provide_patterns = if administrator {
-                vec!["*".to_owned()]
-            } else if provide {
+            // The reserved owner placeholder row is not an App credential.
+            if app_id == harmion_node::access::OWNER_APP_ID.0 {
+                continue;
+            }
+            // A row carrying either retired management flag is a legacy
+            // bootstrap administrator. Revoke it in the migration itself so
+            // startup never has to guess from the v2 grant shape.
+            if manage_apps || manage_nodes {
+                tx.execute(
+                    "UPDATE apps SET revoked=1,read_all=NULL,write_all=NULL,
+                         provide_patterns='[]',call_patterns='[]'
+                     WHERE app_id=?1",
+                    params![app_id],
+                )
+                .map_err(db)?;
+                tx.execute("DELETE FROM app_kinds WHERE app_id=?1", params![app_id])
+                    .map_err(db)?;
+                tx.execute("DELETE FROM oauth_families WHERE app=?1", params![app_id])
+                    .map_err(db)?;
+                tx.execute("DELETE FROM oauth_codes WHERE app=?1", params![app_id])
+                    .map_err(db)?;
+                tx.execute(
+                    "UPDATE interpreters SET status=2 WHERE app_id=?1",
+                    params![app_id],
+                )
+                .map_err(db)?;
+                continue;
+            }
+            let provide_patterns: Vec<String> = if provide {
                 let names: Vec<String> = {
                     let mut statement = tx
                         .prepare("SELECT name FROM app_provide_names WHERE app_id=?1 ORDER BY name")
@@ -441,36 +516,30 @@ fn migrate_v26(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
                         .collect::<Result<_, _>>()
                         .map_err(db)?
                 };
-                if names.is_empty() {
-                    vec!["*".to_owned()]
-                } else {
-                    names
-                }
+                // Empty `provide_names` was "any name" in v1; fail closed to
+                // the empty pattern set instead of promoting it to `*`.
+                names
+                    .into_iter()
+                    .filter(|name| {
+                        harmion_protocol::interpreter::validate_provider_name(name).is_ok()
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };
-            let call_patterns = if administrator || call {
+            let call_patterns = if call {
                 vec!["*".to_owned()]
             } else {
                 Vec::new()
             };
-            if add_provide {
-                let text =
-                    serde_json::to_string(&provide_patterns).map_err(|_| Error::CorruptLog)?;
-                tx.execute(
-                    "UPDATE apps SET provide_patterns=?2 WHERE app_id=?1",
-                    params![app_id, text],
-                )
-                .map_err(db)?;
-            }
-            if add_call {
-                let text = serde_json::to_string(&call_patterns).map_err(|_| Error::CorruptLog)?;
-                tx.execute(
-                    "UPDATE apps SET call_patterns=?2 WHERE app_id=?1",
-                    params![app_id, text],
-                )
-                .map_err(db)?;
-            }
+            let provide_text =
+                serde_json::to_string(&provide_patterns).map_err(|_| Error::CorruptLog)?;
+            let call_text = serde_json::to_string(&call_patterns).map_err(|_| Error::CorruptLog)?;
+            tx.execute(
+                "UPDATE apps SET provide_patterns=?2, call_patterns=?3 WHERE app_id=?1",
+                params![app_id, provide_text, call_text],
+            )
+            .map_err(db)?;
         }
     }
     // The v2 grant representation replaces the legacy boolean flags and the
@@ -497,6 +566,30 @@ fn migrate_v26(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
         .as_deref()
         .is_none_or(|sql| !sql.contains("status IN (0,1,2,3,4)"));
     if rebuild_interpreters {
+        let legacy_rows: Vec<LegacyInterpreterRow> = if interpreter_sql.is_some() {
+            let mut statement = tx
+                .prepare(
+                    "SELECT provider_id,app_id,name,manifest,created_at,approved_at
+                     FROM interpreters ORDER BY created_at,provider_id",
+                )
+                .map_err(db)?;
+            statement
+                .query_map([], |row| {
+                    Ok(LegacyInterpreterRow {
+                        provider_id: row.get(0)?,
+                        app_id: row.get(1)?,
+                        name: row.get(2)?,
+                        manifest: row.get(3)?,
+                        created_at: row.get(4)?,
+                        approved_at: row.get(5)?,
+                    })
+                })
+                .map_err(db)?
+                .collect::<Result<_, _>>()
+                .map_err(db)?
+        } else {
+            Vec::new()
+        };
         tx.execute_batch(
             "DROP TABLE IF EXISTS interpreters_v26;
              CREATE TABLE interpreters_v26 (
@@ -511,17 +604,52 @@ fn migrate_v26(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
                  CHECK(status != 1 OR approved_at IS NOT NULL));",
         )
         .map_err(db)?;
-        if interpreter_sql.is_some() {
-            tx.execute_batch(
+        for row in legacy_rows {
+            let LegacyInterpreterRow {
+                provider_id,
+                app_id,
+                name,
+                manifest,
+                created_at,
+                approved_at,
+            } = row;
+            // Old v1 manifests carry fields such as `default_query` that the
+            // v2 decoder rejects. Replace them with the minimal v2 placeholder
+            // so `list` / `describe` keep decoding history after migration.
+            let (name, contract_version, manifest) =
+                match harmion_protocol::interpreter::decode_manifest(&manifest) {
+                    Ok((decoded, _)) if decoded.name == name => {
+                        let contract_version = decoded.contract_version;
+                        (name, contract_version, manifest)
+                    }
+                    _ => {
+                        let normalized = legacy_provider_name(&name);
+                        let placeholder = legacy_provider_placeholder(&normalized)?;
+                        (
+                            normalized,
+                            harmion_protocol::interpreter::CONTRACT_VERSION,
+                            placeholder,
+                        )
+                    }
+                };
+            tx.execute(
                 "INSERT INTO interpreters_v26
                      (provider_id,app_id,name,contract_version,manifest,status,created_at,approved_at)
-                 SELECT provider_id,app_id,name,contract_version,manifest,
-                     CASE WHEN status IN (0,1) THEN 2 ELSE status END,
-                     created_at,approved_at
-                 FROM interpreters;
-                 DROP TABLE interpreters;",
+                 VALUES(?1,?2,?3,?4,?5,2,?6,?7)",
+                params![
+                    provider_id,
+                    app_id,
+                    name,
+                    contract_version,
+                    manifest,
+                    created_at,
+                    approved_at
+                ],
             )
             .map_err(db)?;
+        }
+        if interpreter_sql.is_some() {
+            tx.execute_batch("DROP TABLE interpreters;").map_err(db)?;
         }
         tx.execute_batch("ALTER TABLE interpreters_v26 RENAME TO interpreters;")
             .map_err(db)?;

@@ -6,6 +6,7 @@
 //! uses the same namespace pattern grammar for `provide_patterns` and
 //! `call_patterns`.
 use crate::{CodecError, decode_app_json, decode_app_json_strict, hex};
+use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -25,6 +26,11 @@ pub const MAX_CALL_BODY_BYTES: usize = 320 * 1024;
 pub const MAX_INPUT_BYTES: usize = 256 * 1024;
 pub const MAX_INPUT_DEPTH: usize = 128;
 pub const MAX_INPUT_ITEMS: usize = 32_768;
+pub const MAX_RESPONSE_DEPTH: usize = 128;
+/// Bound on JSON values in a Provider `data` result. Large enough for a
+/// realistic 32 MiB response while preventing nested huge arrays from
+/// exhausting memory during shape validation.
+pub const MAX_RESPONSE_ITEMS: usize = 262_144;
 
 pub const MAX_MANIFEST_BYTES: usize = 160 * 1024;
 pub const MAX_SCHEMA_BYTES: usize = 64 * 1024;
@@ -790,6 +796,13 @@ pub fn validate_display_item(display: &DisplayItem) -> Result<(), CodecError> {
             {
                 return Err(CodecError::InvalidFieldValue);
             }
+            if let Some(data) = &display.data
+                && base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .is_err()
+            {
+                return Err(CodecError::InvalidFieldValue);
+            }
             if let Some(alt) = &display.alt
                 && alt.len() > MAX_DISPLAY_ALT_BYTES
             {
@@ -890,10 +903,12 @@ impl<'de> Deserialize<'de> for ProviderOutcome {
 pub fn validate_provider_outcome(outcome: &ProviderOutcome) -> Result<(), CodecError> {
     match outcome {
         ProviderOutcome::Success {
+            data,
             displays,
             watermark,
             ..
         } => {
+            validate_json_shape_with_limits(data, MAX_RESPONSE_DEPTH, MAX_RESPONSE_ITEMS)?;
             validate_displays(displays)?;
             if let Some(watermark) = watermark
                 && watermark.len() > MAX_WATERMARK_BYTES
@@ -1404,23 +1419,37 @@ fn decode_rpc_failure(value: &Json) -> Result<RpcFailure, CodecError> {
 /// Strict form validation for caller-supplied JSON. Keeps the object/array depth
 /// bounded without reimplementing number parsing.
 pub fn validate_json_shape(value: &Json) -> Result<(), CodecError> {
-    fn visit(value: &Json, depth: usize, items: &mut usize) -> Result<(), CodecError> {
-        if depth > MAX_INPUT_DEPTH {
+    validate_json_shape_with_limits(value, MAX_INPUT_DEPTH, MAX_INPUT_ITEMS)
+}
+
+fn validate_json_shape_with_limits(
+    value: &Json,
+    max_depth: usize,
+    max_items: usize,
+) -> Result<(), CodecError> {
+    fn visit(
+        value: &Json,
+        depth: usize,
+        items: &mut usize,
+        max_depth: usize,
+        max_items: usize,
+    ) -> Result<(), CodecError> {
+        if depth > max_depth {
             return Err(CodecError::TooDeep);
         }
         *items = items.checked_add(1).ok_or(CodecError::TooManyItems)?;
-        if *items > MAX_INPUT_ITEMS {
+        if *items > max_items {
             return Err(CodecError::TooManyItems);
         }
         match value {
             Json::Array(values) => {
                 for value in values {
-                    visit(value, depth + 1, items)?;
+                    visit(value, depth + 1, items, max_depth, max_items)?;
                 }
             }
             Json::Object(values) => {
                 for value in values.values() {
-                    visit(value, depth + 1, items)?;
+                    visit(value, depth + 1, items, max_depth, max_items)?;
                 }
             }
             _ => {}
@@ -1428,5 +1457,5 @@ pub fn validate_json_shape(value: &Json) -> Result<(), CodecError> {
         Ok(())
     }
     let mut items = 0;
-    visit(value, 0, &mut items)
+    visit(value, 0, &mut items, max_depth, max_items)
 }

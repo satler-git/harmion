@@ -147,6 +147,9 @@ pub struct ActiveInvocation {
     pub invocation_id: InvocationId,
     pub app: AppId,
     pub provider: ProviderId,
+    /// Provider name captured at call start. Lets change detection fail closed
+    /// without re-reading the registry.
+    pub name: String,
     /// Routing generation captured at call start. A later manifest update may
     /// activate a new generation while this one drains.
     pub generation: u64,

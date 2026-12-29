@@ -74,6 +74,7 @@ fn active_from(prepared: &PreparedCall, generation: u64, started_at: i64) -> Act
         invocation_id: prepared.invocation_id,
         app: prepared.caller,
         provider: prepared.provider,
+        name: prepared.provider_name.clone(),
         generation,
         manifest_digest: prepared.manifest_digest.clone(),
         started_at,
@@ -283,6 +284,93 @@ fn dynamic_registration_handles_occupancy_self_update_tombstones_and_approval() 
             .unwrap(),
         after_revoke_digest
     );
+}
+
+#[test]
+fn revoked_pending_under_approved_name_does_not_create_a_tombstone() {
+    let mut store = MemoryStore::new();
+    let mut host = TestHost::new();
+    let (_, app_a) = issue(
+        &mut store,
+        &mut host,
+        provider_grants(&["wiki/*"], Some(Filter::All)),
+    );
+    let (_, app_b) = issue(
+        &mut store,
+        &mut host,
+        provider_grants(&["wiki/*"], Some(Filter::All)),
+    );
+
+    let approved = register_approved(&mut store, &mut host, &app_a, manifest("wiki/shared"));
+    let pending = registry::register(
+        &mut store,
+        &mut host,
+        &app_b,
+        manifest_reads("wiki/shared", "B", &["wiki"]),
+    )
+    .unwrap();
+    assert_eq!(pending.registration.status, ProviderStatus::Pending);
+
+    // Revoking the pending row while A still owns the approved name must not
+    // make the name tombstoned (approved and a live tombstone cannot coexist).
+    let revoked_pending = registry::revoke(
+        &mut store,
+        &mut host,
+        Actor::Owner,
+        pending.registration.provider,
+    )
+    .unwrap();
+    assert_eq!(revoked_pending.registration.status, ProviderStatus::Revoked);
+    let listed: Vec<Registration> = registry::list(&mut store, Actor::Owner, host.now)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.registration)
+        .collect();
+    assert!(!is_tombstoned(&listed, "wiki/shared"));
+    assert!(tombstone_names_of(&listed).is_empty());
+
+    // Revoking the approved owner does leave an active tombstone. Both apps
+    // must then land in pending on re-registration.
+    registry::revoke(&mut store, &mut host, Actor::Owner, approved.provider).unwrap();
+    let listed: Vec<Registration> = registry::list(&mut store, Actor::Owner, host.now)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.registration)
+        .collect();
+    assert!(is_tombstoned(&listed, "wiki/shared"));
+    assert!(tombstone_names_of(&listed).contains("wiki/shared"));
+
+    let a_again = registry::register(
+        &mut store,
+        &mut host,
+        &app_a,
+        manifest_reads("wiki/shared", "A again", &["wiki"]),
+    )
+    .unwrap();
+    assert_eq!(a_again.registration.status, ProviderStatus::Pending);
+    let b_again = registry::register(
+        &mut store,
+        &mut host,
+        &app_b,
+        manifest_reads("wiki/shared", "B again", &["wiki"]),
+    )
+    .unwrap();
+    assert_eq!(b_again.registration.status, ProviderStatus::Pending);
+
+    // Self-updating the pending row while the tombstone is active stays
+    // pending instead of auto-approving.
+    let b_update = registry::register(
+        &mut store,
+        &mut host,
+        &app_b,
+        manifest_reads("wiki/shared", "B updated", &["wiki"]),
+    )
+    .unwrap();
+    assert_eq!(
+        b_update.registration.provider,
+        b_again.registration.provider
+    );
+    assert_eq!(b_update.registration.status, ProviderStatus::Pending);
 }
 
 #[test]
@@ -863,6 +951,7 @@ fn invocation_table_enforces_capacity_cancel_and_generation_failure() {
             invocation_id: InvocationId([invocation; 32]),
             app: AppId([app; 32]),
             provider: ProviderId([provider; 32]),
+            name: format!("wiki/n{provider}"),
             generation,
             manifest_digest: "aa".repeat(32),
             started_at: 0,
@@ -989,6 +1078,7 @@ fn session_multiplexes_providers_and_drains_old_generations_on_reattach() {
                 invocation_id: InvocationId([8; 32]),
                 app,
                 provider,
+                name: "wiki/n".into(),
                 generation: first.session.generation,
                 manifest_digest: "aa".into(),
                 started_at: 10,

@@ -75,25 +75,32 @@ fn active_status(status: ProviderStatus) -> bool {
     matches!(status, ProviderStatus::Approved | ProviderStatus::Pending)
 }
 
-fn tombstone_names<'a>(
-    registrations: impl IntoIterator<Item = &'a Registration>,
-) -> BTreeSet<String> {
+/// Names with an active `revoked` tombstone. A name occupied by an
+/// `approved` registration is never tombstoned: revoking another app's
+/// `pending` row while an `approved` owner exists must not create a tombstone
+/// that contradicts the live approval.
+pub fn tombstone_names_of(registrations: &[Registration]) -> BTreeSet<String> {
+    let approved: BTreeSet<&str> = registrations
+        .iter()
+        .filter(|registration| registration.status == ProviderStatus::Approved)
+        .map(|registration| registration.name.as_str())
+        .collect();
     registrations
-        .into_iter()
-        .filter(|registration| registration.status == ProviderStatus::Revoked)
+        .iter()
+        .filter(|registration| {
+            registration.status == ProviderStatus::Revoked
+                && !approved.contains(registration.name.as_str())
+        })
         .map(|registration| registration.name.clone())
         .collect()
-}
-
-/// Names with an active `revoked` tombstone.
-pub fn tombstone_names_of(registrations: &[Registration]) -> BTreeSet<String> {
-    tombstone_names(registrations)
 }
 
 /// Is `name` protected by an active `revoked` tombstone?
 pub fn is_tombstoned(registrations: &[Registration], name: &str) -> bool {
     registrations.iter().any(|registration| {
         registration.name == name && registration.status == ProviderStatus::Revoked
+    }) && !registrations.iter().any(|registration| {
+        registration.name == name && registration.status == ProviderStatus::Approved
     })
 }
 
@@ -235,7 +242,16 @@ fn place_registration(
             let old_digest = existing.manifest_digest().ok();
             let digest_changed = old_digest.as_deref() != Some(manifest_digest.as_str());
             let status = match existing.status {
-                ProviderStatus::Approved => ProviderStatus::Approved,
+                ProviderStatus::Approved => {
+                    // Defensive: an approved row and an active name tombstone
+                    // must never coexist, but if a corrupted store presents
+                    // one, fall back to pending instead of auto-approving.
+                    if has_tombstone {
+                        ProviderStatus::Pending
+                    } else {
+                        ProviderStatus::Approved
+                    }
+                }
                 ProviderStatus::Pending => {
                     let other_approved = approved_by_name
                         .as_ref()
@@ -253,23 +269,39 @@ fn place_registration(
             updated.contract_version = manifest.contract_version;
             updated.manifest = manifest_bytes;
             updated.status = status;
-            if status == ProviderStatus::Approved
-                && (existing.status != ProviderStatus::Approved || digest_changed)
-            {
-                updated.approved_at = Some(now);
-            }
+            updated.approved_at = match status {
+                ProviderStatus::Approved
+                    if existing.status != ProviderStatus::Approved || digest_changed =>
+                {
+                    Some(now)
+                }
+                ProviderStatus::Approved => existing.approved_at,
+                _ => None,
+            };
             tx.update_interpreter_registration(&updated)?;
             tx.set_interpreter_status(updated.provider, updated.status, updated.approved_at)?;
             let mut detached = Vec::new();
             if existing.status == ProviderStatus::Approved
+                && status == ProviderStatus::Approved
                 && digest_changed
+                && let Some(old_digest) = &old_digest
+            {
+                detached.push(DetachTarget {
+                    provider: existing.provider,
+                    manifest_digest: old_digest.clone(),
+                    reason: DetachReason::ManifestUpdated,
+                    draining: true,
+                });
+            }
+            if existing.status == ProviderStatus::Approved
+                && status == ProviderStatus::Pending
                 && let Some(old_digest) = old_digest
             {
                 detached.push(DetachTarget {
                     provider: existing.provider,
                     manifest_digest: old_digest,
-                    reason: DetachReason::ManifestUpdated,
-                    draining: true,
+                    reason: DetachReason::Superseded,
+                    draining: false,
                 });
             }
             Ok(RegisterOutcome {

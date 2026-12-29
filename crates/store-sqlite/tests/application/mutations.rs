@@ -34,7 +34,7 @@ fn bootstrap_is_one_time_and_only_verifiers_are_stored() {
 }
 
 #[test]
-fn legacy_admin_migration_revokes_admin_apps_and_preserves_ordinary_apps_and_data() {
+fn full_grant_v2_app_is_not_revoked_by_the_legacy_admin_startup_step() {
     let mut t = Test::new();
     let admin = t.admin.clone();
     let admin_id = t
@@ -46,19 +46,18 @@ fn legacy_admin_migration_revokes_admin_apps_and_preserves_ordinary_apps_and_dat
     let body_before = t.snapshot();
     let (ordinary_id, ordinary) = t.issue(read_write());
 
-    assert_eq!(app::revoke_legacy_admin_apps(&mut t.store).unwrap(), 1);
-    // The retired admin credential no longer authenticates.
-    assert!(matches!(
-        app::get(&mut t.store, &mut t.host, &admin, content()),
-        Err(Error::Unauthenticated)
-    ));
+    // A v2 app may legitimately carry read=all, write=all and full wildcard
+    // patterns (for example a systemw-style runtime). Startup must not treat
+    // that grant shape as a retired bootstrap administrator.
+    assert_eq!(app::revoke_legacy_admin_apps(&mut t.store).unwrap(), 0);
+    assert!(app::get(&mut t.store, &mut t.host, &admin, content()).is_ok());
     let stored = t
         .store
         .transaction(|tx| tx.app_by_id(admin_id))
         .unwrap()
         .unwrap();
-    assert!(stored.revoked);
-    assert_eq!(stored.grants, Grants::default());
+    assert!(!stored.revoked);
+    assert_eq!(stored.grants, Grants::administrator());
     // An ordinary app and the Content log are untouched.
     let stored_ordinary = t
         .store

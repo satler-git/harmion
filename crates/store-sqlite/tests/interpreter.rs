@@ -134,6 +134,133 @@ fn manifest(name: &str) -> ProviderManifest {
     }
 }
 
+struct LegacyV25App {
+    id: AppId,
+    credential: Credential,
+    read_all: Option<i64>,
+    write_all: Option<i64>,
+    manage_apps: bool,
+    manage_nodes: bool,
+    call: bool,
+    provide: bool,
+    provide_names: Vec<&'static str>,
+}
+
+struct LegacyV25Interpreter {
+    provider: [u8; 32],
+    app: AppId,
+    name: &'static str,
+    manifest: Vec<u8>,
+    status: i64,
+    approved_at: Option<i64>,
+}
+
+fn legacy_v1_manifest(name: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "name": name,
+        "contract_version": 1,
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+        "default_query": {"kinds": ["wiki"]}
+    }))
+    .unwrap()
+}
+
+/// Rewrite an open test database into a v25 shape with the given apps and
+/// legacy interpreters rows, then bump `user_version` to 25.
+fn rewrite_as_v25(
+    path: &std::path::Path,
+    apps: &[LegacyV25App],
+    interpreters: &[LegacyV25Interpreter],
+) {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    raw.execute_batch(
+        "CREATE TABLE apps_v25 (
+             app_id BLOB PRIMARY KEY CHECK(length(app_id)=32),
+             verifier BLOB UNIQUE NOT NULL CHECK(length(verifier)=32),
+             expires_at INTEGER NOT NULL,
+             revoked INTEGER NOT NULL CHECK(revoked IN (0,1)),
+             read_all INTEGER CHECK(read_all IN (0,1)),
+             write_all INTEGER CHECK(write_all IN (0,1)),
+             manage_apps INTEGER NOT NULL CHECK(manage_apps IN (0,1)),
+             manage_nodes INTEGER NOT NULL CHECK(manage_nodes IN (0,1)),
+             call INTEGER NOT NULL DEFAULT 0,
+             provide INTEGER NOT NULL DEFAULT 0);",
+    )
+    .unwrap();
+    for app in apps {
+        raw.execute(
+            "INSERT INTO apps_v25
+                 (app_id,verifier,expires_at,revoked,read_all,write_all,
+                  manage_apps,manage_nodes,call,provide)
+                 VALUES(?1,?2,10000000,0,?3,?4,?5,?6,?7,?8)",
+            params![
+                app.id.0,
+                app.credential.verifier(),
+                app.read_all,
+                app.write_all,
+                app.manage_apps as i64,
+                app.manage_nodes as i64,
+                app.call as i64,
+                app.provide as i64
+            ],
+        )
+        .unwrap();
+    }
+    raw.execute_batch(
+        "DROP TABLE apps;
+         ALTER TABLE apps_v25 RENAME TO apps;
+         DROP TABLE IF EXISTS app_provide_names;
+         CREATE TABLE app_provide_names (
+             app_id BLOB NOT NULL REFERENCES apps(app_id) ON DELETE CASCADE,
+             name TEXT NOT NULL,
+             PRIMARY KEY(app_id, name));
+         DROP TABLE interpreters;
+         CREATE TABLE interpreters (
+             provider_id BLOB PRIMARY KEY CHECK(length(provider_id)=32),
+             app_id BLOB NOT NULL REFERENCES apps(app_id),
+             name TEXT NOT NULL,
+             contract_version INTEGER NOT NULL,
+             manifest BLOB NOT NULL,
+             status INTEGER NOT NULL CHECK(status IN (0,1,2)),
+             created_at INTEGER NOT NULL,
+             approved_at INTEGER,
+             CHECK(status != 1 OR approved_at IS NOT NULL),
+             UNIQUE(app_id, name));
+         CREATE UNIQUE INDEX interpreters_approved_name
+             ON interpreters(name) WHERE status=1;",
+    )
+    .unwrap();
+    for app in apps {
+        for name in &app.provide_names {
+            raw.execute(
+                "INSERT INTO app_provide_names(app_id,name) VALUES(?1,?2)",
+                params![app.id.0, name],
+            )
+            .unwrap();
+        }
+    }
+    for (index, row) in interpreters.iter().enumerate() {
+        raw.execute(
+            "INSERT INTO interpreters
+                 (provider_id,app_id,name,contract_version,manifest,status,created_at,approved_at)
+                 VALUES(?1,?2,?3,1,?4,?5,?6,?7)",
+            params![
+                row.provider,
+                row.app.0,
+                row.name,
+                row.manifest,
+                row.status,
+                100 + index as i64,
+                row.approved_at
+            ],
+        )
+        .unwrap();
+    }
+    raw.execute_batch("PRAGMA user_version=25;").unwrap();
+}
+
 #[test]
 fn registration_unregister_reregister_and_revoke_survive_restart() {
     let mut t = Test::new();
@@ -708,15 +835,16 @@ fn v25_database_migrates_grants_interpreters_audit_and_connection_requests() {
         .unwrap();
     assert_eq!(version, 26);
 
-    // Old admin rows become full v2 administrators without referencing the
-    // retired management columns.
+    // Old management-flag rows are revoked by the migration itself and lose
+    // all grants; a normal v2 full-grant app is a different case.
     let admin = store
         .transaction(|tx| tx.app_by_id(AppId(admin_id.clone().try_into().unwrap())))
         .unwrap()
         .unwrap();
-    assert!(admin.grants.is_administrator());
-    assert_eq!(admin.grants.provide_patterns, ["*"]);
-    assert_eq!(admin.grants.call_patterns, ["*"]);
+    assert!(admin.revoked);
+    assert_eq!(admin.grants, Grants::default());
+    assert!(admin.grants.provide_patterns.is_empty());
+    assert!(admin.grants.call_patterns.is_empty());
 
     let caller = store
         .transaction(|tx| tx.app_by_id(AppId(caller_id)))
@@ -730,7 +858,8 @@ fn v25_database_migrates_grants_interpreters_audit_and_connection_requests() {
         .unwrap()
         .unwrap();
     assert!(all_provide.grants.call_patterns.is_empty());
-    assert_eq!(all_provide.grants.provide_patterns, ["*"]);
+    // `provide=1` with an empty name list fails closed instead of becoming `*`.
+    assert!(all_provide.grants.provide_patterns.is_empty());
 
     let named_provide = store
         .transaction(|tx| tx.app_by_id(AppId(named_provide_id)))
@@ -823,7 +952,7 @@ fn v25_database_migrates_grants_interpreters_audit_and_connection_requests() {
 }
 
 #[test]
-fn v13_database_gains_v26_grants_and_registry_without_losing_admin() {
+fn v13_database_gains_v26_grants_and_registry_for_ordinary_app() {
     let mut t = Test::new();
     let admin = t.admin.clone();
     // Recreate the deployed v13 app table without the interpreter columns.
@@ -839,7 +968,7 @@ fn v13_database_gains_v26_grants_and_registry_without_losing_admin() {
                  write_all INTEGER CHECK(write_all IN (0,1)),
                  manage_apps INTEGER NOT NULL CHECK(manage_apps IN (0,1)),
                  manage_nodes INTEGER NOT NULL CHECK(manage_nodes IN (0,1)));
-             INSERT INTO apps_v13 SELECT app_id,verifier,expires_at,revoked,read_all,write_all,1,1 FROM apps;
+             INSERT INTO apps_v13 SELECT app_id,verifier,expires_at,revoked,read_all,write_all,0,0 FROM apps;
              DROP TABLE apps;
              ALTER TABLE apps_v13 RENAME TO apps;
              DROP TABLE interpreters;
@@ -851,9 +980,9 @@ fn v13_database_gains_v26_grants_and_registry_without_losing_admin() {
     let grants = harmion_node::access::permissions(&mut t.store, &admin, t.host.now).unwrap();
     assert_eq!(grants.read, Some(Filter::All));
     assert_eq!(grants.write, Some(Filter::All));
-    assert!(grants.is_administrator());
-    assert_eq!(grants.provide_patterns, ["*"]);
-    assert_eq!(grants.call_patterns, ["*"]);
+    assert!(!grants.is_administrator());
+    assert!(grants.provide_patterns.is_empty());
+    assert!(grants.call_patterns.is_empty());
 
     // The migrated database can still issue an interpreter-capable app and
     // persist a new registry.
@@ -880,4 +1009,271 @@ fn v13_database_gains_v26_grants_and_registry_without_losing_admin() {
         .status,
         ProviderStatus::Approved
     );
+}
+
+#[test]
+fn migrated_v1_manifest_rows_list_and_describe_for_owner_and_app() {
+    let mut t = Test::new();
+    let path = t.path.join("node.db");
+    t.store = SqliteStore::open(":memory:", identity()).unwrap();
+    let provider_app = AppId([0x71; 32]);
+    let provider_credential = Credential::from_bytes([0x72; 32]);
+    rewrite_as_v25(
+        &path,
+        &[LegacyV25App {
+            id: provider_app,
+            credential: provider_credential.clone(),
+            read_all: Some(1),
+            write_all: None,
+            manage_apps: false,
+            manage_nodes: false,
+            call: false,
+            provide: true,
+            provide_names: vec!["wiki/legacy", "single"],
+        }],
+        &[
+            LegacyV25Interpreter {
+                provider: [1; 32],
+                app: provider_app,
+                name: "wiki/legacy",
+                manifest: legacy_v1_manifest("wiki/legacy"),
+                status: 1,
+                approved_at: Some(10),
+            },
+            LegacyV25Interpreter {
+                provider: [2; 32],
+                app: provider_app,
+                name: "single",
+                manifest: legacy_v1_manifest("single"),
+                status: 0,
+                approved_at: None,
+            },
+        ],
+    );
+
+    let mut store = SqliteStore::open(&path, identity()).unwrap();
+    // Only the name that already fits the v2 hierarchy survives the grant
+    // migration.
+    let app = store
+        .transaction(|tx| tx.app_by_id(provider_app))
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.grants.provide_patterns, ["wiki/legacy"]);
+
+    let now = 100;
+    let owner_records = registry::list(&mut store, Actor::Owner, now).unwrap();
+    assert_eq!(owner_records.len(), 2);
+    for record in &owner_records {
+        record.summary(false).unwrap();
+        record.describe(false).unwrap();
+    }
+    let app_records = registry::list(&mut store, &provider_credential, now).unwrap();
+    assert_eq!(app_records.len(), 2);
+    for record in &app_records {
+        record.summary(false).unwrap();
+        record.describe(false).unwrap();
+    }
+
+    let legacy = registry::describe(&mut store, Actor::Owner, now, ProviderId([1; 32])).unwrap();
+    assert_eq!(legacy.registration.name, "wiki/legacy");
+    assert_eq!(legacy.registration.status, ProviderStatus::Superseded);
+    let decoded = legacy.registration.decoded().unwrap();
+    assert_eq!(decoded.contract_version, CONTRACT_VERSION);
+    assert_eq!(decoded.name, "wiki/legacy");
+    assert_eq!(decoded.title, "Legacy v1 provider");
+    assert_eq!(
+        decoded.description,
+        "Migrated from Interpreter v1 (superseded)"
+    );
+    assert!(decoded.reads.is_empty());
+    assert_eq!(decoded.input_schema, json!({"type": "object"}));
+    assert_eq!(decoded.output_schema, json!({"type": "object"}));
+
+    let normalized =
+        registry::describe(&mut store, &provider_credential, now, ProviderId([2; 32])).unwrap();
+    assert_eq!(normalized.registration.name, "legacy/single");
+    assert_eq!(normalized.registration.contract_version, 2);
+    assert_eq!(normalized.registration.status, ProviderStatus::Superseded);
+    let decoded = normalized.registration.decoded().unwrap();
+    assert_eq!(decoded.name, "legacy/single");
+}
+
+#[test]
+fn migrated_empty_provide_names_fails_closed_and_rejects_registration() {
+    let mut t = Test::new();
+    let path = t.path.join("node.db");
+    t.store = SqliteStore::open(":memory:", identity()).unwrap();
+    let app_id = AppId([0x81; 32]);
+    let credential = Credential::from_bytes([0x82; 32]);
+    rewrite_as_v25(
+        &path,
+        &[LegacyV25App {
+            id: app_id,
+            credential: credential.clone(),
+            read_all: Some(1),
+            write_all: None,
+            manage_apps: false,
+            manage_nodes: false,
+            call: true,
+            provide: true,
+            provide_names: Vec::new(),
+        }],
+        &[],
+    );
+
+    let mut store = SqliteStore::open(&path, identity()).unwrap();
+    let app = store
+        .transaction(|tx| tx.app_by_id(app_id))
+        .unwrap()
+        .unwrap();
+    assert!(app.grants.provide_patterns.is_empty());
+    assert_eq!(app.grants.call_patterns, ["*"]);
+
+    let mut host = TestHost { next: 0, now: 100 };
+    let outcome = registry::register(
+        &mut store,
+        &mut host,
+        &credential,
+        manifest("ledger/balance"),
+    );
+    assert!(matches!(outcome, Err(Error::Forbidden)), "{outcome:?}");
+}
+
+#[test]
+fn migrated_legacy_management_rows_are_revoked_in_the_migration() {
+    let mut t = Test::new();
+    let path = t.path.join("node.db");
+    t.store = SqliteStore::open(":memory:", identity()).unwrap();
+    let incomplete_id = AppId([0x91; 32]);
+    let incomplete_credential = Credential::from_bytes([0x92; 32]);
+    let node_admin_id = AppId([0x93; 32]);
+    let node_admin_credential = Credential::from_bytes([0x94; 32]);
+    let ordinary_id = AppId([0x95; 32]);
+    let ordinary_credential = Credential::from_bytes([0x96; 32]);
+    let family: [u8; 32] = [0x51; 32];
+    let code: [u8; 32] = [0x52; 32];
+    rewrite_as_v25(
+        &path,
+        &[
+            LegacyV25App {
+                id: incomplete_id,
+                credential: incomplete_credential.clone(),
+                read_all: Some(0),
+                write_all: Some(0),
+                manage_apps: true,
+                manage_nodes: false,
+                call: true,
+                provide: true,
+                provide_names: vec!["wiki/admin"],
+            },
+            LegacyV25App {
+                id: node_admin_id,
+                credential: node_admin_credential.clone(),
+                read_all: Some(1),
+                write_all: Some(1),
+                manage_apps: false,
+                manage_nodes: true,
+                call: false,
+                provide: false,
+                provide_names: Vec::new(),
+            },
+            LegacyV25App {
+                id: ordinary_id,
+                credential: ordinary_credential.clone(),
+                read_all: Some(1),
+                write_all: None,
+                manage_apps: false,
+                manage_nodes: false,
+                call: false,
+                provide: true,
+                provide_names: vec!["wiki/ordinary"],
+            },
+        ],
+        &[LegacyV25Interpreter {
+            provider: [3; 32],
+            app: incomplete_id,
+            name: "wiki/admin",
+            manifest: legacy_v1_manifest("wiki/admin"),
+            status: 1,
+            approved_at: Some(10),
+        }],
+    );
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute(
+            "INSERT INTO oauth_clients(app,name,redirect) VALUES(?1,'legacy admin','')",
+            params![incomplete_id.0],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO oauth_families(id,app,expires_at) VALUES(?1,?2,9000000000000)",
+            params![family, incomplete_id.0],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO oauth_codes
+                 (digest,app,redirect,challenge,generation,expires_at,family)
+                 VALUES(?1,?2,'',?3,0,9000000000000,?4)",
+            params![code, incomplete_id.0, [0u8; 32], family],
+        )
+        .unwrap();
+    }
+
+    let mut store = SqliteStore::open(&path, identity()).unwrap();
+    for (id, credential) in [
+        (incomplete_id, &incomplete_credential),
+        (node_admin_id, &node_admin_credential),
+    ] {
+        let app = store.transaction(|tx| tx.app_by_id(id)).unwrap().unwrap();
+        assert!(app.revoked);
+        assert_eq!(app.grants, Grants::default());
+        assert!(app.grants.provide_patterns.is_empty());
+        assert!(app.grants.call_patterns.is_empty());
+        assert!(matches!(
+            harmion_node::access::permissions(&mut store, credential.clone(), 100),
+            Err(Error::Unauthenticated)
+        ));
+    }
+    let ordinary = store
+        .transaction(|tx| tx.app_by_id(ordinary_id))
+        .unwrap()
+        .unwrap();
+    assert!(!ordinary.revoked);
+    assert_eq!(ordinary.grants.provide_patterns, ["wiki/ordinary"]);
+    let registration = store
+        .transaction(|tx| tx.interpreter_registration(ProviderId([3; 32])))
+        .unwrap()
+        .unwrap();
+    assert_eq!(registration.status, ProviderStatus::Superseded);
+    store
+        .transaction(|tx| {
+            assert!(!tx.oauth_app_has_family(incomplete_id, 0)?);
+            assert!(tx.oauth_code(code)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+
+    // Startup's legacy-admin step is a no-op and must not revoke a normal v2
+    // app that carries full read/write plus wildcard patterns.
+    assert_eq!(app::revoke_legacy_admin_apps(&mut store).unwrap(), 0);
+    let mut host = TestHost {
+        next: 500_000,
+        now: 100,
+    };
+    let (full_id, full_credential) = app::issue_app(
+        &mut store,
+        &mut host,
+        Actor::Owner,
+        Grants::administrator(),
+        10_000_000,
+    )
+    .unwrap();
+    assert_eq!(app::revoke_legacy_admin_apps(&mut store).unwrap(), 0);
+    let full = store
+        .transaction(|tx| tx.app_by_id(full_id))
+        .unwrap()
+        .unwrap();
+    assert!(!full.revoked);
+    assert_eq!(full.grants, Grants::administrator());
+    assert!(harmion_node::access::permissions(&mut store, full_credential, 100).is_ok());
 }

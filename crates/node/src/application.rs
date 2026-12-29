@@ -132,40 +132,15 @@ pub fn seed_test_app(
 
 /// Retire App API credentials created by the former bootstrap-admin path.
 ///
-/// Runs as one storage transaction. Every persisted app row except the
-/// reserved owner-principal placeholder whose grants carry the full
-/// administrator capability is invalidated:
-///
-/// - the row is marked `revoked` and its grants are reset to empty, so the
-///   credential cannot authenticate directly, through OAuth, or as an
-///   interpreter provider;
-/// - its OAuth families and codes are revoked when it has an OAuth client;
-/// - its interpreter providers are reconciled against the cleared grants.
-///
-/// Ordinary apps, Content, owner credentials, owner policy/enforcement, audit
-/// entries and membership are untouched. A row that has been cleaned up no
-/// longer matches, so repeated runs are idempotent and return zero. Storage
-/// errors roll the transaction back and are returned to the caller, which must
-/// fail closed instead of starting the node. Returns the number of app
-/// credentials revoked.
-pub fn revoke_legacy_admin_apps(store: &mut impl Store) -> Result<usize, Error> {
-    store.transaction(|tx| {
-        let mut revoked = 0;
-        for mut app in tx.apps()? {
-            if app.id == crate::access::OWNER_APP_ID || !app.grants.is_administrator() {
-                continue;
-            }
-            app.revoked = true;
-            app.grants = Grants::default();
-            tx.update_app(&app)?;
-            if tx.oauth_client(app.id)?.is_some() {
-                tx.revoke_oauth_app(app.id)?;
-            }
-            crate::interpreter::registry::reconcile_grants(tx, app.id, &app.grants, true)?;
-            revoked += 1;
-        }
-        Ok(revoked)
-    })
+/// Legacy bootstrap admin rows were identified by the retired `manage_apps` /
+/// `manage_nodes` grant flags. The v25→v26 migration revokes those rows
+/// directly (contract `interpreter-v2.md` §9), so startup must not infer a
+/// legacy row from the v2 grant shape: an ordinary v2 app may legitimately
+/// hold full read/write plus `provide_patterns=["*"]` / `call_patterns=["*"]`
+/// (for example a `systemw`-style runtime). This entry point is kept for
+/// callers that still invoke the startup step and is a no-op; it returns zero.
+pub fn revoke_legacy_admin_apps(_store: &mut impl Store) -> Result<usize, Error> {
+    Ok(0)
 }
 fn insert_app(
     tx: &mut dyn Transaction,

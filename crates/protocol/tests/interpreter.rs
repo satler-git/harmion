@@ -424,6 +424,8 @@ fn call_requests_use_input_and_pinning_fields() {
     assert_eq!(decoded.timeout_ms, DEFAULT_TIMEOUT_MS);
     assert!(!decoded.no_cache);
     assert!(decoded.invocation_id.is_none());
+    // Omitted `input` is accepted as JSON null (contract §4.3).
+    assert_eq!(decoded.input, Value::Null);
 
     let mut deep = json!([]);
     for _ in 0..=MAX_INPUT_DEPTH {
@@ -597,9 +599,9 @@ fn displays_allowlist_is_strict_and_bounded() {
         "displays": [
             {"media_type": "text/plain", "text": "ok"},
             {"media_type": "text/markdown", "text": "# hi"},
-            {"media_type": "image/png", "encoding": "base64", "data": "abc"},
-            {"media_type": "image/jpeg", "encoding": "base64", "data": "abc", "alt": "alt"},
-            {"media_type": "image/webp", "encoding": "base64", "data": "abc"}
+            {"media_type": "image/png", "encoding": "base64", "data": "YWJj"},
+            {"media_type": "image/jpeg", "encoding": "base64", "data": "YQ==", "alt": "alt"},
+            {"media_type": "image/webp", "encoding": "base64", "data": "YWJj"}
         ],
         "partial": true,
         "watermark": "w"
@@ -665,6 +667,10 @@ fn displays_allowlist_is_strict_and_bounded() {
         json!({"status": "ok", "data": null, "displays": [{"media_type": "image/png", "encoding": "utf8", "data": "abc"}]}),
         json!({"status": "ok", "data": null, "displays": [{"media_type": "image/png", "encoding": "BASE64", "data": "abc"}]}),
         json!({"status": "ok", "data": null, "displays": [{"media_type": "image/png", "encoding": "base64"}]}),
+        json!({"status": "ok", "data": null, "displays": [{"media_type": "image/png", "encoding": "base64", "data": "abc"}]}),
+        json!({"status": "ok", "data": null, "displays": [{"media_type": "image/png", "encoding": "base64", "data": "not-base64!"}]}),
+        json!({"status": "ok", "data": null, "displays": [{"media_type": "image/png", "encoding": "base64", "data": "YWJj="}]}),
+        json!({"status": "ok", "data": null, "displays": [{"media_type": "image/png", "encoding": "base64", "data": "YW Jj"}]}),
         json!({"status": "ok", "data": null, "displays": [{"media_type": "image/png", "encoding": "base64", "data": "abc", "alt": "x".repeat(MAX_DISPLAY_ALT_BYTES + 1)}]}),
         json!({"status": "ok", "data": null, "displays": [{"media_type": "text/plain", "text": "x", "extra": 1}]}),
         json!({"status": "ok", "data": null, "displays": too_many}),
@@ -695,6 +701,28 @@ fn displays_allowlist_is_strict_and_bounded() {
         .collect();
     assert!(
         decode_provider_result(json!({"status": "ok", "data": null, "displays": at_cap})).is_ok()
+    );
+}
+
+#[test]
+fn provider_data_shape_limits_are_enforced() {
+    let mut at_depth_cap = json!(0);
+    for _ in 0..MAX_RESPONSE_DEPTH {
+        at_depth_cap = json!([at_depth_cap]);
+    }
+    assert!(decode_provider_result(json!({"status": "ok", "data": at_depth_cap.clone()})).is_ok());
+    let too_deep = json!([at_depth_cap]);
+    assert_eq!(
+        decode_provider_result(json!({"status": "ok", "data": too_deep})).unwrap_err(),
+        CodecError::TooDeep
+    );
+
+    let at_item_cap = Value::Array(vec![Value::Null; MAX_RESPONSE_ITEMS - 1]);
+    assert!(decode_provider_result(json!({"status": "ok", "data": at_item_cap.clone()})).is_ok());
+    let too_many = Value::Array(vec![Value::Null; MAX_RESPONSE_ITEMS]);
+    assert_eq!(
+        decode_provider_result(json!({"status": "ok", "data": too_many})).unwrap_err(),
+        CodecError::TooManyItems
     );
 }
 
