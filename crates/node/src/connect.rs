@@ -1,18 +1,22 @@
-//! Integrated OAuth connection requests. The owner approves app grants and the
-//! optional Provider manifest together; the requesting app receives tokens and
-//! a Provider ticket after proving its one-time request secret and PKCE verifier.
+//! Integrated connection requests (connect-start v3). The owner approves app
+//! grants and an initial Provider manifest set together; the requesting app
+//! receives tokens after proving its one-time request secret.
 use crate::Error;
 use crate::access::{Grants, authenticate, validate_grants};
 use crate::application::Host;
-use crate::interpreter::registry;
+use crate::interpreter::registry::ExpectedDigest;
+use crate::interpreter::{DetachTarget, registry};
 use crate::storage::{Store, Transaction};
 use harmion_protocol::AppId;
 use harmion_protocol::connect::{
     CONNECTION_TTL_SECONDS, ConnectionId, ConnectionOffer, ConnectionStatus, ConnectionStatusView,
     MAX_PENDING_CONNECTIONS,
 };
-use harmion_protocol::interpreter::{ProviderId, ProviderRegistration, ProviderStatus};
+use harmion_protocol::interpreter::{
+    ProviderId, ProviderManifest, ProviderStatus, validate_manifest_digest, validate_provider_name,
+};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use subtle::ConstantTimeEq;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,8 +30,9 @@ pub struct ConnectionRequest {
     pub challenge: [u8; 32],
     pub state: String,
     pub grants: Grants,
-    /// Provider manifests already validated by protocol. New rows store a JSON
-    /// array; rows written before multi-Provider support store one JSON object.
+    /// Provider manifests already validated by protocol, stored as a JSON array
+    /// of v2 manifests. Legacy v1 manifest decoding is intentionally absent
+    /// (contract §9).
     pub provider_manifest: Option<Vec<u8>>,
     pub provider_replace: bool,
     pub status: ConnectionStatus,
@@ -42,24 +47,19 @@ pub struct ConnectionRequest {
     pub provider_ids: Vec<ProviderId>,
 }
 impl ConnectionRequest {
-    /// Decode the stored manifests. A malformed row is corrupt; the legacy
-    /// single-object representation is still accepted.
-    pub fn provider_registrations(&self) -> Result<Vec<ProviderRegistration>, Error> {
+    /// Decode the stored manifests. Only the v2 JSON array representation is
+    /// accepted; anything else is corrupt.
+    pub fn provider_registrations(&self) -> Result<Vec<ProviderManifest>, Error> {
         let Some(bytes) = &self.provider_manifest else {
             return Ok(Vec::new());
         };
-        if let Ok(registrations) = serde_json::from_slice::<Vec<ProviderRegistration>>(bytes) {
-            return Ok(registrations);
-        }
-        serde_json::from_slice::<ProviderRegistration>(bytes)
-            .map(|registration| vec![registration])
-            .map_err(|_| Error::CorruptLog)
+        serde_json::from_slice::<Vec<ProviderManifest>>(bytes).map_err(|_| Error::CorruptLog)
     }
     pub fn provider_names(&self) -> Result<Vec<String>, Error> {
         Ok(self
             .provider_registrations()?
             .into_iter()
-            .map(|registration| registration.name)
+            .map(|manifest| manifest.name)
             .collect())
     }
     pub fn provider_name(&self) -> Result<Option<String>, Error> {
@@ -101,6 +101,8 @@ pub struct Approval {
     pub replaced_providers: Vec<ProviderId>,
     pub status: ConnectionStatus,
     pub grants: Option<Grants>,
+    /// Session transitions produced by grant reconciliation and replacements.
+    pub detached: Vec<DetachTarget>,
 }
 pub struct Completion {
     pub app: AppId,
@@ -129,7 +131,7 @@ pub fn start(
         .transpose()
         .map_err(|_| Error::InvalidRequest)?
         .map(AppId);
-    let registrations: Vec<ProviderRegistration> = offer.all_providers().cloned().collect();
+    let registrations: Vec<ProviderManifest> = offer.all_providers().cloned().collect();
     let provider_manifest = if registrations.is_empty() {
         None
     } else {
@@ -249,20 +251,42 @@ pub fn list(
     })
 }
 
+/// Options for one owner approval of a pending connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ApprovalOptions<'a> {
+    pub allow: bool,
+    pub replace: bool,
+    pub expires_at: Option<i64>,
+    pub expected_manifest_digests: Option<&'a BTreeMap<String, String>>,
+}
+
 pub fn approve(
     store: &mut impl Store,
     host: &mut impl Host,
     owner: impl Into<crate::access::Actor>,
     id: ConnectionId,
-    allow: bool,
-    replace: bool,
-    expires_at: Option<i64>,
+    options: ApprovalOptions<'_>,
 ) -> Result<Approval, Error> {
+    let ApprovalOptions {
+        allow,
+        replace,
+        expires_at,
+        expected_manifest_digests,
+    } = options;
     if let Some(expires) = expires_at {
         const MAX_TTL_MICROS: i64 = 10 * 365 * 24 * 60 * 60 * 1_000_000;
         let now = host.now_micros();
         if expires <= now || expires > now.saturating_add(MAX_TTL_MICROS) {
             return Err(Error::InvalidRequest);
+        }
+    }
+    if let Some(expected) = expected_manifest_digests {
+        if expected.len() > harmion_protocol::connect::MAX_OFFER_PROVIDERS {
+            return Err(Error::InvalidRequest);
+        }
+        for (name, digest) in expected {
+            validate_provider_name(name).map_err(|_| Error::InvalidRequest)?;
+            validate_manifest_digest(digest).map_err(|_| Error::InvalidRequest)?;
         }
     }
     let owner = owner.into();
@@ -299,6 +323,7 @@ pub fn approve(
                 replaced_providers: Vec::new(),
                 status: ConnectionStatus::Denied,
                 grants: None,
+                detached: Vec::new(),
             });
         }
         let now = host.now_micros();
@@ -331,35 +356,36 @@ pub fn approve(
         if app_changed {
             tx.update_app(&app)?;
         }
+        let mut detached = Vec::new();
         if grants_changed {
-            registry::reconcile_grants(tx, app.id, &app.grants)?;
+            detached.extend(registry::reconcile_grants(
+                tx,
+                app.id,
+                &app.grants,
+                app.revoked,
+            )?);
         }
         let mut providers = Vec::new();
         let mut provider_names = Vec::new();
         let mut replaced_providers = Vec::new();
-        for registration in request.provider_registrations()? {
-            if !app.grants.allows_provider_name(&registration.name) {
-                return Err(Error::Forbidden);
-            }
-            if let Some(current) = tx.approved_interpreter_by_name(&registration.name)?
-                && current.app != app.id
-            {
-                if !replace {
-                    return Err(Error::InterpreterNameConflict);
-                }
-                tx.set_interpreter_status(
-                    current.provider,
-                    ProviderStatus::Superseded,
-                    current.approved_at,
-                )?;
-                replaced_providers.push(current.provider);
-            }
-            let name = registration.name.clone();
-            let registration = registry::register_in_tx(tx, host, app.id, registration)?;
-            if registration.status != ProviderStatus::Approved {
+        for manifest in request.provider_registrations()? {
+            let expected = match expected_manifest_digests {
+                None => ExpectedDigest::NotSpecified,
+                Some(map) => match map.get(&manifest.name) {
+                    Some(digest) => ExpectedDigest::Match(digest.as_str()),
+                    None => ExpectedDigest::Missing,
+                },
+            };
+            let name = manifest.name.clone();
+            let outcome = registry::approve_registration_in_tx(
+                tx, host, app.id, manifest, replace, expected,
+            )?;
+            if outcome.registration.status != ProviderStatus::Approved {
                 return Err(Error::InterpreterNotApproved);
             }
-            providers.push(registration.provider);
+            detached.extend(outcome.detached);
+            replaced_providers.extend(outcome.replaced);
+            providers.push(outcome.registration.provider);
             provider_names.push(name);
         }
         request.status = ConnectionStatus::Approved;
@@ -377,6 +403,7 @@ pub fn approve(
             replaced_providers,
             status: ConnectionStatus::Approved,
             grants: Some(app.grants),
+            detached,
         })
     })
 }
@@ -455,18 +482,34 @@ fn secret_verifier(secret: [u8; 32]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harmion_protocol::GrantSpec;
+    use crate::access::{Actor, Filter};
+    use crate::application as app;
+    use crate::interpreter::registry as interpreter_registry;
+    use crate::test_store::{MemoryStore, TestHost};
     use harmion_protocol::connect::ConnectionId;
+    use harmion_protocol::{FilterSpec, GrantSpec};
     use serde_json::json;
 
-    fn registration(name: &str) -> ProviderRegistration {
-        ProviderRegistration {
-            name: name.into(),
+    fn manifest(name: &str) -> ProviderManifest {
+        ProviderManifest {
             contract_version: harmion_protocol::interpreter::CONTRACT_VERSION,
+            name: name.into(),
+            title: "Title".into(),
+            description: "Description".into(),
+            reads: vec!["wiki".into()],
             input_schema: json!({"type": "object"}),
             output_schema: json!({"type": "object"}),
-            default_query: None,
+            examples: None,
+            max_concurrency: None,
+            runtime: None,
         }
+    }
+
+    fn manifest_titled(name: &str, title: &str, description: &str) -> ProviderManifest {
+        let mut manifest = manifest(name);
+        manifest.title = title.into();
+        manifest.description = description.into();
+        manifest
     }
 
     fn request(manifest: Option<Vec<u8>>) -> ConnectionRequest {
@@ -479,14 +522,12 @@ mod tests {
             client: None,
             challenge: [3; 32],
             state: "state".into(),
-            grants: GrantSpec {
-                read: Some(harmion_protocol::FilterSpec::All),
-                write: None,
-                call: true,
-                provide: true,
-                provide_names: vec!["wiki/backlinks".into(), "wiki/outline".into()],
-            }
-            .into(),
+            grants: Grants {
+                read: Some(Filter::All),
+                provide_patterns: vec!["wiki/*".into()],
+                call_patterns: vec!["wiki/*".into()],
+                ..Grants::default()
+            },
             provider_manifest: manifest,
             provider_replace: false,
             status: ConnectionStatus::Pending,
@@ -500,38 +541,287 @@ mod tests {
         }
     }
 
+    fn offer(providers: Vec<ProviderManifest>) -> ConnectionOffer {
+        ConnectionOffer {
+            version: harmion_protocol::connect::CONNECTION_VERSION,
+            name: "Wiki".into(),
+            client_id: None,
+            grants: GrantSpec {
+                read: Some(FilterSpec::All),
+                write: None,
+                provide_patterns: vec!["wiki/*".into()],
+                call_patterns: vec!["wiki/*".into()],
+            },
+            providers,
+            provider_replace: false,
+        }
+    }
+
+    fn issue(
+        store: &mut MemoryStore,
+        host: &mut TestHost,
+        grants: Grants,
+    ) -> (AppId, crate::access::Credential) {
+        app::issue_app(store, host, Actor::Owner, grants, 1_000_000_000).unwrap()
+    }
+
+    fn provider_grants() -> Grants {
+        Grants {
+            read: Some(Filter::All),
+            provide_patterns: vec!["wiki/*".into()],
+            ..Grants::default()
+        }
+    }
+
     #[test]
-    fn legacy_single_object_manifest_still_parses() {
-        let mut request = request(Some(
-            serde_json::to_vec(&registration("wiki/backlinks")).unwrap(),
+    fn legacy_single_object_manifest_is_not_decoded() {
+        let request = request(Some(serde_json::to_vec(&manifest("wiki/a")).unwrap()));
+        assert!(matches!(
+            request.provider_registrations(),
+            Err(Error::CorruptLog)
         ));
-        assert_eq!(
-            request.provider_names().unwrap(),
-            ["wiki/backlinks".to_string()]
-        );
-        assert_eq!(
-            request.provider_name().unwrap().as_deref(),
-            Some("wiki/backlinks")
-        );
-        request.provider_id = Some(ProviderId([9; 32]));
-        assert_eq!(request.all_provider_ids(), [ProviderId([9; 32])]);
     }
 
     #[test]
     fn manifest_array_round_trips_and_prefers_explicit_provider_ids() {
-        let manifests = vec![registration("wiki/backlinks"), registration("wiki/outline")];
+        let manifests = vec![manifest("wiki/a"), manifest("wiki/b")];
         let mut request = request(Some(serde_json::to_vec(&manifests).unwrap()));
         let manifest_ids = [ProviderId([8; 32]), ProviderId([9; 32])];
         request.provider_id = Some(manifest_ids[0]);
         request.provider_ids = manifest_ids.to_vec();
         assert_eq!(
             request.provider_names().unwrap(),
-            ["wiki/backlinks".to_string(), "wiki/outline".to_string()]
+            ["wiki/a".to_string(), "wiki/b".to_string()]
         );
         assert_eq!(
             request.provider_registrations().unwrap().as_slice(),
             manifests.as_slice()
         );
         assert_eq!(request.all_provider_ids(), manifest_ids);
+    }
+
+    #[test]
+    fn connect_start_rejects_invalid_v3_offer() {
+        let mut store = MemoryStore::new();
+        let mut host = TestHost::new();
+        let mut bad = offer(vec![manifest("wiki/a")]);
+        bad.grants.provide_patterns = vec!["other/*".into()];
+        assert!(matches!(
+            start(&mut store, &mut host, bad),
+            Err(Error::Codec(_))
+        ));
+        let mut reads = offer(vec![manifest("wiki/a")]);
+        reads.grants.read = Some(FilterSpec::Kinds {
+            kinds: vec!["mote".into()],
+        });
+        assert!(matches!(
+            start(&mut store, &mut host, reads),
+            Err(Error::Codec(_))
+        ));
+    }
+
+    #[test]
+    fn approved_connection_registers_providers_immediately() {
+        let mut store = MemoryStore::new();
+        let mut host = TestHost::new();
+        let started = start(&mut store, &mut host, offer(vec![manifest("wiki/a")])).unwrap();
+        let approval = approve(
+            &mut store,
+            &mut host,
+            Actor::Owner,
+            started.id,
+            ApprovalOptions {
+                allow: true,
+                ..ApprovalOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(approval.status, ConnectionStatus::Approved);
+        assert_eq!(approval.provider_names, ["wiki/a"]);
+        assert_eq!(approval.providers.len(), 1);
+        assert!(approval.replaced_providers.is_empty());
+        assert!(approval.detached.is_empty());
+        let listed = interpreter_registry::list(&mut store, Actor::Owner, host.now).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].registration.status, ProviderStatus::Approved);
+        let completed = complete(&mut store, &mut host, started.id, started.secret).unwrap();
+        assert_eq!(completed.providers, approval.providers);
+    }
+
+    #[test]
+    fn connect_approve_verifies_expected_manifest_digest_when_replacing() {
+        let mut store = MemoryStore::new();
+        let mut host = TestHost::new();
+        let (_, provider_credential) = issue(&mut store, &mut host, provider_grants());
+        let existing = interpreter_registry::register(
+            &mut store,
+            &mut host,
+            &provider_credential,
+            manifest("wiki/a"),
+        )
+        .unwrap();
+        let existing_digest = existing.registration.manifest_digest().unwrap();
+
+        let started = start(
+            &mut store,
+            &mut host,
+            offer(vec![manifest_titled("wiki/a", "New", "New description")]),
+        )
+        .unwrap();
+        let mut expected = BTreeMap::new();
+        expected.insert("wiki/a".to_string(), "00".repeat(32));
+        assert!(matches!(
+            approve(
+                &mut store,
+                &mut host,
+                Actor::Owner,
+                started.id,
+                ApprovalOptions {
+                    allow: true,
+                    replace: true,
+                    expected_manifest_digests: Some(&expected),
+                    ..ApprovalOptions::default()
+                },
+            ),
+            Err(Error::InterpreterMismatch)
+        ));
+        // The failed transaction rolled back the replacement.
+        assert_eq!(
+            interpreter_registry::describe(
+                &mut store,
+                Actor::Owner,
+                host.now,
+                existing.registration.provider
+            )
+            .unwrap()
+            .registration
+            .status,
+            ProviderStatus::Approved
+        );
+        // replace=false without a conflict check is a name conflict.
+        assert!(matches!(
+            approve(
+                &mut store,
+                &mut host,
+                Actor::Owner,
+                started.id,
+                ApprovalOptions {
+                    allow: true,
+                    ..ApprovalOptions::default()
+                },
+            ),
+            Err(Error::InterpreterNameConflict)
+        ));
+        // A map without an entry for the replaced name is also unverifiable.
+        let empty = BTreeMap::new();
+        assert!(matches!(
+            approve(
+                &mut store,
+                &mut host,
+                Actor::Owner,
+                started.id,
+                ApprovalOptions {
+                    allow: true,
+                    replace: true,
+                    expected_manifest_digests: Some(&empty),
+                    ..ApprovalOptions::default()
+                },
+            ),
+            Err(Error::InterpreterMismatch)
+        ));
+        expected.insert("wiki/a".to_string(), existing_digest);
+        let approval = approve(
+            &mut store,
+            &mut host,
+            Actor::Owner,
+            started.id,
+            ApprovalOptions {
+                allow: true,
+                replace: true,
+                expected_manifest_digests: Some(&expected),
+                ..ApprovalOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(approval.replaced, Some(existing.registration.provider));
+        assert_eq!(
+            approval.replaced_providers,
+            [existing.registration.provider]
+        );
+        assert!(approval.detached.iter().any(|target| {
+            target.provider == existing.registration.provider
+                && target.reason == harmion_protocol::interpreter::DetachReason::Superseded
+                && target.draining
+        }));
+        assert_eq!(
+            interpreter_registry::describe(
+                &mut store,
+                Actor::Owner,
+                host.now,
+                existing.registration.provider
+            )
+            .unwrap()
+            .registration
+            .status,
+            ProviderStatus::Superseded
+        );
+    }
+
+    #[test]
+    fn connect_approve_clears_a_revoked_tombstone() {
+        let mut store = MemoryStore::new();
+        let mut host = TestHost::new();
+        let (_, provider_credential) = issue(&mut store, &mut host, provider_grants());
+        let existing = interpreter_registry::register(
+            &mut store,
+            &mut host,
+            &provider_credential,
+            manifest("wiki/tomb"),
+        )
+        .unwrap();
+        assert_eq!(existing.registration.status, ProviderStatus::Approved);
+        interpreter_registry::revoke(
+            &mut store,
+            &mut host,
+            Actor::Owner,
+            existing.registration.provider,
+        )
+        .unwrap();
+        let listed = interpreter_registry::list(&mut store, Actor::Owner, host.now).unwrap();
+        assert!(interpreter_registry::is_tombstoned(
+            &listed
+                .iter()
+                .map(|record| record.registration.clone())
+                .collect::<Vec<_>>(),
+            "wiki/tomb"
+        ));
+        let started = start(&mut store, &mut host, offer(vec![manifest("wiki/tomb")])).unwrap();
+        let approval = approve(
+            &mut store,
+            &mut host,
+            Actor::Owner,
+            started.id,
+            ApprovalOptions {
+                allow: true,
+                ..ApprovalOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(approval.status, ConnectionStatus::Approved);
+        let listed = interpreter_registry::list(&mut store, Actor::Owner, host.now).unwrap();
+        assert!(!interpreter_registry::is_tombstoned(
+            &listed
+                .iter()
+                .map(|record| record.registration.clone())
+                .collect::<Vec<_>>(),
+            "wiki/tomb"
+        ));
+        assert_eq!(
+            interpreter_registry::describe_by_name(&mut store, Actor::Owner, host.now, "wiki/tomb")
+                .unwrap()
+                .registration
+                .status,
+            ProviderStatus::Approved
+        );
     }
 }

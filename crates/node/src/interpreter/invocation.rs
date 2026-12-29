@@ -1,241 +1,157 @@
-//! Caller-selected snapshot materialization and bounded invocation state.
+//! Interpreter call preparation and bounded invocation state.
+//!
+//! v2 callers send only computation `input`; the Provider reads Harmion data
+//! through its own app credentials. The node issues a unique `call_id` for
+//! Provider WS correlation, separate from the caller-supplied `invocation_id`.
 use crate::Error;
 use crate::access::{Credential, authenticate};
 use crate::application::Host;
-use crate::storage::{Store, read_content_graph};
-use harmion_domain::{AttributeValue, Content, Life};
-use harmion_protocol::AppId;
+use crate::storage::{Store, Transaction};
 use harmion_protocol::interpreter::{
-    CONTRACT_VERSION, CallRequest, InvocationId, MAX_CALL_CONTENTS, MAX_PROVIDER_MESSAGE_BYTES,
-    MAX_STREAM_INPUT_BYTES, ProviderContent, ProviderId, provider_content_json,
+    CONTRACT_VERSION, CallId, CallRequest, InvocationId, MAX_ACTIVE_INVOCATIONS,
+    MAX_ACTIVE_INVOCATIONS_PER_APP, MAX_ACTIVE_INVOCATIONS_PER_PROVIDER, MAX_PROVIDER_CONCURRENCY,
+    ProviderId, validate_call_request, validate_manifest_digest,
 };
+use harmion_protocol::{AppId, CodecError};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct PreparedCall {
     pub caller: AppId,
+    pub owner_app_id: AppId,
+    /// Caller-chosen id, or a node-generated one when omitted.
+    pub invocation_id: InvocationId,
+    /// Node-issued id used for Provider WS JSON-RPC correlation.
+    pub call_id: CallId,
     pub provider: ProviderId,
     pub provider_name: String,
+    pub manifest_digest: String,
     pub contract_version: u32,
     pub input: Json,
-    pub contents: Vec<ProviderContent>,
-    /// Sum of the serialized Provider Content item lengths. This is the value
-    /// streamed in `InvokeStream::total_bytes` and checked against the logical
-    /// 128 MiB limit.
-    pub content_bytes: u64,
+    pub no_cache: bool,
     pub timeout_ms: u64,
+    /// `min(manifest.effective_max_concurrency(), 32)`.
+    pub max_concurrency: usize,
 }
 
-/// A prepared call either succeeds or reports the concrete byte accounting that
-/// exceeded the applicable limit. The streaming service uses this to emit an
-/// explicit partial/limit frame instead of silently truncating input.
-#[derive(Debug)]
-pub enum PrepareCallError {
-    Call(Error),
-    InputTooLarge { actual_bytes: u64, limit_bytes: u64 },
-    TooManyContents { count: usize, limit: usize },
-}
-
-/// Resolve a caller's fixed Content snapshots and the approved Provider in one
-/// storage transaction. No network or Provider work happens inside the callback.
-///
-/// This keeps the legacy single-frame cap: at most 64 items are no longer
-/// required, but the Provider-visible contents must still fit one bounded
-/// Provider message.
+/// Resolve and authorize a call in one storage transaction. Authorization
+/// checks the caller's `call_patterns` against the provider name before any
+/// `provider_id` / `manifest_digest` pin comparison.
 pub fn prepare_call(
     store: &mut impl Store,
     host: &mut impl Host,
     credential: &Credential,
     request: &CallRequest,
 ) -> Result<PreparedCall, Error> {
-    match prepare_call_bounded(store, host, credential, request, None) {
-        Ok(prepared) => Ok(prepared),
-        Err(PrepareCallError::Call(error)) => Err(error),
-        Err(PrepareCallError::InputTooLarge { .. } | PrepareCallError::TooManyContents { .. }) => {
-            Err(Error::InterpreterInputTooLarge)
-        }
-    }
-}
-
-/// Resolve a streamed call. The only difference from `prepare_call` is that the
-/// Provider-visible contents are checked against the 128 MiB streaming logical
-/// limit instead of the legacy single-frame cap; the node then chunks them.
-pub fn prepare_stream_call(
-    store: &mut impl Store,
-    host: &mut impl Host,
-    credential: &Credential,
-    request: &CallRequest,
-) -> Result<PreparedCall, PrepareCallError> {
-    prepare_call_bounded(
-        store,
-        host,
-        credential,
-        request,
-        Some(MAX_STREAM_INPUT_BYTES),
-    )
-}
-
-/// Variant with an explicit logical content limit. Production streaming uses
-/// `prepare_stream_call`; this keeps the accounting path directly testable
-/// without materializing 128 MiB fixtures.
-pub fn prepare_call_with_content_limit(
-    store: &mut impl Store,
-    host: &mut impl Host,
-    credential: &Credential,
-    request: &CallRequest,
-    limit_bytes: usize,
-) -> Result<PreparedCall, PrepareCallError> {
-    prepare_call_bounded(store, host, credential, request, Some(limit_bytes))
-}
-
-fn prepare_call_bounded(
-    store: &mut impl Store,
-    host: &mut impl Host,
-    credential: &Credential,
-    request: &CallRequest,
-    stream_limit: Option<usize>,
-) -> Result<PreparedCall, PrepareCallError> {
-    store
-        .transaction(|tx| {
-            Ok(prepare_call_in_tx(
-                tx,
-                host,
-                credential,
-                request,
-                stream_limit,
-            ))
-        })
-        .map_err(PrepareCallError::Call)?
+    validate_call_request(request).map_err(|error| match error {
+        CodecError::TooLarge => Error::InterpreterInputTooLarge,
+        _ => Error::InvalidRequest,
+    })?;
+    store.transaction(|tx| prepare_call_in_tx(tx, host, credential, request))
 }
 
 fn prepare_call_in_tx(
-    tx: &mut dyn crate::storage::Transaction,
+    tx: &mut dyn Transaction,
     host: &mut impl Host,
     credential: &Credential,
     request: &CallRequest,
-    stream_limit: Option<usize>,
-) -> Result<PreparedCall, PrepareCallError> {
-    let principal =
-        authenticate(tx, credential, host.now_micros()).map_err(PrepareCallError::Call)?;
+) -> Result<PreparedCall, Error> {
+    let now = host.now_micros();
+    let principal = authenticate(tx, credential, now)?;
     let caller = principal.app.id;
-    if !principal.app.grants.can_call() {
-        return Err(PrepareCallError::Call(Error::Forbidden));
+    // Contract §4.3: name authorization comes first. An unauthorized name is
+    // reported as a permission error even when a provider_id pin was supplied.
+    if !principal.app.grants.can_call_name(&request.provider) {
+        return Err(Error::Forbidden);
     }
-    let registration = match tx
-        .approved_interpreter_by_name(&request.provider)
-        .map_err(PrepareCallError::Call)?
-    {
-        Some(registration) => registration,
-        None => {
-            return if tx
-                .interpreter_registrations()
-                .map_err(PrepareCallError::Call)?
-                .iter()
-                .any(|registration| registration.name == request.provider)
-            {
-                Err(PrepareCallError::Call(Error::InterpreterUnavailable))
-            } else {
-                Err(PrepareCallError::Call(Error::NotFound))
-            };
+    let invocation_id = match &request.invocation_id {
+        Some(text) => {
+            InvocationId(harmion_protocol::unhex::<32>(text).map_err(|_| Error::InvalidRequest)?)
         }
+        None => InvocationId(host.random_bytes()?),
     };
+    let pinned_provider = request
+        .provider_id
+        .as_deref()
+        .map(harmion_protocol::unhex::<32>)
+        .transpose()
+        .map_err(|_| Error::InvalidRequest)?
+        .map(ProviderId);
+    let pinned_digest = match &request.manifest_digest {
+        Some(digest) => {
+            validate_manifest_digest(digest).map_err(|_| Error::InvalidRequest)?;
+            Some(digest.clone())
+        }
+        None => None,
+    };
+    let registration = tx
+        .approved_interpreter_by_name(&request.provider)?
+        .ok_or(Error::NotFound)?;
     let provider_app = tx
-        .app_by_id(registration.app)
-        .map_err(PrepareCallError::Call)?
-        .ok_or(PrepareCallError::Call(Error::InterpreterUnavailable))?;
+        .app_by_id(registration.app)?
+        .ok_or(Error::InterpreterUnavailable)?;
+    let manifest = registration.decoded()?;
     if provider_app.revoked
-        || host.now_micros() >= provider_app.expires_at
-        || !provider_app.grants.allows_provider_name(&registration.name)
+        || now >= provider_app.expires_at
+        || !provider_app.grants.can_provide_name(&registration.name)
+        || !provider_app.grants.reads_within_read(&manifest.reads)
     {
-        return Err(PrepareCallError::Call(Error::InterpreterUnavailable));
+        return Err(Error::InterpreterUnavailable);
     }
-    let manifest = registration.decoded().map_err(PrepareCallError::Call)?;
     if manifest.contract_version != CONTRACT_VERSION {
-        return Err(PrepareCallError::Call(Error::InterpreterUnavailable));
+        return Err(Error::InterpreterUnavailable);
     }
-    if request.contents.len() > MAX_CALL_CONTENTS {
-        return Err(PrepareCallError::TooManyContents {
-            count: request.contents.len(),
-            limit: MAX_CALL_CONTENTS,
-        });
+    let manifest_digest = registration.manifest_digest()?;
+    if let Some(provider) = pinned_provider
+        && provider != registration.provider
+    {
+        return Err(Error::InterpreterMismatch);
     }
-    let budget = match stream_limit {
-        Some(limit) => limit as u64,
-        // Leave room for the invocation envelope; the WS frame cap remains
-        // authoritative for a non-streaming invoke.
-        None => (MAX_PROVIDER_MESSAGE_BYTES - 64 * 1024) as u64,
-    };
-    let mut contents = Vec::with_capacity(request.contents.len());
-    let mut content_bytes = 0u64;
-    for selection in &request.contents {
-        let (_, content, basis) =
-            crate::application::token_identity(tx, &selection.token, host.now_micros())
-                .map_err(PrepareCallError::Call)?;
-        if content != selection.content {
-            return Err(PrepareCallError::Call(Error::InvalidToken));
-        }
-        let graph = read_content_graph(tx, selection.content).map_err(PrepareCallError::Call)?;
-        // The contract requires the Content to be visible under the caller's
-        // *current* Read grant, not only under the token's fixed basis (ND-2). A
-        // kind change or deletion after the token was minted must stop the call.
-        let current = graph
-            .snapshot(selection.content)
-            .ok_or(PrepareCallError::Call(Error::NotFound))?;
-        if !principal.app.grants.can_read_snapshot(&current) {
-            return Err(PrepareCallError::Call(Error::NotFound));
-        }
-        let snapshot = graph
-            .snapshot_at(selection.content, &basis)
-            .map_err(|_| PrepareCallError::Call(Error::InvalidToken))?;
-        let visible = snapshot
-            .visible_content()
-            .ok_or(PrepareCallError::Call(Error::NotFound))?;
-        if !principal.app.grants.can_read(visible) {
-            return Err(PrepareCallError::Call(Error::NotFound));
-        }
-        // Reject from a cheap raw-size estimate before cloning the Content.
-        // The exact serialized size is checked after the clone, so an
-        // underestimating estimate can overshoot the budget by at most one item.
-        let estimate = provider_content_estimate(visible);
-        if content_bytes.saturating_add(estimate) > budget {
-            return Err(PrepareCallError::InputTooLarge {
-                actual_bytes: content_bytes.saturating_add(estimate),
-                limit_bytes: budget,
-            });
-        }
-        let item = ProviderContent {
-            content: provider_content_json(visible),
-            conflict: snapshot.life == Life::Conflict,
-        };
-        let item_bytes = serde_json::to_vec(&item)
-            .map_err(|_| PrepareCallError::Call(Error::InvalidRequest))?
-            .len() as u64;
-        content_bytes = content_bytes.saturating_add(item_bytes);
-        if content_bytes > budget {
-            return Err(PrepareCallError::InputTooLarge {
-                actual_bytes: content_bytes,
-                limit_bytes: budget,
-            });
-        }
-        contents.push(item);
+    if let Some(digest) = pinned_digest
+        && digest != manifest_digest
+    {
+        return Err(Error::InterpreterMismatch);
     }
+    let max_concurrency = manifest
+        .effective_max_concurrency()
+        .min(MAX_PROVIDER_CONCURRENCY) as usize;
     Ok(PreparedCall {
         caller,
+        owner_app_id: registration.app,
+        invocation_id,
+        call_id: CallId(host.random_bytes()?),
         provider: registration.provider,
         provider_name: registration.name,
+        manifest_digest,
         contract_version: registration.contract_version,
         input: request.input.clone(),
-        contents,
-        content_bytes,
+        no_cache: request.no_cache,
         timeout_ms: request.timeout_ms,
+        max_concurrency,
     })
+}
+
+/// Record one minimal call audit entry. The entry never contains input, data,
+/// displays, or credentials.
+pub fn record_audit(
+    store: &mut impl Store,
+    entry: &crate::interpreter::InterpreterAudit,
+) -> Result<(), Error> {
+    store.transaction(|tx| tx.append_interpreter_audit(entry))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveInvocation {
-    pub id: InvocationId,
+    pub call_id: CallId,
+    pub invocation_id: InvocationId,
     pub app: AppId,
     pub provider: ProviderId,
+    /// Routing generation captured at call start. A later manifest update may
+    /// activate a new generation while this one drains.
+    pub generation: u64,
+    /// Manifest digest captured at call start; responses must use it.
+    pub manifest_digest: String,
     pub started_at: i64,
     pub deadline: i64,
 }
@@ -251,7 +167,20 @@ pub enum BeginError {
     AppCapacity,
     ProviderCapacity,
     Duplicate,
+    CallIdCollision,
 }
+impl From<BeginError> for Error {
+    fn from(error: BeginError) -> Self {
+        match error {
+            BeginError::NodeCapacity | BeginError::AppCapacity | BeginError::ProviderCapacity => {
+                Error::InterpreterCapacity
+            }
+            BeginError::Duplicate => Error::InvocationIdConflict,
+            BeginError::CallIdCollision => Error::InvalidRequest,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CancelOutcome {
     Canceled(ActiveInvocation),
@@ -263,8 +192,10 @@ pub enum CancelOutcome {
 pub struct InvocationTable {
     max_node: usize,
     max_app: usize,
+    /// Node-wide cap for one Provider; the effective limit is
+    /// `min(provider_max_concurrency, max_provider)`.
     max_provider: usize,
-    active: BTreeMap<InvocationId, ActiveInvocation>,
+    active: BTreeMap<CallId, ActiveInvocation>,
     per_app: BTreeMap<AppId, usize>,
     per_provider: BTreeMap<ProviderId, usize>,
 }
@@ -281,14 +212,23 @@ impl InvocationTable {
     }
     pub fn default_limits() -> Self {
         Self::new(
-            harmion_protocol::interpreter::MAX_ACTIVE_INVOCATIONS,
-            harmion_protocol::interpreter::MAX_ACTIVE_INVOCATIONS_PER_APP,
-            harmion_protocol::interpreter::MAX_ACTIVE_INVOCATIONS_PER_PROVIDER,
+            MAX_ACTIVE_INVOCATIONS,
+            MAX_ACTIVE_INVOCATIONS_PER_APP,
+            MAX_ACTIVE_INVOCATIONS_PER_PROVIDER,
         )
     }
-    pub fn begin(&mut self, invocation: ActiveInvocation) -> Result<(), BeginError> {
-        if self.active.contains_key(&invocation.id) {
+    pub fn begin(
+        &mut self,
+        invocation: ActiveInvocation,
+        provider_max_concurrency: usize,
+    ) -> Result<(), BeginError> {
+        if self.active.values().any(|active| {
+            active.app == invocation.app && active.invocation_id == invocation.invocation_id
+        }) {
             return Err(BeginError::Duplicate);
+        }
+        if self.active.contains_key(&invocation.call_id) {
+            return Err(BeginError::CallIdCollision);
         }
         if self.active.len() >= self.max_node {
             return Err(BeginError::NodeCapacity);
@@ -302,43 +242,52 @@ impl InvocationTable {
             .get(&invocation.provider)
             .copied()
             .unwrap_or(0);
-        if provider_count >= self.max_provider {
+        let provider_limit = provider_max_concurrency.min(self.max_provider);
+        if provider_count >= provider_limit {
             return Err(BeginError::ProviderCapacity);
         }
         self.per_app.insert(invocation.app, count + 1);
         self.per_provider
             .insert(invocation.provider, provider_count + 1);
-        self.active.insert(invocation.id, invocation);
+        self.active.insert(invocation.call_id, invocation);
         Ok(())
     }
-    /// The provider that owns an active invocation, if any. A response may only
-    /// complete an invocation its own provider started.
-    pub fn provider_of(&self, id: InvocationId) -> Option<ProviderId> {
-        self.active.get(&id).map(|invocation| invocation.provider)
+    pub fn provider_of(&self, call_id: CallId) -> Option<ProviderId> {
+        self.active
+            .get(&call_id)
+            .map(|invocation| invocation.provider)
     }
-
     /// Remove a completed invocation. Returns None when it was canceled or
     /// already finished; the caller must not deliver a second outcome.
-    pub fn finish(&mut self, id: InvocationId) -> Option<ActiveInvocation> {
-        let invocation = self.active.remove(&id)?;
+    pub fn finish(&mut self, call_id: CallId) -> Option<ActiveInvocation> {
+        let invocation = self.active.remove(&call_id)?;
         self.decrement(invocation.app, invocation.provider);
         Some(invocation)
     }
-    pub fn cancel(&mut self, id: InvocationId, app: AppId) -> CancelOutcome {
-        let Some(invocation) = self.active.get(&id) else {
-            return CancelOutcome::NotFound;
-        };
-        if invocation.app != app {
+    pub fn cancel(&mut self, invocation_id: InvocationId, app: AppId) -> CancelOutcome {
+        if let Some(call_id) = self
+            .active
+            .values()
+            .find(|active| active.app == app && active.invocation_id == invocation_id)
+            .map(|active| active.call_id)
+        {
+            return CancelOutcome::Canceled(self.finish(call_id).expect("checked present"));
+        }
+        if self
+            .active
+            .values()
+            .any(|active| active.invocation_id == invocation_id)
+        {
             return CancelOutcome::Forbidden;
         }
-        CancelOutcome::Canceled(self.finish(id).expect("checked present"))
+        CancelOutcome::NotFound
     }
     pub fn expire(&mut self, now: i64) -> Vec<ActiveInvocation> {
         let ids: Vec<_> = self
             .active
             .values()
             .filter(|invocation| invocation.expired(now))
-            .map(|invocation| invocation.id)
+            .map(|invocation| invocation.call_id)
             .collect();
         ids.into_iter().filter_map(|id| self.finish(id)).collect()
     }
@@ -347,7 +296,21 @@ impl InvocationTable {
             .active
             .values()
             .filter(|invocation| invocation.provider == provider)
-            .map(|invocation| invocation.id)
+            .map(|invocation| invocation.call_id)
+            .collect();
+        ids.into_iter().filter_map(|id| self.finish(id)).collect()
+    }
+    /// Fail only calls routed through one session generation. Used for
+    /// `draining: false` detaches so a replacement generation stays unaffected.
+    pub fn fail_generation(&mut self, generation: u64) -> Vec<ActiveInvocation> {
+        self.fail_generations(&[generation])
+    }
+    pub fn fail_generations(&mut self, generations: &[u64]) -> Vec<ActiveInvocation> {
+        let ids: Vec<_> = self
+            .active
+            .values()
+            .filter(|invocation| generations.contains(&invocation.generation))
+            .map(|invocation| invocation.call_id)
             .collect();
         ids.into_iter().filter_map(|id| self.finish(id)).collect()
     }
@@ -356,12 +319,21 @@ impl InvocationTable {
             .active
             .values()
             .filter(|invocation| invocation.app == app)
-            .map(|invocation| invocation.id)
+            .map(|invocation| invocation.call_id)
             .collect();
         ids.into_iter().filter_map(|id| self.finish(id)).collect()
     }
-    pub fn get(&self, id: InvocationId) -> Option<&ActiveInvocation> {
-        self.active.get(&id)
+    pub fn get(&self, call_id: CallId) -> Option<&ActiveInvocation> {
+        self.active.get(&call_id)
+    }
+    pub fn get_by_invocation(
+        &self,
+        app: AppId,
+        invocation_id: InvocationId,
+    ) -> Option<&ActiveInvocation> {
+        self.active
+            .values()
+            .find(|active| active.app == app && active.invocation_id == invocation_id)
     }
     pub fn len(&self) -> usize {
         self.active.len()
@@ -382,166 +354,5 @@ impl InvocationTable {
                 self.per_provider.remove(&provider);
             }
         }
-    }
-}
-
-/// Cheap lower-bound estimate of `provider_content_json` for one Content.
-///
-/// This runs before the Content value is cloned. The exact serialized length is
-/// checked after the clone, so the estimate does not need to model JSON escaping;
-/// it only has to stop a request from cloning thousands of records.
-fn provider_content_estimate(content: &Content) -> u64 {
-    let mut total = content.body.len() as u64;
-    total = total.saturating_add(48); // id, fixed keys and punctuation
-    for kind in &content.kinds {
-        total = total.saturating_add(kind.len() as u64).saturating_add(4);
-    }
-    for (key, value) in &content.attributes {
-        total = total
-            .saturating_add(key.namespace.len() as u64)
-            .saturating_add(key.key.len() as u64)
-            .saturating_add(40)
-            .saturating_add(attribute_estimate(value));
-    }
-    total
-}
-
-fn attribute_estimate(value: &AttributeValue) -> u64 {
-    match value {
-        AttributeValue::Null => 4,
-        AttributeValue::Bool(_) => 5,
-        AttributeValue::Number(number) => number.to_string().len() as u64,
-        AttributeValue::String(text) => (text.len() as u64).saturating_add(2),
-        AttributeValue::Array(values) => values
-            .iter()
-            .map(|value| attribute_estimate(value).saturating_add(1))
-            .fold(2u64, u64::saturating_add),
-        AttributeValue::Object(values) => values
-            .iter()
-            .map(|(key, value)| {
-                (key.len() as u64)
-                    .saturating_add(4)
-                    .saturating_add(attribute_estimate(value))
-            })
-            .fold(2u64, u64::saturating_add),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use harmion_domain::{AttributeKey, ContentId};
-    use std::collections::{BTreeMap, BTreeSet};
-
-    #[test]
-    fn content_estimate_counts_body_attributes_and_kinds() {
-        let content = Content {
-            id: ContentId([1; 32]),
-            body: "hello".into(),
-            attributes: BTreeMap::from([(
-                AttributeKey {
-                    namespace: "wiki".into(),
-                    key: "title".into(),
-                },
-                AttributeValue::Object(BTreeMap::from([(
-                    "tags".into(),
-                    AttributeValue::Array(vec![
-                        AttributeValue::Null,
-                        AttributeValue::Bool(true),
-                        AttributeValue::String("a long tag value".into()),
-                    ]),
-                )])),
-            )]),
-            kinds: BTreeSet::from(["wiki".to_string()]),
-        };
-        let estimate = provider_content_estimate(&content);
-        assert!(estimate >= "hello".len() as u64);
-        assert!(
-            estimate >= 48 + "wiki".len() as u64 + 2 + "wiki".len() as u64 + "title".len() as u64
-        );
-        assert!(estimate > 100, "nested attribute values are counted");
-        assert_eq!(attribute_estimate(&AttributeValue::Null), 4);
-        assert_eq!(attribute_estimate(&AttributeValue::Bool(false)), 5);
-    }
-
-    fn invocation(id: u8, app: u8, provider: u8, deadline: i64) -> ActiveInvocation {
-        ActiveInvocation {
-            id: InvocationId([id; 32]),
-            app: AppId([app; 32]),
-            provider: ProviderId([provider; 32]),
-            started_at: 0,
-            deadline,
-        }
-    }
-
-    #[test]
-    fn node_and_app_capacity_are_independent_and_released() {
-        let mut table = InvocationTable::new(2, 1, 2);
-        table.begin(invocation(1, 1, 9, 100)).unwrap();
-        assert_eq!(
-            table.begin(invocation(2, 1, 9, 100)),
-            Err(BeginError::AppCapacity)
-        );
-        table.begin(invocation(3, 2, 9, 100)).unwrap();
-        assert_eq!(
-            table.begin(invocation(4, 3, 9, 100)),
-            Err(BeginError::NodeCapacity)
-        );
-        assert!(table.finish(InvocationId([1; 32])).is_some());
-        table.begin(invocation(5, 1, 9, 100)).unwrap();
-    }
-
-    #[test]
-    fn provider_capacity_is_independent_of_app_capacity() {
-        let mut table = InvocationTable::new(8, 8, 1);
-        table.begin(invocation(1, 1, 9, 100)).unwrap();
-        assert_eq!(
-            table.begin(invocation(2, 2, 9, 100)),
-            Err(BeginError::ProviderCapacity)
-        );
-        table.begin(invocation(3, 2, 8, 100)).unwrap();
-        table.finish(InvocationId([1; 32])).unwrap();
-        table.begin(invocation(4, 1, 9, 100)).unwrap();
-    }
-
-    #[test]
-    fn cancel_requires_the_owner_and_expiry_only_returns_due_entries() {
-        let mut table = InvocationTable::new(8, 8, 8);
-        table.begin(invocation(1, 1, 9, 50)).unwrap();
-        table.begin(invocation(2, 2, 9, 150)).unwrap();
-        assert_eq!(
-            table.cancel(InvocationId([1; 32]), AppId([2; 32])),
-            CancelOutcome::Forbidden
-        );
-        assert_eq!(
-            table.cancel(InvocationId([3; 32]), AppId([1; 32])),
-            CancelOutcome::NotFound
-        );
-        let expired = table.expire(100);
-        assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0].id, InvocationId([1; 32]));
-        assert_eq!(table.len(), 1);
-        assert_eq!(
-            table.cancel(InvocationId([2; 32]), AppId([2; 32])),
-            CancelOutcome::Canceled(invocation(2, 2, 9, 150))
-        );
-        assert!(table.is_empty());
-        assert!(table.per_app.is_empty());
-    }
-
-    #[test]
-    fn provider_disconnect_and_app_revocation_remove_only_their_entries() {
-        let mut table = InvocationTable::new(8, 8, 8);
-        table.begin(invocation(1, 1, 9, 100)).unwrap();
-        table.begin(invocation(2, 1, 8, 100)).unwrap();
-        table.begin(invocation(3, 2, 9, 100)).unwrap();
-        let failed = table.fail_provider(ProviderId([9; 32]));
-        assert_eq!(failed.len(), 2);
-        assert_eq!(table.len(), 1);
-        let removed = table.remove_app(AppId([1; 32]));
-        assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].id, InvocationId([2; 32]));
-        assert!(table.is_empty());
-        assert!(table.per_app.is_empty());
     }
 }

@@ -1,5 +1,6 @@
 use crate::{Error, storage::Transaction};
 use harmion_domain::{Content, ContentSnapshot};
+use harmion_protocol::interpreter::patterns_match;
 use harmion_protocol::{AppId, FilterSpec, GrantSpec};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -22,34 +23,29 @@ impl Filter {
 pub struct Grants {
     pub read: Option<Filter>,
     pub write: Option<Filter>,
-    pub call: bool,
-    pub provide: bool,
-    /// Names explicitly pre-approved for Provide (OAuth `provide:NAME`).
-    /// Empty means the grant is not name-restricted.
-    pub provide_names: BTreeSet<String>,
-    pub manage_apps: bool,
-    pub manage_nodes: bool,
+    /// Namespace patterns this app may register and provide.
+    pub provide_patterns: Vec<String>,
+    /// Namespace patterns of Interpreter providers this app may call.
+    pub call_patterns: Vec<String>,
 }
 impl Grants {
     pub fn administrator() -> Self {
         Self {
             read: Some(Filter::All),
             write: Some(Filter::All),
-            call: true,
-            provide: true,
-            provide_names: BTreeSet::new(),
-            manage_apps: true,
-            manage_nodes: true,
+            provide_patterns: vec!["*".to_owned()],
+            call_patterns: vec!["*".to_owned()],
         }
     }
     pub fn is_administrator(&self) -> bool {
-        // Interpreter grants are independent of the owner-management baseline.
-        // Existing administrator rows migrated from earlier schemas must keep
-        // their kind-conflict and restore visibility.
+        // Administrator capability is the full read/write plus full
+        // provide/call namespace grant. Management operations themselves are
+        // owner-only (contract §2.2); this predicate only controls the
+        // historical Content conflict/restore visibility.
         self.read == Some(Filter::All)
             && self.write == Some(Filter::All)
-            && self.manage_apps
-            && self.manage_nodes
+            && self.provide_patterns.iter().any(|pattern| pattern == "*")
+            && self.call_patterns.iter().any(|pattern| pattern == "*")
     }
     pub fn can_read(&self, content: &Content) -> bool {
         self.read.as_ref().is_some_and(|f| f.matches(content))
@@ -62,17 +58,26 @@ impl Grants {
     pub fn can_write(&self, content: &Content) -> bool {
         self.write.as_ref().is_some_and(|f| f.matches(content))
     }
-    pub fn can_call(&self) -> bool {
-        self.call
+    /// May this app call an Interpreter with this name?
+    pub fn can_call_name(&self, name: &str) -> bool {
+        patterns_match(&self.call_patterns, name)
     }
-    pub fn can_provide(&self) -> bool {
-        self.provide
+    /// May this app register/provide an Interpreter with this name?
+    pub fn can_provide_name(&self, name: &str) -> bool {
+        patterns_match(&self.provide_patterns, name)
     }
-    pub fn is_provider_name_preapproved(&self, name: &str) -> bool {
-        self.provide && self.provide_names.contains(name)
-    }
-    pub fn allows_provider_name(&self, name: &str) -> bool {
-        self.provide && (self.provide_names.is_empty() || self.provide_names.contains(name))
+    /// Are the manifest's declared `reads` a subset of this app's Read<Filter>?
+    pub fn reads_within_read(&self, reads: &[String]) -> bool {
+        if reads.is_empty() {
+            return true;
+        }
+        match &self.read {
+            None => false,
+            Some(Filter::All) => true,
+            Some(Filter::Kinds(kinds)) => {
+                reads.iter().all(|kind| kind != "*" && kinds.contains(kind))
+            }
+        }
     }
 }
 
@@ -85,13 +90,8 @@ impl From<GrantSpec> for Grants {
         Self {
             read: spec.read.map(filter),
             write: spec.write.map(filter),
-            call: spec.call,
-            provide: spec.provide,
-            provide_names: spec.provide_names.into_iter().collect(),
-            // Management operations are not app grants; only the owner
-            // management plane carries these internal flags.
-            manage_apps: false,
-            manage_nodes: false,
+            provide_patterns: spec.provide_patterns,
+            call_patterns: spec.call_patterns,
         }
     }
 }
@@ -107,9 +107,8 @@ impl From<Grants> for GrantSpec {
         Self {
             read: grants.read.map(filter),
             write: grants.write.map(filter),
-            call: grants.call,
-            provide: grants.provide,
-            provide_names: grants.provide_names.into_iter().collect(),
+            provide_patterns: grants.provide_patterns,
+            call_patterns: grants.call_patterns,
         }
     }
 }
@@ -239,9 +238,6 @@ pub(crate) fn authenticate_with_expiry(
                 .filter(|access| access.expires_at > now)
                 .ok_or(Error::Unauthenticated)?;
             let app = tx.app_by_id(access.app)?.ok_or(Error::Unauthenticated)?;
-            if app.grants.manage_apps || app.grants.manage_nodes {
-                return Err(Error::Unauthenticated);
-            }
             let expires_at = access.expires_at.min(app.expires_at);
             (app, expires_at)
         }
@@ -262,14 +258,8 @@ pub fn permissions(
 
 /// Validate grant values constructed outside a typed OAuth scope.
 pub fn validate_grants(grants: &Grants) -> Result<(), Error> {
-    if !grants.provide && !grants.provide_names.is_empty() {
-        return Err(Error::InvalidRequest);
-    }
-    for name in &grants.provide_names {
-        harmion_protocol::interpreter::validate_provider_name(name)
-            .map_err(|_| Error::InvalidRequest)?;
-    }
-    Ok(())
+    let spec = GrantSpec::from(grants.clone());
+    harmion_protocol::validate_grant_spec(&spec).map_err(|_| Error::InvalidRequest)
 }
 
 #[cfg(test)]
@@ -277,18 +267,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn administrator_requires_full_read_write_and_both_management_flags() {
+    fn administrator_is_full_read_write_and_full_patterns() {
         assert!(Grants::administrator().is_administrator());
         assert!(
             !Grants {
-                manage_apps: false,
+                provide_patterns: vec!["wiki/*".to_owned()],
                 ..Grants::administrator()
             }
             .is_administrator()
         );
         assert!(
             !Grants {
-                manage_nodes: false,
+                call_patterns: vec!["wiki/*".to_owned()],
                 ..Grants::administrator()
             }
             .is_administrator()
@@ -307,43 +297,74 @@ mod tests {
             }
             .is_administrator()
         );
+        assert!(!Grants::default().is_administrator());
     }
 
     #[test]
-    fn can_provide_tracks_the_provide_flag() {
-        assert!(Grants::administrator().can_provide());
-        assert!(
-            !Grants {
-                provide: false,
-                ..Grants::administrator()
-            }
-            .can_provide()
-        );
+    fn pattern_grants_are_symmetric_and_empty_means_denied() {
+        let grants = Grants {
+            provide_patterns: vec!["wiki/*".into(), "ledger/balance".into()],
+            call_patterns: vec!["*".into()],
+            ..Grants::default()
+        };
+        assert!(grants.can_provide_name("wiki/2hop"));
+        assert!(grants.can_provide_name("ledger/balance"));
+        assert!(!grants.can_provide_name("ledger/other"));
+        assert!(grants.can_call_name("anything/valid"));
+        assert!(!Grants::default().can_provide_name("wiki/2hop"));
+        assert!(!Grants::default().can_call_name("wiki/2hop"));
     }
 
     #[test]
-    fn validate_grants_rejects_unusable_provider_name_configurations() {
+    fn reads_must_be_covered_by_the_current_read_filter() {
+        let all = Grants {
+            read: Some(Filter::All),
+            ..Grants::default()
+        };
+        assert!(all.reads_within_read(&["wiki".into(), "mote".into()]));
+        assert!(all.reads_within_read(&["*".into()]));
+        assert!(all.reads_within_read(&[]));
+        assert!(!Grants::default().reads_within_read(&["wiki".into()]));
+        assert!(Grants::default().reads_within_read(&[]));
+        let kinds = Grants {
+            read: Some(Filter::Kinds(["wiki".into()].into())),
+            ..Grants::default()
+        };
+        assert!(kinds.reads_within_read(&["wiki".into()]));
+        assert!(!kinds.reads_within_read(&["mote".into()]));
+        assert!(!kinds.reads_within_read(&["*".into()]));
+    }
+
+    #[test]
+    fn validate_grants_enforces_the_pattern_grammar() {
         assert!(validate_grants(&Grants::administrator()).is_ok());
         let named = Grants {
-            provide_names: ["ledger/balance".to_string()].into(),
-            ..Grants::administrator()
+            provide_patterns: vec!["ledger/balance".into()],
+            ..Grants::default()
         };
         assert!(validate_grants(&named).is_ok());
-        let names_without_provide = Grants {
-            provide: false,
-            provide_names: ["ledger/balance".to_string()].into(),
-            ..Grants::administrator()
+        let invalid = Grants {
+            provide_patterns: vec!["bad*".into()],
+            ..Grants::default()
         };
         assert!(matches!(
-            validate_grants(&names_without_provide),
+            validate_grants(&invalid),
             Err(Error::InvalidRequest)
         ));
-        let invalid_name = Grants {
-            provide_names: [String::new()].into(),
-            ..Grants::administrator()
+        let duplicate = Grants {
+            call_patterns: vec!["wiki/*".into(), "wiki/*".into()],
+            ..Grants::default()
         };
         assert!(matches!(
-            validate_grants(&invalid_name),
+            validate_grants(&duplicate),
+            Err(Error::InvalidRequest)
+        ));
+        let too_many = Grants {
+            call_patterns: (0..65).map(|i| format!("ns{i}/name")).collect(),
+            ..Grants::default()
+        };
+        assert!(matches!(
+            validate_grants(&too_many),
             Err(Error::InvalidRequest)
         ));
     }

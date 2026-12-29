@@ -24,6 +24,9 @@ pub mod storage;
 pub mod subscription;
 pub mod sync_status;
 
+#[cfg(test)]
+mod test_store;
+
 use harmion_domain as domain;
 use harmion_protocol as protocol;
 
@@ -95,7 +98,8 @@ pub enum Error {
     Unsupported,
     /// Another approved Provider already owns the requested name.
     InterpreterNameConflict,
-    /// The registration is pending, superseded, or owned by another app.
+    /// The registration is not in the required state (for example, an
+    /// `interpreter-approve` target that is not `pending`).
     InterpreterNotApproved,
     /// The authenticated app does not own this Provider registration.
     InterpreterProviderMismatch,
@@ -105,10 +109,17 @@ pub enum Error {
     InterpreterCapacity,
     /// The caller canceled its invocation.
     InterpreterCancelled,
+    /// The supplied `provider_id` / `manifest_digest` does not match the
+    /// current approved registration.
+    InterpreterMismatch,
+    /// The same app already has an active invocation with this `invocation_id`.
+    InvocationIdConflict,
     /// The materialized Provider input exceeds the contract limit.
     InterpreterInputTooLarge,
     /// The Provider's response did not satisfy the contract.
     InterpreterInvalidResponse,
+    /// The node-wide response assembly buffer budget is exhausted.
+    InterpreterBufferExhausted,
     /// The Provider did not answer before the invocation deadline.
     InterpreterTimeout,
     /// No connection request matches this id or secret.

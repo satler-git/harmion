@@ -132,10 +132,9 @@ pub fn seed_test_app(
 
 /// Retire App API credentials created by the former bootstrap-admin path.
 ///
-/// Runs as one storage transaction and needs no SQLite schema change. Every
-/// persisted app row except the reserved owner-principal placeholder whose
-/// grants still carry either retired management flag (`manage_apps` or
-/// `manage_nodes`) is invalidated:
+/// Runs as one storage transaction. Every persisted app row except the
+/// reserved owner-principal placeholder whose grants carry the full
+/// administrator capability is invalidated:
 ///
 /// - the row is marked `revoked` and its grants are reset to empty, so the
 ///   credential cannot authenticate directly, through OAuth, or as an
@@ -143,19 +142,17 @@ pub fn seed_test_app(
 /// - its OAuth families and codes are revoked when it has an OAuth client;
 /// - its interpreter providers are reconciled against the cleared grants.
 ///
-/// Ordinary apps (no management flags), Content, owner credentials, owner
-/// policy/enforcement, audit entries and membership are untouched. A row that
-/// has been cleaned up no longer matches, so repeated runs are idempotent and
-/// return zero. Storage errors roll the transaction back and are returned to
-/// the caller, which must fail closed instead of starting the node. Returns
-/// the number of app credentials revoked.
+/// Ordinary apps, Content, owner credentials, owner policy/enforcement, audit
+/// entries and membership are untouched. A row that has been cleaned up no
+/// longer matches, so repeated runs are idempotent and return zero. Storage
+/// errors roll the transaction back and are returned to the caller, which must
+/// fail closed instead of starting the node. Returns the number of app
+/// credentials revoked.
 pub fn revoke_legacy_admin_apps(store: &mut impl Store) -> Result<usize, Error> {
     store.transaction(|tx| {
         let mut revoked = 0;
         for mut app in tx.apps()? {
-            if app.id == crate::access::OWNER_APP_ID
-                || !(app.grants.manage_apps || app.grants.manage_nodes)
-            {
+            if app.id == crate::access::OWNER_APP_ID || !app.grants.is_administrator() {
                 continue;
             }
             app.revoked = true;
@@ -164,7 +161,7 @@ pub fn revoke_legacy_admin_apps(store: &mut impl Store) -> Result<usize, Error> 
             if tx.oauth_client(app.id)?.is_some() {
                 tx.revoke_oauth_app(app.id)?;
             }
-            crate::interpreter::registry::reconcile_grants(tx, app.id, &app.grants)?;
+            crate::interpreter::registry::reconcile_grants(tx, app.id, &app.grants, true)?;
             revoked += 1;
         }
         Ok(revoked)
@@ -207,6 +204,8 @@ pub fn issue_app(
         insert_app(tx, host, grants, expires_at)
     })
 }
+/// Update an app's grants. Returns session detach targets for registrations
+/// narrowed or superseded by the change (contract §2.6).
 pub fn change_grants(
     store: &mut impl Store,
     now: i64,
@@ -215,7 +214,7 @@ pub fn change_grants(
     grants: Grants,
     revoked: bool,
     expires_at: Option<i64>,
-) -> Result<(), Error> {
+) -> Result<Vec<crate::interpreter::DetachTarget>, Error> {
     validate_grants(&grants)?;
     if let Some(expires) = expires_at {
         const MAX_TTL_MICROS: i64 = 10 * 365 * 24 * 60 * 60 * 1_000_000;
@@ -230,16 +229,8 @@ pub fn change_grants(
             return Err(Error::Forbidden);
         }
         let mut app = tx.app_by_id(id)?.ok_or(Error::NotFound)?;
-        // A legacy app credential must not lock itself out; the owner channel
-        // has no app row and may revoke or shorten any app.
-        if !principal.owner
-            && app.id == principal.app.id
-            && (revoked || !grants.manage_apps || !grants.manage_nodes || expires_at.is_some())
-        {
-            return Err(Error::Forbidden);
-        }
         if app.grants == grants && app.revoked == revoked && expires_at.is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if tx.oauth_client(app.id)?.is_some() {
             crate::oauth::restrict_grant_update(&app.grants, &grants)?;
@@ -253,17 +244,24 @@ pub fn change_grants(
             app.expires_at = expires;
         }
         tx.update_app(&app)?;
-        crate::interpreter::registry::reconcile_grants(tx, app.id, &app.grants)
+        crate::interpreter::registry::reconcile_grants(tx, app.id, &app.grants, app.revoked)
     })
 }
 
+pub struct RevokeSelfOutcome {
+    pub app: AppId,
+    /// Active Provider registrations superseded by this revocation.
+    pub detached: Vec<crate::interpreter::DetachTarget>,
+}
+
 /// Let a non-administrator app revoke its own grant and OAuth family. The
-/// owner-management credential must not use this to lock itself out.
+/// owner-management credential must not use this to lock itself out. Active
+/// Provider registrations become `superseded` without creating tombstones.
 pub fn revoke_self(
     store: &mut impl Store,
     now: i64,
     actor: impl Into<crate::access::Actor>,
-) -> Result<AppId, Error> {
+) -> Result<RevokeSelfOutcome, Error> {
     let actor = actor.into();
     store.transaction(|tx| {
         let principal = authenticate(tx, actor, now)?;
@@ -272,14 +270,21 @@ pub fn revoke_self(
         }
         let mut app = tx.app_by_id(principal.app.id)?.ok_or(Error::NotFound)?;
         if app.revoked {
-            return Ok(app.id);
+            return Ok(RevokeSelfOutcome {
+                app: app.id,
+                detached: Vec::new(),
+            });
         }
         tx.revoke_oauth_app(app.id)?;
         app.revoked = true;
         app.grants = Grants::default();
         tx.update_app(&app)?;
-        crate::interpreter::registry::reconcile_grants(tx, app.id, &app.grants)?;
-        Ok(app.id)
+        let detached =
+            crate::interpreter::registry::reconcile_grants(tx, app.id, &app.grants, true)?;
+        Ok(RevokeSelfOutcome {
+            app: app.id,
+            detached,
+        })
     })
 }
 
@@ -894,8 +899,8 @@ fn write_new(
     Ok((graph, result))
 }
 
-/// Lists app credentials for the management surface. Reading the list requires
-/// `manage_apps`; it never exposes verifiers or tokens.
+/// Lists app credentials for the owner management surface. It never exposes
+/// verifiers or tokens.
 pub fn list_apps(
     store: &mut impl Store,
     actor: impl Into<crate::access::Actor>,
