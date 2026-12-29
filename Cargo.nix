@@ -7463,8 +7463,10 @@ let
           "peer_v2_https"
           "recovery"
           "signed_https"
+          "sync_capacity"
           "sync_signed_https"
           "sync_transport"
+          "transport_reuse"
         ];
         testTargets = [
           {
@@ -7538,6 +7540,11 @@ let
             requiredFeatures = [ ];
           }
           {
+            name = "sync_capacity";
+            path = "tests/sync_capacity.rs";
+            requiredFeatures = [ ];
+          }
+          {
             name = "sync_signed_https";
             path = "tests/sync_signed_https.rs";
             requiredFeatures = [ ];
@@ -7545,6 +7552,11 @@ let
           {
             name = "sync_transport";
             path = "tests/sync_transport.rs";
+            requiredFeatures = [ ];
+          }
+          {
+            name = "transport_reuse";
+            path = "tests/transport_reuse.rs";
             requiredFeatures = [ ];
           }
         ];
@@ -7585,8 +7597,10 @@ let
           "tests/peer_v2_https.rs"
           "tests/recovery.rs"
           "tests/signed_https.rs"
+          "tests/sync_capacity.rs"
           "tests/sync_signed_https.rs"
           "tests/sync_transport.rs"
+          "tests/transport_reuse.rs"
         ];
         localCrate = "/crates/net-native";
         dependencies = [
