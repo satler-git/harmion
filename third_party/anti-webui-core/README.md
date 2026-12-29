@@ -39,9 +39,13 @@ Changes from upstream:
   `EditorRef::replace_and_select_without_scroll` edits data away from the caret
   without moving or scrolling it. Word motion and deletion use
   Neovim-style classes (whitespace, symbols, alphanumerics, hiragana, katakana,
-  kanji; `々` is kanji and `ー` joins adjacent kana) instead of parley's word
-  boundaries. Indentation uses two spaces per level. Programmatic selection
-  changes request a caret scroll so off-screen find matches are revealed.
+  kanji; `々` is kanji and `ー` joins adjacent kana) instead of the
+  `unicode-segmentation` UAX #29 word boundaries that `text_editor` used from
+  upstream. This affects `text_editor` only; plain text and `text_input` /
+  `text_area` still use parley's word boundaries (dictionary-based for
+  Japanese through `complex-scripts`). Indentation uses two spaces per level.
+  Programmatic selection changes request a caret scroll so off-screen find
+  matches are revealed.
   `EditorRef` also exposes `undo`, `redo`, `reveal_line`,
   `caret_logical_rect`, `caret_on_first_visual_line` and
   `caret_on_last_visual_line`; `reveal_line` scrolls a row into view even when

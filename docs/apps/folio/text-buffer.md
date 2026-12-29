@@ -1,6 +1,6 @@
 # テキストバッファとビューの設計
 
-状態: 設計 / 対象: Folio Desktop（本文エディタ・マルチウィンドウ・合成編集） / 最終更新: 2026-12-25
+状態: 設計 / 対象: Folio Desktop（本文エディタ・マルチウィンドウ・合成編集） / 最終更新: 2026-12-29
 正となる実装: [apps/wiki-gui](../../../apps/wiki-gui)（`ContentId` ごとの `DocumentBuffer`、複数ウィンドウ、`ViewState` の分離は [folio.rs](../../../apps/wiki-gui/src/folio.rs) に実装済み（W-12。マージ 9fd1870・コミット a09ac70）。深さ1–2の埋め込みのその場編集と共有バッファも実装済み。保存 worker と購読 worker・Step 0〜4 のデータ層契約は 2026-12-25 に実装済み（コミット 3b77b97・5ba418f・f6428b2 と Step 4）。共有 Undo/Redo とカーソル写像の一部は残る）
 
 この文書は、Folio Desktop で「同じ Content が複数の面に同時に開かれ得る」ことを前提に、**本文テキストの正本をどこに置き、表示と編集の状態をどう分けるか**を決める。対象はネイティブの複数ウィンドウ、1ウィンドウ内のタブ、合成編集（埋め込みのその場編集）である。
@@ -39,7 +39,7 @@ Android の文書エディタは同じ規則の多くを既に実装している
 - **`BufferView`**: `{ editor, host, cells }`。view_id（タブごと）で `DocumentBuffer.views` に保持し、最初のビューを primary として既存の `buffer.host/editor/cells` に残す（`Deref` で単一ウィンドウの既存の形を維持）。2つ目以降のウィンドウは別ハンドルを使う。埋め込み出現のパスは `{owner}@{view_id}/...` で、ウィンドウ間で衝突しない。
 - **面ごとの状態**: fold はタブ固有の Signal、埋め込みの折りたたみは widget ローカル。`redecorate_all` / `in_preedit` / `clear_history` は全ビューを走査する。`all_view_handles` は `views` に登録中のものだけを返す。
 - **ライフサイクル**: ウィンドウ／タブを閉じると、その view_id のハンドルと `@{view_id}/` の埋め込みビューだけを破棄し、他ウィンドウが参照する `DocumentBuffer` は残す。`discard_view` は全 buffer の views/embed_views から `@{view_id}/` を除去する。削除は全ウィンドウのタブ・履歴・`closed_tabs`・view に波及する。`document_row` のタブ不在フォールバックは view を登録しない。
-- **Undo/Redo の残差**: 下記 §6 のとおり、共有 `DocumentBuffer` 側の文書全体の Undo は未実装である。anti-webui の Undo 履歴は `text_editor` ノード（`EditorRef`）単位で、`EditorData.undo` は private、公開 API は `set_text` / `replace` のみで非記録 setter がない。共有 Signal に束縛された各エディタは他面の編集を programmatic sync として undo 履歴に記録するため、未編集の別ウィンドウで `Ctrl+Z` すると他ウィンドウの編集が戻る。`on_change` の重複通知自体は `DocumentBuffer.last_change` で処理を1回に抑えた（フレームワークの callback は発火する）。`DocumentBuffer` 側の共有 Undo は `Ctrl+Z` 横取り＋per-view undo 実装が必要で未実装。
+- **Undo/Redo の残差**: 下記 §6 のとおり、共有 `DocumentBuffer` 側の文書全体の Undo は未実装である。anti-webui の Undo 履歴は `text_editor` ノード（`EditorRef`）単位で、`EditorData.undo` は private で、非記録 setter はない（vendored `anti-webui-core` で `EditorRef::undo` / `redo` は公開されたが、共有 Undo の土台にはなっていない）。共有 Signal に束縛された各エディタは他面の編集を programmatic sync として undo 履歴に記録するため、未編集の別ウィンドウで `Ctrl+Z` すると他ウィンドウの編集が戻る。`on_change` の重複通知自体は `DocumentBuffer.last_change` で処理を1回に抑えた（フレームワークの callback は発火する）。`DocumentBuffer` 側の共有 Undo は `Ctrl+Z` 横取り＋per-view undo 実装が必要で未実装。
 
 ### 3.1 未変換の `!` フェンスの遷移（W-10・C-8）
 
@@ -105,7 +105,7 @@ snippet へ変換される前のフェンスの本文はホストの本文の一
 - 面 B で Undo して面 A の編集を取り消す場合、**面 B のカーソルをその復元位置へ移して変化を視認できるようにする**。他の面のフォーカスとスクロールは奪わない。
 - 参照カウントが 0 になり、フラッシュが完了してバッファを解放するときは **Undo 履歴も破棄する**。タブの復帰はタブ履歴（`Ctrl+Shift+T`）で扱い、Undo 履歴の復元はしない。
 
-現状（2026-12-22、W-12）の差分: 仕様は履歴を `DocumentBuffer` に1つ持ち、各エントリを操作元の `view_id` に帰属させ、面 B の Undo では面 B のカーソルを復元位置へ移し、他面のフォーカス／スクロールを奪わず、参照0で履歴を破棄する。Desktop の Undo は依然として `text_editor` ノード単位で、タブと埋め込み箇所ごとに独立している。共有 `DocumentBuffer` の文書全体の履歴にはならず、同じ `ContentId` を複数の面で開いても Undo は面をまたがない。anti-webui の Undo 履歴は `EditorRef` 単位で、`EditorData.undo` は private、公開 API は `set_text` / `replace` のみで非記録 setter がない。共有 Signal に束縛された各エディタは他面の編集を programmatic sync として undo 履歴に記録するため、未編集の別ウィンドウで `Ctrl+Z` すると他ウィンドウの編集が戻る（具体例: 面 A で編集したあと、面 A を触っていない別ウィンドウの面 B で `Ctrl+Z` すると面 A の編集が取り消される）。`on_change` の重複通知自体は `DocumentBuffer.last_change` で処理を1回に抑えた（フレームワークの callback は発火する）。共有 Undo は `Ctrl+Z` 横取り＋per-view undo 実装が必要で未実装。埋め込み先のタイトル編集は Undo の対象外。
+現状（2026-12-22、W-12）の差分: 仕様は履歴を `DocumentBuffer` に1つ持ち、各エントリを操作元の `view_id` に帰属させ、面 B の Undo では面 B のカーソルを復元位置へ移し、他面のフォーカス／スクロールを奪わず、参照0で履歴を破棄する。Desktop の Undo は依然として `text_editor` ノード単位で、タブと埋め込み箇所ごとに独立している。共有 `DocumentBuffer` の文書全体の履歴にはならず、同じ `ContentId` を複数の面で開いても Undo は面をまたがない。anti-webui の Undo 履歴は `EditorRef` 単位で、`EditorData.undo` は private で、非記録 setter はない（vendored `anti-webui-core` で `EditorRef::undo` / `redo` は公開されたが、共有 Undo の土台にはなっていない）。共有 Signal に束縛された各エディタは他面の編集を programmatic sync として undo 履歴に記録するため、未編集の別ウィンドウで `Ctrl+Z` すると他ウィンドウの編集が戻る（具体例: 面 A で編集したあと、面 A を触っていない別ウィンドウの面 B で `Ctrl+Z` すると面 A の編集が取り消される）。`on_change` の重複通知自体は `DocumentBuffer.last_change` で処理を1回に抑えた（フレームワークの callback は発火する）。共有 Undo は `Ctrl+Z` 横取り＋per-view undo 実装が必要で未実装。埋め込み先のタイトル編集は Undo の対象外。
 
 ## 7. スレッドモデル
 

@@ -102,5 +102,6 @@ unsafe_code = "forbid"
 # crate is the upstream 0.1.0 at the pinned rev with only the runner's window
 # lifecycle changed.
 anti-webui-app = { path = "third_party/anti-webui-app" }
-# Carets mapped from another view stay on grapheme cluster boundaries.
+# Editor boundary fixes, pointer press claiming, layout/text additions and
+# glyph-based carets. See third_party/anti-webui-core/README.md for the delta.
 anti-webui-core = { path = "third_party/anti-webui-core" }
