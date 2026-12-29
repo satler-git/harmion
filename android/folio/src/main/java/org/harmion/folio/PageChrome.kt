@@ -97,7 +97,7 @@ internal fun outgoingLinks(index: LinkIndex, page: Page): List<OutgoingLink> {
         val ambiguous =
             resolved == null &&
                 !link.target.trim().startsWith("id:") &&
-                index.titleCount(displayTarget(link.target)) > 1
+                index.candidates(link.target).size > 1
         links += OutgoingLink(link.target, label, resolved, ambiguous)
     }
     return links

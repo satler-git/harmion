@@ -6,8 +6,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import org.harmion.folio.core.TableCellSpan
+import org.harmion.folio.core.TableCellPos
+import org.harmion.folio.core.TableEditResult
+import org.harmion.folio.core.ColumnPosition as CoreColumnPosition
+import org.harmion.folio.core.RowPosition as CoreRowPosition
 import org.harmion.folio.core.escapeTableCell as coreEscapeTableCell
 import org.harmion.folio.core.Alignment as CoreTableAlignment
+import org.harmion.folio.core.deleteTableColumn as coreDeleteTableColumn
+import org.harmion.folio.core.deleteTableRow as coreDeleteTableRow
+import org.harmion.folio.core.insertTableColumn as coreInsertTableColumn
+import org.harmion.folio.core.insertTableRow as coreInsertTableRow
 import org.harmion.folio.core.renderTable as coreRenderTable
 import org.harmion.folio.core.replaceTableCells as coreReplaceTableCells
 import org.harmion.folio.core.unescapeTableCell as coreUnescapeTableCell
@@ -38,20 +46,18 @@ fun replaceTableCells(
 /** For display only: a cell keeps `\|` in the source, but shows the pipe. */
 fun unescapeTableCell(text: String): String = coreUnescapeTableCell(text)
 
-/** Append an empty row with [columns] cells; the header is row 0. */
-fun addRow(cells: List<List<String>>, columns: Int): List<List<String>> =
-    cells + listOf(List(columns) { "" })
+/** Structural table edits go through wiki-core's canonical Markdown table editor. */
+fun insertTableRowBelow(block: String, row: Int, col: Int): TableEditResult? =
+    coreInsertTableRow(block, TableCellPos(row, col), CoreRowPosition.BELOW)
 
-/** Delete the last body row; the header row is kept. */
-fun deleteRow(cells: List<List<String>>): List<List<String>> =
-    if (cells.size > 1) cells.dropLast(1) else cells
+fun deleteTableRowAt(block: String, row: Int, col: Int): TableEditResult? =
+    coreDeleteTableRow(block, TableCellPos(row, col))
 
-fun addColumn(cells: List<List<String>>): List<List<String>> = cells.map { it + "" }
+fun insertTableColumnRight(block: String, row: Int, col: Int): TableEditResult? =
+    coreInsertTableColumn(block, TableCellPos(row, col), CoreColumnPosition.RIGHT)
 
-fun deleteColumn(cells: List<List<String>>): List<List<String>> {
-    val columns = cells.maxOfOrNull { it.size } ?: 1
-    return if (columns > 1) cells.map { it.dropLast(1) } else cells
-}
+fun deleteTableColumnAt(block: String, row: Int, col: Int): TableEditResult? =
+    coreDeleteTableColumn(block, TableCellPos(row, col))
 
 fun nextAlignment(alignment: Alignment): Alignment =
     when (alignment) {

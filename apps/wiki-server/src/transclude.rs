@@ -13,8 +13,9 @@
 use std::collections::BTreeMap;
 
 use harmion_wiki_core::{
-    OutlineItem, TwoHopGraph, TwoHopLink, WikiLink, outline, parse_links, scan_embedded_blocks,
-    undirected_two_hop,
+    LinkGraph, LinkResolver as CoreLinkResolver, OutlineItem, PageRef, TwoHopGraph, TwoHopLink,
+    WikiLink, link_target_base as core_link_target_base, missing_node_key as core_missing_node_key,
+    outline, parse_links, scan_embedded_blocks,
 };
 use serde::Serialize;
 
@@ -59,114 +60,75 @@ fn comment_safe(text: &str) -> String {
 /// Normalize one authored link target for resolution: trim, strip a canonical
 /// `id:` prefix, then drop a `#fragment` section. This is the single rule used
 /// by list counts, workspace links, providers and transclusion.
+#[allow(dead_code)]
 pub fn link_target_base(target: &str) -> &str {
-    let target = target.trim();
-    let target = target.strip_prefix("id:").unwrap_or(target);
-    target.split('#').next().unwrap_or(target).trim()
+    core_link_target_base(target)
 }
 
 /// One title/alias -> Content ID index, built once in O(N) so link resolution
 /// never scans the whole store per link. A title or alias shared by more than
 /// one Content is ambiguous and does not resolve.
 pub struct LinkResolver<'a> {
+    inner: CoreLinkResolver,
     contents: &'a BTreeMap<String, Content>,
-    by_title: BTreeMap<String, Vec<String>>,
-    by_alias: BTreeMap<String, Vec<String>>,
 }
 
 impl<'a> LinkResolver<'a> {
     pub fn new(contents: &'a BTreeMap<String, Content>) -> Self {
-        let mut by_title: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut by_alias: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (id, content) in contents {
-            let title = content.title.trim();
-            if !title.is_empty() {
-                by_title
-                    .entry(title.to_owned())
-                    .or_default()
-                    .push(id.clone());
-            }
-            for alias in &content.aliases {
-                let alias = alias.trim();
-                if !alias.is_empty() {
-                    by_alias
-                        .entry(alias.to_owned())
-                        .or_default()
-                        .push(id.clone());
-                }
-            }
-        }
+        let pages: Vec<PageRef> = contents.values().map(content_page_ref).collect();
         Self {
+            inner: CoreLinkResolver::new(pages),
             contents,
-            by_title,
-            by_alias,
         }
     }
 
     /// Resolve `id:<hex>`, a Content ID, a title, or an alias. `#fragment` is
     /// ignored for resolution; an ambiguous title or alias resolves to nothing.
     pub fn resolve(&self, target: &str) -> Option<&'a Content> {
-        let base = link_target_base(target);
-        if base.is_empty() {
-            return None;
-        }
-        if let Some(content) = self.contents.get(base) {
-            return Some(content);
-        }
-        if base.len() == 64 && base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            let lower = base.to_ascii_lowercase();
-            if let Some(content) = self.contents.get(&lower) {
-                return Some(content);
-            }
-        }
-        if let Some(ids) = self.by_title.get(base) {
-            if ids.len() == 1 {
-                return self.contents.get(&ids[0]);
-            }
-            if ids.len() > 1 {
-                return None;
-            }
-        }
-        if let Some(ids) = self.by_alias.get(base)
-            && ids.len() == 1
-        {
-            return self.contents.get(&ids[0]);
-        }
-        None
+        self.inner
+            .resolve(target)
+            .and_then(|id| self.contents.get(&id))
     }
 
     /// The title of an authored link that names no existing page and is not
     /// ambiguous, so it can stand in the link graph as a shared uncreated
     /// reference. Canonical `id:` links name Content and never become a
     /// creatable title node.
+    #[allow(dead_code)]
     pub fn missing_title(&self, target: &str) -> Option<String> {
-        let raw = target.trim();
-        if raw.starts_with("id:") {
-            return None;
-        }
-        let base = link_target_base(raw);
-        if base.is_empty()
-            || self.contents.contains_key(base)
-            || self.by_title.contains_key(base)
-            || self.by_alias.contains_key(base)
-        {
-            return None;
-        }
-        if base.len() == 64 && base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return None;
-        }
-        Some(base.to_owned())
+        self.inner.missing_title(target)
+    }
+
+    /// Ordinary pages carrying exactly `title` in shared D-58 order.
+    #[allow(dead_code)]
+    pub fn title_candidates(&self, title: &str) -> Vec<String> {
+        self.inner.title_candidates(title)
     }
 }
 
 /// The graph node for a missing page title. Shared across core and GUI so a
 /// missing reference has one stable identity.
+#[allow(dead_code)]
 pub fn missing_node_key(title: &str) -> String {
-    format!("missing:{title}")
+    core_missing_node_key(title)
 }
 
-fn is_missing_node(id: &str) -> bool {
-    id.starts_with("missing:")
+/// Settings Content still resolves by ID but its title/alias must not shadow
+/// ordinary page links.
+fn content_page_ref(content: &Content) -> PageRef {
+    let content_type = if content.kinds.iter().any(|kind| kind == "folio-settings") {
+        "folio-settings".to_owned()
+    } else {
+        content.content_type.clone()
+    };
+    PageRef {
+        id: content.id.clone(),
+        title: content.title.clone(),
+        updated_at: content.updated_at,
+        aliases: content.aliases.clone(),
+        content_type,
+        created_at: content.created_at,
+    }
 }
 
 /// The resolved link graph shared by `list`, `workspace` and the providers.
@@ -178,95 +140,43 @@ fn is_missing_node(id: &str) -> bool {
 /// - a self-link counts in the sender's outgoing links but never as its own
 ///   backlink.
 pub struct LinkView<'a> {
-    _resolver: LinkResolver<'a>,
-    outgoing: BTreeMap<String, Vec<String>>,
-    incoming: BTreeMap<String, Vec<String>>,
-    /// Every outgoing target including uncreated titles (`missing:<title>`),
-    /// used by the 2-hop routes while the public link lists keep existing
-    /// Content only.
-    edges: BTreeMap<String, Vec<String>>,
-    incoming_all: BTreeMap<String, Vec<String>>,
-    thumbnails: BTreeMap<String, String>,
+    graph: LinkGraph,
+    _contents: &'a BTreeMap<String, Content>,
 }
 
 impl<'a> LinkView<'a> {
     pub fn new(contents: &'a BTreeMap<String, Content>) -> Self {
-        let resolver = LinkResolver::new(contents);
-        let mut outgoing: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut incoming: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut incoming_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut thumbnails: BTreeMap<String, String> = BTreeMap::new();
-        for (id, content) in contents {
-            let mut targets = Vec::new();
-            let mut all = Vec::new();
-            for link in parse_links(&content.body) {
-                if link.embed {
-                    if !thumbnails.contains_key(id)
-                        && let Some(target) = resolver.resolve(&link.target)
-                        && target.kinds.iter().any(|kind| kind == "attachment")
-                    {
-                        thumbnails.insert(id.clone(), target.id.clone());
-                    }
-                    continue;
-                }
-                let target = if let Some(target) = resolver.resolve(&link.target) {
-                    target.id.clone()
-                } else if let Some(title) = resolver.missing_title(&link.target) {
-                    missing_node_key(&title)
-                } else {
-                    continue;
-                };
-                if !all.iter().any(|existing| existing == &target) {
-                    all.push(target.clone());
-                }
-                if !is_missing_node(&target) && !targets.iter().any(|existing| existing == &target)
-                {
-                    targets.push(target);
-                }
-            }
-            for target in &all {
-                if target == id {
-                    continue;
-                }
-                let senders = incoming_all.entry(target.clone()).or_default();
-                if !senders.iter().any(|sender| sender == id) {
-                    senders.push(id.clone());
-                }
-                if !is_missing_node(target) {
-                    let senders = incoming.entry(target.clone()).or_default();
-                    if !senders.iter().any(|sender| sender == id) {
-                        senders.push(id.clone());
-                    }
-                }
-            }
-            outgoing.insert(id.clone(), targets);
-            edges.insert(id.clone(), all);
-        }
+        let pages: Vec<PageRef> = contents.values().map(content_page_ref).collect();
+        let bodies: BTreeMap<String, String> = contents
+            .iter()
+            .map(|(id, content)| (id.clone(), content.body.clone()))
+            .collect();
         Self {
-            _resolver: resolver,
-            outgoing,
-            incoming,
-            edges,
-            incoming_all,
-            thumbnails,
+            graph: LinkGraph::new(pages, &bodies),
+            _contents: contents,
         }
     }
 
     /// Distinct resolved outgoing targets, in first-link order. A self-link is
     /// included.
     pub fn outgoing(&self, id: &str) -> &[String] {
-        self.outgoing.get(id).map(Vec::as_slice).unwrap_or(&[])
+        self.graph.outgoing(id)
     }
 
     /// Distinct senders that link to `id`. A page is never its own backlink.
     pub fn backlinks(&self, id: &str) -> &[String] {
-        self.incoming.get(id).map(Vec::as_slice).unwrap_or(&[])
+        self.graph.backlinks(id)
     }
 
     /// The first attachment this page embeds, if any.
     pub fn thumbnail(&self, id: &str) -> Option<&str> {
-        self.thumbnails.get(id).map(String::as_str)
+        self.graph.thumbnail(id)
+    }
+
+    /// Ordinary pages carrying exactly `title` in shared D-58 order.
+    #[allow(dead_code)]
+    pub fn title_candidates(&self, title: &str) -> Vec<String> {
+        self.graph.title_candidates(title)
     }
 
     /// Undirected 2-hop nodes: follow `out ∪ in` from every direct neighbor
@@ -277,26 +187,17 @@ impl<'a> LinkView<'a> {
     /// an uncreated card. One entry per target, ordered deterministically by
     /// `via` then `target`.
     pub fn two_hop(&self, id: &str) -> Vec<TwoHopLink> {
-        undirected_two_hop(self, id)
-            .into_iter()
-            .map(|entry| TwoHopLink {
-                via: entry.via,
-                target: entry.page,
-            })
-            .collect()
+        self.graph.two_hop(id)
     }
 }
 
 impl TwoHopGraph for LinkView<'_> {
     fn outgoing_nodes(&self, node: &str) -> &[String] {
-        self.edges.get(node).map(Vec::as_slice).unwrap_or(&[])
+        <LinkGraph as TwoHopGraph>::outgoing_nodes(&self.graph, node)
     }
 
     fn incoming_nodes(&self, node: &str) -> &[String] {
-        self.incoming_all
-            .get(node)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        <LinkGraph as TwoHopGraph>::incoming_nodes(&self.graph, node)
     }
 }
 
@@ -658,6 +559,30 @@ mod tests {
     fn rejects_depth_above_three() {
         let map = contents(vec![content("a", "page", "A", "")]);
         assert_eq!(transclude(&map, "a", 4).unwrap_err().code, 400);
+    }
+
+    #[test]
+    fn resolver_uses_content_ids_for_all_types_but_titles_only_for_pages() {
+        let mut page = content("p", "page", "Shared", "");
+        page.aliases = vec!["PageAlias".to_owned()];
+        let mut snippet = content("s", "snippet", "Shared", "");
+        snippet.aliases = vec!["SnippetAlias".to_owned()];
+        let attachment = content("att", "attachment", "Image", "");
+        let mut settings = content("settings", "page", "Folio 設定", "");
+        settings.kinds = vec!["wiki".to_owned(), "folio-settings".to_owned()];
+        settings.aliases = vec!["SettingsAlias".to_owned()];
+        let map = contents(vec![page, snippet, attachment, settings]);
+        let resolver = LinkResolver::new(&map);
+
+        assert_eq!(resolver.resolve("Shared").unwrap().id, "p");
+        assert_eq!(resolver.resolve("PageAlias").unwrap().id, "p");
+        assert!(resolver.resolve("SnippetAlias").is_none());
+        assert!(resolver.resolve("Image").is_none());
+        assert!(resolver.resolve("Folio 設定").is_none());
+        assert!(resolver.resolve("SettingsAlias").is_none());
+        assert_eq!(resolver.resolve("s").unwrap().id, "s");
+        assert_eq!(resolver.resolve("id:att").unwrap().id, "att");
+        assert_eq!(resolver.resolve("settings").unwrap().id, "settings");
     }
 
     #[test]

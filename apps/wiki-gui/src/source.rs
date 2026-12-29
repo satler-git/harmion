@@ -86,6 +86,10 @@ pub(crate) struct Summary {
     /// `(created, id)` (design.md §9 / D-58); older payloads omit it.
     #[serde(default)]
     pub(crate) created: String,
+    /// Creation time in Unix epoch microseconds, copied from `Content`. The
+    /// chooser uses the shared `(created_at, id)` order; older payloads omit it.
+    #[serde(default)]
+    pub(crate) created_at: i64,
     /// Last write time in Unix epoch microseconds. The home's updated sort
     /// orders by this; older servers omit it and read as zero.
     #[serde(default)]
@@ -209,6 +213,8 @@ pub(crate) struct Content {
     #[serde(default)]
     pub(crate) created: String,
     #[serde(default)]
+    pub(crate) created_at: i64,
+    #[serde(default)]
     pub(crate) updated_at: i64,
     #[serde(default)]
     pub(crate) updated_label: String,
@@ -235,6 +241,7 @@ impl From<&Content> for Summary {
             attributes: content.attributes.clone(),
             rev: content.rev,
             created: content.created.clone(),
+            created_at: content.created_at,
             updated_at: content.updated_at,
             updated_label: content.updated_label.clone(),
             excerpt: excerpt_of(&content.body),

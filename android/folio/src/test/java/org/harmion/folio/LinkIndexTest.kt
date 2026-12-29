@@ -9,8 +9,25 @@ import org.junit.Test
 
 class LinkIndexTest {
 
-    private fun page(id: String, title: String, body: String, updated: Long = 0) =
-        Page(id, title, body, setOf("wiki"), updated)
+    private fun page(
+        id: String,
+        title: String,
+        body: String,
+        updated: Long = 0,
+        aliases: List<String> = emptyList(),
+        contentType: String = "page",
+        createdAt: Long = 0,
+        kinds: Set<String> = setOf("wiki"),
+    ) = Page(
+        id = id,
+        title = title,
+        body = body,
+        kinds = kinds,
+        updatedAt = updated,
+        aliases = aliases,
+        contentType = contentType,
+        createdAt = createdAt,
+    )
 
     private val a = page("a", "A", "see [[id:b|B]] and [[id:c]] and ![[id:e]]")
     private val b = page("b", "B", "back to [[id:a]]")
@@ -85,6 +102,72 @@ class LinkIndexTest {
     fun `a title containing a pipe is preferred over the label split`() {
         val index = LinkIndex(listOf(page("x", "A|B", ""), page("y", "A", ""), page("z", "Z", "[[A|B]]")))
         assertEquals("x", index.resolve("A|B"))
+    }
+
+    @Test
+    fun `aliases and bare content ids resolve with shared ambiguity and backlinks`() {
+        val targetId = "a".repeat(64)
+        val target = page(targetId, "Target", "", aliases = listOf("別名", "Unique"), createdAt = 10)
+        val other = page("other", "Other", "[[Unique]]", aliases = listOf("別名"), createdAt = 20)
+        val source = page(
+            "source",
+            "Source",
+            "[[別名]] [[id:$targetId]] [[$targetId]] [[Unique]] [[Shared]]",
+            createdAt = 30,
+        )
+        val third = page("third", "Third", "[[Shared]]", createdAt = 40)
+        val index = LinkIndex(listOf(source, target, other, third))
+
+        assertNull(index.resolve("別名"))
+        assertEquals(listOf(targetId, "other"), index.candidates("別名").map { it.id })
+        assertEquals(targetId, index.resolve("id:$targetId"))
+        assertEquals(targetId, index.resolve(targetId))
+        assertEquals(targetId, index.resolve("Unique"))
+        assertEquals(listOf("other", "source"), index.backlinks(targetId).map { it.id })
+        assertTrue(
+            index.related("source").any { it.page == "third" && it.via == "missing:Shared" },
+        )
+    }
+
+    @Test
+    fun `snippets attachments and settings do not resolve as normal page titles`() {
+        val snippet = page(
+            "s",
+            "Shared",
+            "[[Shared]]",
+            aliases = listOf("SnippetAlias"),
+            contentType = "snippet",
+        )
+        val attachment = page("att", "Image", "", contentType = "attachment")
+        val settings = page(
+            "settings",
+            "Settings",
+            "",
+            kinds = setOf("wiki", "folio-settings"),
+        )
+        val page = page("p", "Shared", "[[Image]] [[s]] [[id:att]]")
+        val index = LinkIndex(listOf(page, snippet, attachment, settings))
+
+        assertEquals("p", index.resolve("Shared"))
+        assertEquals(listOf("p"), index.pagesWithTitle("Shared").map { it.id })
+        assertNull(index.resolve("Image"))
+        assertNull(index.resolve("SnippetAlias"))
+        assertNull(index.resolve("Settings"))
+        assertTrue(index.candidates("Settings").isEmpty())
+        assertEquals("s", index.resolve("s"))
+        assertEquals("att", index.resolve("id:att"))
+        assertEquals("att", index.resolve("att"))
+    }
+
+    @Test
+    fun `same title candidates follow createdAt then content id`() {
+        val z = page("z", "Same", "", updated = 999, createdAt = 1)
+        val y = page("y", "Same", "", updated = 0, createdAt = 2)
+        val a = page("a", "Same", "", updated = 500, createdAt = 2)
+        val index = LinkIndex(listOf(z, y, a))
+
+        assertEquals(listOf("z", "a", "y"), index.pagesWithTitle("Same").map { it.id })
+        assertEquals(3, index.titleCount("Same"))
     }
 
     @Test

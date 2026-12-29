@@ -6,9 +6,11 @@ import org.junit.Test
 
 class PageTitleTest {
     @Test
-    fun `title matching is NFKC and case insensitive`() {
-        assertTrue(titlesMatch("Ｆｏｌｉｏ", "folio"))
-        assertTrue(titlesMatch("  Folio  ", "folio"))
+    fun `title matching is exact`() {
+        assertFalse(titlesMatch("Ｆｏｌｉｏ", "folio"))
+        assertFalse(titlesMatch("Folio", "folio"))
+        assertFalse(titlesMatch("  Folio  ", "Folio"))
+        assertTrue(titlesMatch("Folio", "Folio"))
         assertFalse(titlesMatch("Folio", "Folio 2"))
     }
 }

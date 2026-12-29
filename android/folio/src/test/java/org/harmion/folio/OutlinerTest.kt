@@ -131,4 +131,19 @@ class OutlinerTest {
         assertEquals(TextRange(8), toggled?.selection)
     }
 
+    @Test
+    fun `task toggle follows core rules for Japanese, protected blocks and UTF-16 offsets`() {
+        val text = "前書き🌱\n  - [ ] 買い物\n- plain\n```\n- [ ] fake\n```\n"
+        val lineStart = text.indexOf("  - [ ] 買い物")
+        val toggled = toggleTaskAt(text, lineStart + 2)!!
+        assertEquals(
+            "前書き🌱\n  - [x] 買い物\n- plain\n```\n- [ ] fake\n```\n",
+            toggled.text,
+        )
+        assertEquals(TextRange(lineStart + 8), toggled.selection)
+        assertEquals(toggled.text.length, toggleTaskText(text, lineStart + 2)!!.length)
+        assertNull(toggleTaskAt(text, text.indexOf("- plain")))
+        assertNull(toggleTaskText(text, text.indexOf("- [ ] fake")))
+    }
+
 }

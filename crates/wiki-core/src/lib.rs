@@ -712,16 +712,13 @@ pub struct TwoHopLink {
 
 #[derive(Debug, Clone, Default)]
 pub struct LinkIndex {
-    pub outgoing: std::collections::BTreeMap<String, Vec<String>>,
-    pub incoming: std::collections::BTreeMap<String, Vec<String>>,
+    graph: crate::link_graph::LinkGraph,
 }
 
 /// Normalize a stored link target for indexing: strip the canonical `id:`
 /// prefix and an optional `#fragment`, then trim. Titles and aliases pass through.
 pub fn normalize_target(target: &str) -> &str {
-    let target = target.trim();
-    let target = target.strip_prefix("id:").unwrap_or(target);
-    target.split('#').next().unwrap_or(target).trim()
+    crate::link_graph::link_target_base(target)
 }
 
 impl LinkIndex {
@@ -729,38 +726,30 @@ impl LinkIndex {
     where
         I: IntoIterator<Item = (String, String)>,
     {
-        let mut index = Self::default();
-        for (id, body) in documents {
-            let mut seen = std::collections::BTreeSet::new();
-            for link in parse_links(&body) {
-                if link.embed {
-                    continue;
-                }
-                let target = normalize_target(&link.target);
-                if target.is_empty() || !seen.insert(target.to_owned()) {
-                    continue;
-                }
-                index
-                    .outgoing
-                    .entry(id.clone())
-                    .or_default()
-                    .push(target.to_owned());
-                index
-                    .incoming
-                    .entry(target.to_owned())
-                    .or_default()
-                    .push(id.clone());
-            }
+        let documents: Vec<(String, String)> = documents.into_iter().collect();
+        let pages = documents
+            .iter()
+            .map(|(id, _)| crate::link_graph::PageRef {
+                id: id.clone(),
+                title: id.clone(),
+                updated_at: 0,
+                aliases: Vec::new(),
+                content_type: "page".to_owned(),
+                created_at: 0,
+            })
+            .collect();
+        let bodies: std::collections::BTreeMap<String, String> = documents.into_iter().collect();
+        Self {
+            graph: crate::link_graph::LinkGraph::new(pages, &bodies),
         }
-        index
     }
 
     pub fn backlinks(&self, id: &str) -> &[String] {
-        self.incoming.get(id).map(Vec::as_slice).unwrap_or(&[])
+        self.graph.backlinks(id)
     }
 
     pub fn outgoing_links(&self, id: &str) -> &[String] {
-        self.outgoing.get(id).map(Vec::as_slice).unwrap_or(&[])
+        self.graph.targets_of(id)
     }
 
     /// Undirected 2-hop nodes: follow `out ∪ in` from every direct neighbor
@@ -769,23 +758,23 @@ impl LinkIndex {
     /// so they can be either a `via` or a target. One entry per target, ordered
     /// deterministically by `via` then `target`.
     pub fn two_hop(&self, id: &str) -> Vec<TwoHopLink> {
-        crate::link_graph::undirected_two_hop(self, id)
-            .into_iter()
-            .map(|entry| TwoHopLink {
-                via: entry.via,
-                target: entry.page,
-            })
-            .collect()
+        self.graph.two_hop(id)
     }
 }
 
 impl crate::link_graph::TwoHopGraph for LinkIndex {
     fn outgoing_nodes(&self, node: &str) -> &[String] {
-        self.outgoing_links(node)
+        <crate::link_graph::LinkGraph as crate::link_graph::TwoHopGraph>::outgoing_nodes(
+            &self.graph,
+            node,
+        )
     }
 
     fn incoming_nodes(&self, node: &str) -> &[String] {
-        self.backlinks(node)
+        <crate::link_graph::LinkGraph as crate::link_graph::TwoHopGraph>::incoming_nodes(
+            &self.graph,
+            node,
+        )
     }
 }
 
@@ -872,8 +861,10 @@ mod link_tests {
 
     #[test]
     fn canonical_ids_and_fragments_are_normalized() {
-        let index =
-            LinkIndex::from_documents([("a".to_owned(), "[[id:b|B]] [[id:b#section]]".to_owned())]);
+        let index = LinkIndex::from_documents([
+            ("a".to_owned(), "[[id:b|B]] [[id:b#section]]".to_owned()),
+            ("b".to_owned(), String::new()),
+        ]);
         assert_eq!(index.backlinks("b"), ["a"]);
         assert_eq!(index.outgoing_links("a"), ["b"]);
         assert_eq!(normalize_target(" id:b#x "), "b");
@@ -881,7 +872,10 @@ mod link_tests {
 
     #[test]
     fn embeds_are_not_links() {
-        let index = LinkIndex::from_documents([("a".to_owned(), "[[b]] ![[b]] ![[c]]".to_owned())]);
+        let index = LinkIndex::from_documents([
+            ("a".to_owned(), "[[b]] ![[b]] ![[c]]".to_owned()),
+            ("b".to_owned(), String::new()),
+        ]);
         assert_eq!(index.outgoing_links("a"), ["b"]);
         assert_eq!(index.backlinks("b"), ["a"]);
         assert!(index.backlinks("c").is_empty());
@@ -901,12 +895,12 @@ mod link_tests {
             hops,
             vec![
                 TwoHopLink {
-                    via: "Ghost".to_owned(),
-                    target: "b".to_owned(),
+                    via: "c".to_owned(),
+                    target: "missing:Fresh".to_owned(),
                 },
                 TwoHopLink {
-                    via: "c".to_owned(),
-                    target: "Fresh".to_owned(),
+                    via: "missing:Ghost".to_owned(),
+                    target: "b".to_owned(),
                 },
             ],
             "undirected 2-hop keeps shared uncreated titles and missing targets"
@@ -929,7 +923,7 @@ mod link_tests {
             hops,
             vec![TwoHopLink {
                 via: "b".to_owned(),
-                target: "d".to_owned(),
+                target: "missing:d".to_owned(),
             }],
             "direct neighbors are excluded from undirected 2-hop results"
         );
@@ -947,6 +941,8 @@ mod link_tests {
             ("c2".to_owned(), "[[id:a]]".to_owned()),
             ("c4".to_owned(), "[[id:b]]".to_owned()),
             ("d".to_owned(), "[[id:p]]".to_owned()),
+            ("c1".to_owned(), String::new()),
+            ("c3".to_owned(), String::new()),
         ]);
         let hops = index.two_hop("p");
         assert_eq!(
@@ -989,14 +985,14 @@ mod link_tests {
         assert_eq!(
             index.two_hop("a"),
             vec![TwoHopLink {
-                via: "X".to_owned(),
+                via: "missing:X".to_owned(),
                 target: "b".to_owned(),
             }]
         );
         assert_eq!(
             index.two_hop("b"),
             vec![TwoHopLink {
-                via: "X".to_owned(),
+                via: "missing:X".to_owned(),
                 target: "a".to_owned(),
             }]
         );

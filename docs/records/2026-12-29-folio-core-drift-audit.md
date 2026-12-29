@@ -71,3 +71,42 @@ UI のレイアウト、リンクパネルの抜粋行数、表ツールバー�
 
 - [core-boundary.md](../apps/folio/core-boundary.md) — core と Kotlin の責務境界
 - [status.md](../apps/folio/status.md) — Folio の実装状況
+
+## 第 2 バッチ解消（D3 / D4 / D6 / D1 / D14 / D15 / D16 / D17）
+
+2026-12-29 に、上の棚卸しで残っていた未解消ドリフト 8 項目を第 2 バッチとして解消した。既存の記録はそのまま残し、ここに解消内容・根拠ファイル・検証結果を追記する。
+
+### 解消内容
+
+| ID | 解消内容 | 実装・根拠 |
+|---|---|---|
+| **D3** | `PageRef` に `aliases` を追加し、`LinkGraph` / `LinkResolver` が `wiki.aliases` と bare 64hex Content ID を解決するようにした。解決順は `id:` → bare 64hex → page の完全一致タイトル → page の完全一致別名で、曖昧なタイトル・別名は解決しない。FFI の `PageRef` と Android の `Page` が `wiki.aliases` を保持して `LinkGraphHandle` へ渡す。 | [link_graph.rs](../../crates/wiki-core/src/link_graph.rs)、[lib.rs](../../crates/wiki-core/src/lib.rs)、[folio-ffi/lib.rs](../../crates/folio-ffi/src/lib.rs)、[Page.kt](../../android/folio/src/main/java/org/harmion/folio/Page.kt)、[LinkIndexTest.kt](../../android/folio/src/test/java/org/harmion/folio/LinkIndexTest.kt)、[ffi_ops_tests.rs](../../crates/folio-ffi/src/ffi_ops_tests.rs)、[store/tests.rs](../../apps/wiki-server/src/store/tests.rs) |
+| **D4** | `PageRef` / `Page` に `content_type` を追加した。ページのタイトル・別名索引は `type=page` のみを含み、`snippet` / `attachment` は ID 参照でのみ解決する。Android の Home・一覧・補完候補・検索の作成行は page フィルタを通し、`folio-settings` も通常ページ一覧とタイトル解決から除く。server の `LinkResolver` / `LinkView` も core の絞り込みを使う。 | [link_graph.rs](../../crates/wiki-core/src/link_graph.rs)、[transclude.rs](../../apps/wiki-server/src/transclude.rs)、[Page.kt](../../android/folio/src/main/java/org/harmion/folio/Page.kt)、[FolioHomeScreens.kt](../../android/folio/src/main/java/org/harmion/folio/FolioHomeScreens.kt)、[Completion.kt](../../android/folio/src/main/java/org/harmion/folio/Completion.kt)、[Search.kt](../../android/folio/src/main/java/org/harmion/folio/Search.kt)、[PageTimeTest.kt](../../android/folio/src/test/java/org/harmion/folio/PageTimeTest.kt)、[LinkIndexTest.kt](../../android/folio/src/test/java/org/harmion/folio/LinkIndexTest.kt) |
+| **D6** | `PageRef` / `Page` に `created_at` を追加した（ノード応答のトップレベル `created_at` の文字列・数値と `wiki.created_at` のフォールバックを取り込む）。同名リンク候補は `wiki-core` の比較規則で `created_at` 昇順、同値・欠落は Content ID 昇順に並べる。FFI の `title_candidates` / `pages_with_title` と Android の `pagesWithTitle` / `candidates`、Desktop の同名ダイアログが同じ順序を使う。server の `Summary` にも `created_at` を載せた。 | [link_graph.rs](../../crates/wiki-core/src/link_graph.rs)、[folio-ffi/lib.rs](../../crates/folio-ffi/src/lib.rs)、[Page.kt](../../android/folio/src/main/java/org/harmion/folio/Page.kt)、[Links.kt](../../android/folio/src/main/java/org/harmion/folio/Links.kt)、[folio.rs](../../apps/wiki-gui/src/folio.rs)、[source.rs](../../apps/wiki-gui/src/source.rs)、[model.rs](../../apps/wiki-server/src/model.rs)、[LinkIndexTest.kt](../../android/folio/src/test/java/org/harmion/folio/LinkIndexTest.kt)、[LinkSelectionTest.kt](../../android/folio/src/test/java/org/harmion/folio/LinkSelectionTest.kt)、[model.rs tests](../../apps/wiki-server/src/model.rs) |
+| **D1** | `wiki-core` の `LinkIndex` を `LinkGraph` への委譲ラッパーにし、server の `LinkResolver` / `LinkView` も core の `LinkResolver` / `LinkGraph` へ委譲した。解決（タイトル・別名・`id:`・bare 64hex・曖昧性）、辺構築（`content_type` と埋め込み除外 D2）、無向 2-hop（`missing:` 保持 D5）は `wiki-core` の単一実装になった。server と core が同一入力で同じ直リンク・バックリンク・2-hop を返す回帰テストを追加した。 | [link_graph.rs](../../crates/wiki-core/src/link_graph.rs)、[lib.rs](../../crates/wiki-core/src/lib.rs)、[transclude.rs](../../apps/wiki-server/src/transclude.rs)、[store/tests.rs](../../apps/wiki-server/src/store/tests.rs)、[LinkIndexTest.kt](../../android/folio/src/test/java/org/harmion/folio/LinkIndexTest.kt) |
+| **D14** | Android `Page.kt` の NFKC + lowercase のタイトル一致を廃止し、`titlesMatch` を exact の完全一致にした。検索画面の作成行判定、既存検索結果の判定、リンクの診断表示も exact 基準に揃えた。本文・タイトル検索の正規化・部分一致・ランキング（`wiki-core::search`）は変更していない。 | [Page.kt](../../android/folio/src/main/java/org/harmion/folio/Page.kt)、[Search.kt](../../android/folio/src/main/java/org/harmion/folio/Search.kt)、[FolioNavigation.kt](../../android/folio/src/main/java/org/harmion/folio/FolioNavigation.kt)、[LinkTrace.kt](../../android/folio/src/main/java/org/harmion/folio/LinkTrace.kt)、[PageTitleTest.kt](../../android/folio/src/test/java/org/harmion/folio/PageTitleTest.kt)、[SearchTest.kt](../../android/folio/src/test/java/org/harmion/folio/SearchTest.kt) |
+| **D15** | `table_edit` の構造編集（行・列の追加／削除、セル更新）を `folio-ffi` に `edit_table` / `insert_table_row` / `delete_table_row` / `insert_table_column` / `delete_table_column` / `update_table_cell` として公開した。Android `TableEdit.kt` の行列の独自実装を削除し、エディタのツールバー操作を FFI 経由の正規形編集へ置き換えた。日本語セルを含む FFI と Android の回帰テストを追加した。 | [folio-ffi/lib.rs](../../crates/folio-ffi/src/lib.rs)、[TableEdit.kt](../../android/folio/src/main/java/org/harmion/folio/TableEdit.kt)、[FolioEditorScreen.kt](../../android/folio/src/main/java/org/harmion/folio/FolioEditorScreen.kt)、[ffi_ops_tests.rs](../../crates/folio-ffi/src/ffi_ops_tests.rs)、[TableEditTest.kt](../../android/folio/src/test/java/org/harmion/folio/TableEditTest.kt) |
+| **D16** | `list_controls` の `task_item_at` / `toggle_task_at` / `toggle_task` を UTF-16 オフセット変換込みで `folio-ffi` に公開した。Android `Outliner.kt` の正規表現による独自タスク切替を削除し、`toggleTaskText` / `toggleTaskAt` を FFI ラッパーにした。コード・表・埋め込み内の保護、日本語行、インデント、非タスク行、選択範囲維持の回帰テストを追加した。 | [folio-ffi/lib.rs](../../crates/folio-ffi/src/lib.rs)、[Outliner.kt](../../android/folio/src/main/java/org/harmion/folio/Outliner.kt)、[EditorTextRun.kt](../../android/folio/src/main/java/org/harmion/folio/EditorTextRun.kt)、[ffi_ops_tests.rs](../../crates/folio-ffi/src/ffi_ops_tests.rs)、[OutlinerTest.kt](../../android/folio/src/test/java/org/harmion/folio/OutlinerTest.kt)、[ListControlsTest.kt](../../android/folio/src/test/java/org/harmion/folio/ListControlsTest.kt) |
+| **D17** | `apps/wiki-gui` に直書きされていた `namespace == "user"` のプロパティ可視性判定をすべて `wiki_core::is_visible_property` 呼び出しへ置き換えた。UI レイアウトと見た目は変更していない。`apps/wiki-gui` に直書き判定が残っていないことを確認し、関連テストを通した。 | [folio.rs](../../apps/wiki-gui/src/folio.rs) |
+
+### 検証（第 2 バッチ）
+
+- `nix develop --command cargo nextest run -p harmion-wiki-core -p harmion-folio-ffi -p harmion-wiki-server -p harmion-wiki-gui`
+  - 1082 passed / 0 failed / 1 skipped（4 crates 合計、6 binaries）
+- `nix develop --command cargo clippy -p harmion-wiki-core -p harmion-folio-ffi -p harmion-wiki-server -p harmion-wiki-gui --all-targets -- -D warnings`
+  - 成功
+- `nix develop --command cargo fmt --all -- --check`
+  - 成功
+- `nix develop .#android --command gradle -p android :folio:testDebugUnitTest`
+  - 348 tests / 0 failures / 0 errors / 0 skipped
+- `perl scripts/check-doc-links.pl`
+  - 成功
+
+### 残件（第 2 バッチ後）
+
+未解消ドリフト（中核・二重実装・整理）は 0 件。以下は意味論のずれではなく補記として残る事項である。
+
+- **D9 の深夜切替タイマー**: Android の `dailyToday` は再コンポジション時・操作時に計算する。Desktop のように開始時刻ちょうどに画面の今日表示を更新するタイマーは未実装。
+- **D8 の失敗詳細 UI**: リンク一括更新の失敗は既存の `saveFailed` とログに集約している。専用の「N ページを更新できませんでした」表示はない。
+- **D18 の明示 `close()`**: `LinkGraphHandle` は UniFFI の Cleaner に解放を任せている。多数の索引を短時間に作る経路でメモリ滞留が問題になる場合は、Kotlin 側の明示 `close()` 運用を検討する。
+- **未検証の結合環境**: instrumentation test と実ノード接続下での D8 競合・D9 設定 Content 同期・D12 大量 collection 表示は引き続き未検証。

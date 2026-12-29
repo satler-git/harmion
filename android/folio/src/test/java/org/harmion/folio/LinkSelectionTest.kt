@@ -47,6 +47,34 @@ class LinkSelectionTest {
     }
 
     @Test
+    fun `an ambiguous alias is not creatable and keeps D-58 candidate order`() {
+        val root = page("root", "Root", "[[共有別名]]")
+        val first = Page(
+            id = "b",
+            title = "First",
+            body = "",
+            kinds = setOf("wiki"),
+            updatedAt = 999,
+            aliases = listOf("共有別名"),
+            createdAt = 10,
+        )
+        val second = Page(
+            id = "a",
+            title = "Second",
+            body = "",
+            kinds = setOf("wiki"),
+            updatedAt = 0,
+            aliases = listOf("共有別名"),
+            createdAt = 10,
+        )
+        val index = LinkIndex(listOf(root, first, second))
+        val target = buildLinkList(root, index).direct.single()
+        assertTrue(target.ambiguous)
+        assertTrue(!target.creatable)
+        assertEquals(listOf("a", "b"), target.candidates.map { it.id })
+    }
+
+    @Test
     fun `a resolved backlink is marked only when it is not an outgoing link`() {
         val a = page("a", "A", "[[id:b]]")
         val b = page("b", "B", "[[id:a]] [[id:c]]")

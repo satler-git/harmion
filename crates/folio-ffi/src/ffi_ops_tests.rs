@@ -26,17 +26,176 @@ fn link_graph_resolves_and_frees() {
                 id: "a".into(),
                 title: "A".into(),
                 updated_at: 0,
+                aliases: vec![],
+                content_type: "page".into(),
+                created_at: 0,
             },
             PageRef {
                 id: "b".into(),
                 title: "B".into(),
                 updated_at: 0,
+                aliases: vec![],
+                content_type: "page".into(),
+                created_at: 0,
             },
         ],
         HashMap::from([("a".to_owned(), "[[B]]".to_owned())]),
     );
     assert_eq!(graph.resolve("B".to_owned()).as_deref(), Some("b"));
     assert_eq!(graph.backlinks("b".to_owned()), vec!["a"]);
+}
+
+#[test]
+fn link_graph_shares_alias_bare_id_and_missing_rules() {
+    let target = "a".repeat(64);
+    let pages = vec![
+        PageRef {
+            id: target.clone(),
+            title: "Target".into(),
+            updated_at: 0,
+            aliases: vec!["別名".into(), "Unique".into()],
+            content_type: "page".into(),
+            created_at: 10,
+        },
+        PageRef {
+            id: "other".into(),
+            title: "Other".into(),
+            updated_at: 0,
+            aliases: vec!["別名".into()],
+            content_type: "page".into(),
+            created_at: 20,
+        },
+        PageRef {
+            id: "source".into(),
+            title: "Source".into(),
+            updated_at: 0,
+            aliases: vec![],
+            content_type: "page".into(),
+            created_at: 30,
+        },
+        PageRef {
+            id: "third".into(),
+            title: "Third".into(),
+            updated_at: 0,
+            aliases: vec![],
+            content_type: "page".into(),
+            created_at: 40,
+        },
+    ];
+    let bodies = HashMap::from([
+        (
+            "source".to_owned(),
+            format!("[[別名]] [[id:{target}]] [[{target}]] [[Unique]] [[Shared]]"),
+        ),
+        ("other".to_owned(), "[[Unique]]".to_owned()),
+        ("third".to_owned(), "[[Shared]]".to_owned()),
+    ]);
+    let graph = LinkGraphHandle::new(pages, bodies);
+    assert_eq!(graph.resolve("別名".into()), None);
+    assert_eq!(
+        graph.candidates("別名".into()),
+        vec!["a".repeat(64), "other".into()]
+    );
+    assert_eq!(graph.resolve(format!("id:{target}")), Some(target.clone()));
+    assert_eq!(graph.resolve(target.clone()), Some(target.clone()));
+    assert_eq!(graph.resolve("Unique".into()), Some(target.clone()));
+    assert_eq!(
+        graph.resolve_node("Shared".into()),
+        Some("missing:Shared".to_owned())
+    );
+    assert_eq!(graph.backlinks(target.clone()), vec!["other", "source"]);
+    assert_eq!(graph.resolve("unknown".into()), None);
+    let related = graph.related("source".into(), 10);
+    assert!(
+        related
+            .iter()
+            .any(|entry| entry.page == "third" && entry.via == "missing:Shared"),
+        "{related:?}"
+    );
+}
+
+#[test]
+fn link_graph_title_and_alias_indexes_exclude_non_pages() {
+    let pages = vec![
+        PageRef {
+            id: "p".into(),
+            title: "Shared".into(),
+            updated_at: 0,
+            aliases: vec![],
+            content_type: "page".into(),
+            created_at: 0,
+        },
+        PageRef {
+            id: "s".into(),
+            title: "Shared".into(),
+            updated_at: 0,
+            aliases: vec!["SnippetAlias".into()],
+            content_type: "snippet".into(),
+            created_at: 0,
+        },
+        PageRef {
+            id: "att".into(),
+            title: "Image".into(),
+            updated_at: 0,
+            aliases: vec![],
+            content_type: "attachment".into(),
+            created_at: 0,
+        },
+    ];
+    let graph = LinkGraphHandle::new(
+        pages,
+        HashMap::from([(
+            "source".to_owned(),
+            "[[Shared]] [[Image]] [[s]] [[id:att]] [[SnippetAlias]]".to_owned(),
+        )]),
+    );
+    assert_eq!(graph.resolve("Shared".into()), Some("p".to_owned()));
+    assert_eq!(graph.title_candidates("Shared".into()), vec!["p"]);
+    assert_eq!(graph.resolve("Image".into()), None);
+    assert_eq!(graph.resolve("SnippetAlias".into()), None);
+    assert_eq!(
+        graph.resolve_node("Image".into()),
+        Some("missing:Image".into())
+    );
+    assert_eq!(graph.resolve("s".into()), Some("s".to_owned()));
+    assert_eq!(graph.resolve("id:att".into()), Some("att".to_owned()));
+    assert_eq!(graph.resolve("att".into()), Some("att".to_owned()));
+}
+
+#[test]
+fn link_graph_orders_same_title_candidates_by_created_at_then_id() {
+    let pages = vec![
+        PageRef {
+            id: "z".into(),
+            title: "Same".into(),
+            updated_at: 999,
+            aliases: vec![],
+            content_type: "page".into(),
+            created_at: 1,
+        },
+        PageRef {
+            id: "y".into(),
+            title: "Same".into(),
+            updated_at: 0,
+            aliases: vec![],
+            content_type: "page".into(),
+            created_at: 2,
+        },
+        PageRef {
+            id: "a".into(),
+            title: "Same".into(),
+            updated_at: 500,
+            aliases: vec![],
+            content_type: "page".into(),
+            created_at: 2,
+        },
+    ];
+    let graph = LinkGraphHandle::new(pages, HashMap::new());
+    assert_eq!(
+        graph.title_candidates("Same".into()),
+        vec!["z", "a", "y"],
+        "oldest creation first even when the update times are reversed, then Content ID"
+    );
 }
 
 /// UniFFI objects own their graph until the last reference is dropped. Creating
@@ -52,6 +211,9 @@ fn many_live_link_graphs_stay_usable() {
                 id: id.clone(),
                 title: title.clone(),
                 updated_at: 0,
+                aliases: vec![],
+                content_type: "page".into(),
+                created_at: 0,
             }],
             HashMap::from([(id.clone(), String::new())]),
         );
@@ -284,4 +446,118 @@ fn highlight_ranges_are_utf16_and_land_on_characters() {
         search_highlight("ＡＢＣ".to_owned(), "abc".to_owned()),
         vec![HighlightRange { start: 0, end: 3 }]
     );
+}
+
+#[test]
+fn table_structure_edits_round_trip_through_ffi_with_japanese_cells() {
+    let table = "| 項目 | 値 |\n| --- | --- |\n| りんご | 100 |\n";
+    let inserted = insert_table_row(
+        table.into(),
+        TableCellPos { row: 1, col: 1 },
+        RowPosition::Below,
+    )
+    .unwrap();
+    assert_eq!(inserted.focus, TableCellPos { row: 2, col: 1 });
+    assert!(inserted.text.contains("| りんご | 100 |\n|  |  |"));
+    let deleted = delete_table_row(inserted.text, TableCellPos { row: 2, col: 1 }).unwrap();
+    assert_eq!(deleted.text, table);
+    assert_eq!(deleted.focus, TableCellPos { row: 1, col: 1 });
+
+    let added = insert_table_column(
+        table.into(),
+        TableCellPos { row: 1, col: 1 },
+        ColumnPosition::Right,
+    )
+    .unwrap();
+    assert_eq!(added.focus, TableCellPos { row: 1, col: 2 });
+    assert!(added.text.contains("| 項目 | 値 |  |"));
+    let removed = delete_table_column(added.text, TableCellPos { row: 1, col: 2 }).unwrap();
+    assert_eq!(removed.text, table);
+
+    let updated = update_table_cell(
+        table.into(),
+        TableCellPos { row: 1, col: 0 },
+        "赤|青".into(),
+    )
+    .unwrap();
+    assert!(updated.text.contains("| 赤\\|青 | 100 |"));
+    let via_operation = edit_table(
+        table.into(),
+        TableCellPos { row: 1, col: 1 },
+        TableOperation::SetCell {
+            text: "みかん".into(),
+        },
+    )
+    .unwrap();
+    assert!(via_operation.text.contains("| りんご | みかん |"));
+
+    assert!(
+        edit_table(
+            table.into(),
+            TableCellPos { row: 0, col: 0 },
+            TableOperation::InsertRowAbove,
+        )
+        .is_none()
+    );
+    assert!(
+        insert_table_row(
+            "| a |\n| --- |\n| 1 |".into(),
+            TableCellPos { row: 0, col: 0 },
+            RowPosition::Above,
+        )
+        .is_none()
+    );
+    assert!(
+        delete_table_column(
+            "| a |\n| --- |\n| 1 |".into(),
+            TableCellPos { row: 1, col: 0 },
+        )
+        .is_none()
+    );
+    assert!(
+        edit_table(
+            table.into(),
+            TableCellPos { row: -1, col: 0 },
+            TableOperation::DeleteRow,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn task_toggle_uses_utf16_offsets_and_shared_protected_blocks() {
+    let text = "説明\n  - [ ] 買い物 🛒\n- plain\n```\n- [ ] fake\n```\n";
+    let line_start = "説明\n".encode_utf16().count() as i32;
+    let task = task_item_at(text.to_owned(), line_start).unwrap();
+    assert_eq!(task.indent, 2);
+    assert_eq!(task.start, line_start);
+    assert_eq!(task.marker_start, line_start + 2);
+    assert_eq!(task.checkbox_start, line_start + 5);
+    assert_eq!(task.marker_end, line_start + 8);
+    assert!(!task.checked);
+
+    let toggle = toggle_task_at(text.to_owned(), line_start).unwrap();
+    assert_eq!(toggle.start, line_start + 5);
+    assert_eq!(toggle.end, line_start + 6);
+    assert!(toggle.checked);
+
+    let edit = toggle_task(text.to_owned(), line_start).unwrap();
+    assert!(edit.text.starts_with("説明\n  - [x] 買い物 🛒\n"));
+    assert_eq!(edit.start, line_start + 8);
+    assert_eq!(edit.end, edit.start);
+
+    let plain = text.find("- plain").unwrap();
+    let plain_offset = text[..plain].encode_utf16().count() as i32;
+    assert!(task_item_at(text.to_owned(), plain_offset).is_none());
+    assert!(toggle_task(text.to_owned(), plain_offset).is_none());
+    let fake = text.find("- [ ] fake").unwrap();
+    let fake_offset = text[..fake].encode_utf16().count() as i32;
+    assert!(task_item_at(text.to_owned(), fake_offset).is_none());
+    assert!(toggle_task_at(text.to_owned(), fake_offset).is_none());
+
+    let emoji = "🛒\n  - [ ] 日本語\n";
+    let offset = "🛒\n".encode_utf16().count() as i32;
+    let toggled = toggle_task(emoji.to_owned(), offset).unwrap();
+    assert_eq!(toggled.text, "🛒\n  - [x] 日本語\n");
+    assert_eq!(toggled.start, offset + 8);
 }

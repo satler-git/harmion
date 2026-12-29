@@ -629,10 +629,66 @@ pub fn line_index_of(text: String, offset: i32) -> i32 {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct TaskItem {
+    pub start: i32,
+    pub end: i32,
+    pub indent: i32,
+    pub marker_start: i32,
+    pub marker_end: i32,
+    pub checkbox_start: i32,
+    pub checked: bool,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct TaskToggle {
+    pub start: i32,
+    pub end: i32,
+    pub checked: bool,
+}
+
+/// The task item on the line containing UTF-16 `offset`.
+#[uniffi::export]
+pub fn task_item_at(text: String, offset: i32) -> Option<TaskItem> {
+    let offsets = Utf16Offsets::new(&text);
+    core::task_item_at(&text, offsets.byte_at(offset)).map(|task| TaskItem {
+        start: offsets.at(task.start),
+        end: offsets.at(task.end),
+        indent: task.indent as i32,
+        marker_start: offsets.at(task.marker_start),
+        marker_end: offsets.at(task.marker_end),
+        checkbox_start: offsets.at(task.checkbox_start),
+        checked: task.checked,
+    })
+}
+
+/// The checkbox range and next state for the task at UTF-16 `offset`.
+#[uniffi::export]
+pub fn toggle_task_at(text: String, offset: i32) -> Option<TaskToggle> {
+    let offsets = Utf16Offsets::new(&text);
+    core::toggle_task_at(&text, offsets.byte_at(offset)).map(|toggle| TaskToggle {
+        start: offsets.at(toggle.start),
+        end: offsets.at(toggle.end),
+        checked: toggle.checked,
+    })
+}
+
+/// Toggle the task at UTF-16 `offset` and return the new text and caret.
+#[uniffi::export]
+pub fn toggle_task(text: String, offset: i32) -> Option<EditorEdit> {
+    let offsets = Utf16Offsets::new(&text);
+    core::toggle_task(&text, offsets.byte_at(offset)).map(edit_json)
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct PageRef {
     pub id: String,
     pub title: String,
     pub updated_at: i64,
+    pub aliases: Vec<String>,
+    /// `wiki.type`: `page`, `snippet`, `attachment`, ...
+    pub content_type: String,
+    /// Creation time in Unix epoch microseconds; zero when unavailable.
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -657,6 +713,9 @@ impl LinkGraphHandle {
                 id: page.id,
                 title: page.title,
                 updated_at: page.updated_at,
+                aliases: page.aliases,
+                content_type: page.content_type,
+                created_at: page.created_at,
             })
             .collect();
         let bodies = bodies.into_iter().collect();
@@ -669,8 +728,27 @@ impl LinkGraphHandle {
         self.graph.resolve(&authored)
     }
 
+    pub fn resolve_node(&self, authored: String) -> Option<String> {
+        self.graph.resolve_node(&authored)
+    }
+
     pub fn title_count(&self, title: String) -> i32 {
         self.graph.title_count(&title) as i32
+    }
+
+    /// Ordinary pages carrying exactly `title`, oldest creation first then
+    /// Content ID (D-58).
+    pub fn title_candidates(&self, title: String) -> Vec<String> {
+        self.graph.title_candidates(&title)
+    }
+
+    pub fn pages_with_title(&self, title: String) -> Vec<String> {
+        self.graph.title_candidates(&title)
+    }
+
+    /// Matching pages for an authored target in D-58 order.
+    pub fn candidates(&self, authored: String) -> Vec<String> {
+        self.graph.candidates(&authored)
     }
 
     pub fn links_of(&self, id: String) -> Vec<String> {
@@ -678,7 +756,7 @@ impl LinkGraphHandle {
     }
 
     pub fn backlinks(&self, id: String) -> Vec<String> {
-        self.graph.backlinks(&id)
+        self.graph.backlinks(&id).to_vec()
     }
 
     pub fn related(&self, id: String, limit: i32) -> Vec<Related> {
@@ -877,6 +955,129 @@ pub fn search_highlight(text: String, query: String) -> Vec<HighlightRange> {
 pub struct TableCellSpan {
     pub start: i32,
     pub end: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct TableCellPos {
+    pub row: i32,
+    pub col: i32,
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum TableOperation {
+    InsertRowAbove,
+    InsertRowBelow,
+    DeleteRow,
+    InsertColumnLeft,
+    InsertColumnRight,
+    DeleteColumn,
+    SetCell { text: String },
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum RowPosition {
+    Above,
+    Below,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum ColumnPosition {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TableEditResult {
+    pub text: String,
+    pub focus: TableCellPos,
+}
+
+fn table_cell_pos(cell: TableCellPos) -> Option<core::TableCellPos> {
+    (cell.row >= 0 && cell.col >= 0).then_some(core::TableCellPos {
+        row: cell.row as usize,
+        col: cell.col as usize,
+    })
+}
+
+fn table_edit_result(result: core::TableEditResult) -> TableEditResult {
+    TableEditResult {
+        text: result.text,
+        focus: TableCellPos {
+            row: result.focus.row as i32,
+            col: result.focus.col as i32,
+        },
+    }
+}
+
+/// Apply one structural table operation (rows, columns, or one cell) using
+/// the shared canonical rendering. Row 0 is the header and is protected.
+#[uniffi::export]
+pub fn edit_table(
+    block: String,
+    cell: TableCellPos,
+    operation: TableOperation,
+) -> Option<TableEditResult> {
+    let cell = table_cell_pos(cell)?;
+    let operation = match operation {
+        TableOperation::InsertRowAbove => core::TableOperation::InsertRowAbove,
+        TableOperation::InsertRowBelow => core::TableOperation::InsertRowBelow,
+        TableOperation::DeleteRow => core::TableOperation::DeleteRow,
+        TableOperation::InsertColumnLeft => core::TableOperation::InsertColumnLeft,
+        TableOperation::InsertColumnRight => core::TableOperation::InsertColumnRight,
+        TableOperation::DeleteColumn => core::TableOperation::DeleteColumn,
+        TableOperation::SetCell { text } => core::TableOperation::SetCell(text),
+    };
+    core::edit_table(&block, cell, &operation).map(table_edit_result)
+}
+
+#[uniffi::export]
+pub fn insert_table_row(
+    block: String,
+    cell: TableCellPos,
+    position: RowPosition,
+) -> Option<TableEditResult> {
+    let cell = table_cell_pos(cell)?;
+    let position = match position {
+        RowPosition::Above => core::RowPosition::Above,
+        RowPosition::Below => core::RowPosition::Below,
+    };
+    core::insert_table_row(&block, cell, position).map(table_edit_result)
+}
+
+#[uniffi::export]
+pub fn delete_table_row(block: String, cell: TableCellPos) -> Option<TableEditResult> {
+    let cell = table_cell_pos(cell)?;
+    core::delete_table_row(&block, cell).map(table_edit_result)
+}
+
+#[uniffi::export]
+pub fn insert_table_column(
+    block: String,
+    cell: TableCellPos,
+    position: ColumnPosition,
+) -> Option<TableEditResult> {
+    let cell = table_cell_pos(cell)?;
+    let position = match position {
+        ColumnPosition::Left => core::ColumnPosition::Left,
+        ColumnPosition::Right => core::ColumnPosition::Right,
+    };
+    core::insert_table_column(&block, cell, position).map(table_edit_result)
+}
+
+#[uniffi::export]
+pub fn delete_table_column(block: String, cell: TableCellPos) -> Option<TableEditResult> {
+    let cell = table_cell_pos(cell)?;
+    core::delete_table_column(&block, cell).map(table_edit_result)
+}
+
+#[uniffi::export]
+pub fn update_table_cell(
+    block: String,
+    cell: TableCellPos,
+    text: String,
+) -> Option<TableEditResult> {
+    let cell = table_cell_pos(cell)?;
+    core::update_table_cell(&block, cell, &text).map(table_edit_result)
 }
 
 #[uniffi::export]

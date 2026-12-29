@@ -20,7 +20,7 @@ fun searchHighlight(text: String, query: String): List<IntRange> =
 fun searchNeedsCreate(pages: List<Page>, query: String): Boolean {
     val trimmed = query.trim()
     if (trimmed.isEmpty()) return false
-    return pages.none { titlesMatch(it.title, trimmed) }
+    return pages.none { it.isNormalPage && titlesMatch(it.title, trimmed) }
 }
 
 fun normalizeSearch(text: String): String = coreNormalizeSearch(text)

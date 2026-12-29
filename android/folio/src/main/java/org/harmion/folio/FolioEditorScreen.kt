@@ -99,6 +99,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.harmion.sdk.NodeConflicts
 import org.harmion.folio.core.canonicalContentId
+import org.harmion.folio.core.TableCellPos
+import org.harmion.folio.core.TableEditResult
 
 internal data class TableCellFocus(val segmentIndex: Int, val row: Int, val column: Int)
 
@@ -277,6 +279,22 @@ internal fun EditorScreen(
         return table to body
     }
 
+    fun applyTableBody(updated: String) {
+        recordHistory(focusedSegment, coalesce = true)
+        val document = runCatching { FolioDocuments.parse(updated) }.getOrNull()
+        val newSegments =
+            document?.let { editorSegments(it, updated) }
+                ?: listOf(TextSegment(0, updated.length))
+        val reconciled = reconcileTexts(texts, newSegments, updated)
+        texts.clear()
+        texts.addAll(reconciled)
+        baseBody = updated
+        segments = newSegments
+        foldedSegments.clear()
+        tableError = false
+        onChange(updated)
+    }
+
     fun updateTable(segmentIndex: Int, cells: List<List<String>>, align: List<TableAlignment>) {
         val (table, body) = currentTable(segmentIndex) ?: run {
             tableError = true
@@ -294,19 +312,27 @@ internal fun EditorScreen(
                 tableError = true
                 return
             }
-        recordHistory(focusedSegment, coalesce = true)
-        val document = runCatching { FolioDocuments.parse(updated) }.getOrNull()
-        val newSegments =
-            document?.let { editorSegments(it, updated) }
-                ?: listOf(TextSegment(0, updated.length))
-        val reconciled = reconcileTexts(texts, newSegments, updated)
-        texts.clear()
-        texts.addAll(reconciled)
-        baseBody = updated
-        segments = newSegments
-        foldedSegments.clear()
-        tableError = false
-        onChange(updated)
+        applyTableBody(updated)
+    }
+
+    fun updateTableBlock(
+        segmentIndex: Int,
+        row: Int,
+        col: Int,
+        edit: (String, Int, Int) -> TableEditResult?,
+    ): TableCellPos? {
+        val (table, body) = currentTable(segmentIndex) ?: run {
+            tableError = true
+            return null
+        }
+        val block = body.substring(table.range.start, table.range.end)
+        val result = edit(block, row, col) ?: run {
+            tableError = true
+            return null
+        }
+        val updated = body.replaceRange(table.range.start, table.range.end, result.text)
+        applyTableBody(updated)
+        return result.focus
     }
 
     fun withTable(
@@ -436,7 +462,7 @@ internal fun EditorScreen(
     }
 
     fun showAmbiguousLink(title: String, source: EditorLinkSource?) {
-        val candidates = index.pagesWithTitle(title)
+        val candidates = index.candidates(title)
         if (candidates.size <= 1) return
         focusManager.clearFocus()
         keyboard?.hide()
@@ -1258,31 +1284,54 @@ internal fun EditorScreen(
                             TableToolbar(
                                 enabled = !finishing && !externalChange,
                                 alignment = table.align.getOrNull(cell.column) ?: TableAlignment.NONE,
-                                canDeleteRow = table.rows.size > 1,
+                                canDeleteRow = cell.row > 0 && table.rows.size > 1,
                                 canDeleteColumn = columns > 1,
                                 onAddRow = {
                                     withTable(cell.segmentIndex) { current, cells, align ->
-                                        updateTable(cell.segmentIndex, addRow(cells, tableColumns(current)), align)
+                                        updateTableBlock(
+                                            cell.segmentIndex,
+                                            cell.row,
+                                            cell.column,
+                                            ::insertTableRowBelow,
+                                        )?.let { focus ->
+                                            activeTableCell = cell.copy(row = focus.row, column = focus.col)
+                                        }
                                     }
                                 },
                                 onDeleteRow = {
                                     withTable(cell.segmentIndex) { _, cells, align ->
-                                        val next = deleteRow(cells)
-                                        updateTable(cell.segmentIndex, next, align)
-                                        if (cell.row >= next.size) activeTableCell = null
+                                        updateTableBlock(
+                                            cell.segmentIndex,
+                                            cell.row,
+                                            cell.column,
+                                            ::deleteTableRowAt,
+                                        )?.let { focus ->
+                                            activeTableCell = cell.copy(row = focus.row, column = focus.col)
+                                        }
                                     }
                                 },
                                 onAddColumn = {
                                     withTable(cell.segmentIndex) { _, cells, align ->
-                                        updateTable(cell.segmentIndex, addColumn(cells), align + TableAlignment.NONE)
+                                        updateTableBlock(
+                                            cell.segmentIndex,
+                                            cell.row,
+                                            cell.column,
+                                            ::insertTableColumnRight,
+                                        )?.let { focus ->
+                                            activeTableCell = cell.copy(row = focus.row, column = focus.col)
+                                        }
                                     }
                                 },
                                 onDeleteColumn = {
                                     withTable(cell.segmentIndex) { _, cells, align ->
-                                        val next = deleteColumn(cells)
-                                        val nextAlign = align.dropLast(1)
-                                        updateTable(cell.segmentIndex, next, nextAlign)
-                                        if (cell.column >= (next.firstOrNull()?.size ?: 1)) activeTableCell = null
+                                        updateTableBlock(
+                                            cell.segmentIndex,
+                                            cell.row,
+                                            cell.column,
+                                            ::deleteTableColumnAt,
+                                        )?.let { focus ->
+                                            activeTableCell = cell.copy(row = focus.row, column = focus.col)
+                                        }
                                     }
                                 },
                                 onAlign = { option ->

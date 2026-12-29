@@ -40,9 +40,9 @@ use crate::write::{
     WriteStatus,
 };
 use harmion_wiki_core::{
-    LinkCompletionCandidate, SearchOptions, daily_date_for_time, daily_start_hour,
-    find_matches as find_page_matches, replace_all as replace_page_all,
-    replacement_for as replace_page_match,
+    LinkCompletionCandidate, LinkResolver, PageRef, SearchOptions, compare_same_title_candidates,
+    daily_date_for_time, daily_start_hour, find_matches as find_page_matches, is_visible_property,
+    replace_all as replace_page_all, replacement_for as replace_page_match,
 };
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1473,7 +1473,7 @@ impl FolioState {
         let titles = title_set(
             summaries
                 .iter()
-                .filter(|summary| summary.is_page())
+                .filter(|summary| is_normal_page(summary))
                 .flat_map(|summary| {
                     std::iter::once(summary.title.clone()).chain(summary.aliases.iter().cloned())
                 }),
@@ -5599,22 +5599,43 @@ impl FolioState {
             }
             return;
         }
-        // A heading fragment is not part of the page title.
         let title = target.split('#').next().unwrap_or(target).trim();
         if title.is_empty() {
             return;
         }
-        let mut candidates: Vec<Summary> = self
-            .summaries
-            .get_untracked()
+        let summaries = self.summaries.get_untracked();
+        let resolver = LinkResolver::new(summaries.iter().map(|summary| PageRef {
+            id: summary.id.clone(),
+            title: summary.title.clone(),
+            updated_at: summary.updated_at,
+            aliases: summary.aliases.clone(),
+            content_type: if summary.kinds.iter().any(|kind| kind == "folio-settings") {
+                "folio-settings".to_owned()
+            } else {
+                summary.content_type.clone()
+            },
+            created_at: summary.created_at,
+        }));
+        if let Some(id) = resolver.resolve(target)
+            && let Some(summary) = summaries.iter().find(|summary| summary.id == id)
+        {
+            self.open_with_gesture_fragment(
+                &summary.id,
+                &summary.title,
+                &summary.content_type,
+                gesture,
+                fragment,
+            );
+            return;
+        }
+        // A missing bare Content ID is not a creatable page title.
+        if target.len() == 64 && target.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return;
+        }
+        let mut candidates: Vec<Summary> = resolver
+            .candidates(target)
             .into_iter()
-            .filter(|summary| {
-                // Only pages: a snippet that shares a title must not be
-                // opened (or created) by a body link.
-                summary.content_type == "page"
-                    && (summary.title == title
-                        || summary.aliases.iter().any(|alias| alias == title))
-            })
+            .filter_map(|id| summaries.iter().find(|summary| summary.id == id).cloned())
             .collect();
         match candidates.len() {
             0 => {
@@ -5632,7 +5653,14 @@ impl FolioState {
             }
             _ => {
                 // D-58: created-oldest first, ContentId ascending on a tie.
-                candidates.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+                candidates.sort_by(|left, right| {
+                    compare_same_title_candidates(
+                        left.created_at,
+                        &left.id,
+                        right.created_at,
+                        &right.id,
+                    )
+                });
                 self.chooser_selected.set(0);
                 self.chooser_always.set(false);
                 self.chooser.set(Some(TitleChooser {
@@ -6109,16 +6137,17 @@ impl FolioState {
         ensure_settings_schema(&mut attributes);
         let value = value.map(str::trim).filter(|value| !value.is_empty());
         if let Some(value) = value {
-            if let Some(attribute) = attributes
-                .iter_mut()
-                .find(|attribute| attribute.namespace == "user" && attribute.key == key)
-            {
+            if let Some(attribute) = attributes.iter_mut().find(|attribute| {
+                is_visible_property(&attribute.namespace, &attribute.key) && attribute.key == key
+            }) {
                 attribute.value = serde_json::Value::String(value.to_owned());
             } else {
                 attributes.push(attribute_string_value("user", key, value));
             }
         } else {
-            attributes.retain(|attribute| !(attribute.namespace == "user" && attribute.key == key));
+            attributes.retain(|attribute| {
+                !(is_visible_property(&attribute.namespace, &attribute.key) && attribute.key == key)
+            });
         }
         if let Some(summary) = existing {
             if summary.attributes != attributes {
@@ -6146,15 +6175,17 @@ impl FolioState {
         // Contents too; otherwise the read merge would bring it back.
         if value.is_none() {
             for other in candidates.iter().skip(1) {
-                if !other
-                    .attributes
-                    .iter()
-                    .any(|attribute| attribute.namespace == "user" && attribute.key == key)
-                {
+                if !other.attributes.iter().any(|attribute| {
+                    is_visible_property(&attribute.namespace, &attribute.key)
+                        && attribute.key == key
+                }) {
                     continue;
                 }
                 let mut others = other.attributes.clone();
-                others.retain(|attribute| !(attribute.namespace == "user" && attribute.key == key));
+                others.retain(|attribute| {
+                    !(is_visible_property(&attribute.namespace, &attribute.key)
+                        && attribute.key == key)
+                });
                 self.save_page_attributes(&other.id, other.rev, &others)?;
             }
         }
@@ -7002,7 +7033,7 @@ impl FolioState {
             .summaries
             .get_untracked()
             .into_iter()
-            .filter(Summary::is_page)
+            .filter(is_normal_page)
             .collect();
         // Stable sort: pages without an entry (score 0) keep the server's
         // newest-first order (see `FrecencyEntry`).
@@ -7094,10 +7125,9 @@ impl FolioState {
         let id = self.active_id_untracked()?;
         let buffer = self.buffer(&id)?;
         let info = buffer.info.get_untracked();
-        let attribute = info
-            .attributes
-            .iter()
-            .find(|attribute| attribute.namespace == "user" && attribute.key == key)?;
+        let attribute = info.attributes.iter().find(|attribute| {
+            is_visible_property(&attribute.namespace, &attribute.key) && attribute.key == key
+        })?;
         Some((
             user_attribute_edit_value(&attribute.value),
             info_attribute_value(&attribute.value),
@@ -7123,11 +7153,9 @@ impl FolioState {
             return;
         };
         let info = buffer.info.get_untracked();
-        let Some(current) = info
-            .attributes
-            .iter()
-            .find(|attribute| attribute.namespace == "user" && attribute.key == key)
-        else {
+        let Some(current) = info.attributes.iter().find(|attribute| {
+            is_visible_property(&attribute.namespace, &attribute.key) && attribute.key == key
+        }) else {
             self.finish_property_edit(restore_overlay);
             return;
         };
@@ -7137,10 +7165,9 @@ impl FolioState {
             return;
         }
         let mut attributes = info.attributes.clone();
-        if let Some(attribute) = attributes
-            .iter_mut()
-            .find(|attribute| attribute.namespace == "user" && attribute.key == key)
-        {
+        if let Some(attribute) = attributes.iter_mut().find(|attribute| {
+            is_visible_property(&attribute.namespace, &attribute.key) && attribute.key == key
+        }) {
             attribute.value = serde_json::Value::String(draft);
         }
         let rev = buffer.rev.get();
@@ -7163,7 +7190,9 @@ impl FolioState {
         let info = buffer.info.get_untracked();
         let mut attributes = info.attributes.clone();
         let before = attributes.len();
-        attributes.retain(|attribute| !(attribute.namespace == "user" && attribute.key == key));
+        attributes.retain(|attribute| {
+            !(is_visible_property(&attribute.namespace, &attribute.key) && attribute.key == key)
+        });
         if attributes.len() == before {
             return;
         }
@@ -7194,10 +7223,9 @@ impl FolioState {
         };
         let info = buffer.info.get_untracked();
         let mut attributes = info.attributes.clone();
-        if let Some(attribute) = attributes
-            .iter_mut()
-            .find(|attribute| attribute.namespace == "user" && attribute.key == key)
-        {
+        if let Some(attribute) = attributes.iter_mut().find(|attribute| {
+            is_visible_property(&attribute.namespace, &attribute.key) && attribute.key == key
+        }) {
             attribute.value = serde_json::Value::String(value);
         } else {
             attributes.push(Attribute {
@@ -8394,7 +8422,7 @@ impl FolioState {
         titles.extend(
             summaries
                 .iter()
-                .filter(|summary| summary.is_page())
+                .filter(|summary| is_normal_page(summary))
                 .flat_map(|summary| {
                     std::iter::once(summary.title.clone()).chain(summary.aliases.iter().cloned())
                 }),
@@ -11283,12 +11311,16 @@ fn home_sort_button(
 /// omits `updated_at` leaves every value at zero, so the list order remains
 /// the fallback); linked sorts by total link count; orphan keeps only pages
 /// with no backlinks.
+fn is_normal_page(summary: &Summary) -> bool {
+    summary.is_page() && !summary.kinds.iter().any(|kind| kind == "folio-settings")
+}
+
 fn home_pages(state: &FolioState) -> Vec<Summary> {
     let mut pages: Vec<Summary> = state
         .summaries
         .get()
         .into_iter()
-        .filter(|summary| summary.is_page())
+        .filter(is_normal_page)
         .collect();
     match state.home_sort.get() {
         HomeSort::Updated => pages.sort_by_key(|page| std::cmp::Reverse(page.updated_at)),
@@ -13706,7 +13738,7 @@ fn info_view(state: &FolioState) -> View {
         let attributes: Vec<Attribute> = info
             .attributes
             .iter()
-            .filter(|attribute| attribute.namespace == "user")
+            .filter(|attribute| is_visible_property(&attribute.namespace, &attribute.key))
             .cloned()
             .collect();
         let mut list = div().w_full().flex().flex_col().gap(2.0_f32);
@@ -15581,6 +15613,7 @@ mod tests {
                     .collect(),
                 rev: 1,
                 created: String::new(),
+                created_at: 0,
                 updated_at: 0,
                 updated_label: String::new(),
                 edit_token: String::new(),
@@ -15650,6 +15683,7 @@ mod tests {
                     attributes: Vec::new(),
                     rev: 1,
                     created: String::new(),
+                    created_at: 0,
                     updated_at: 0,
                     updated_label: String::new(),
                     edit_token: format!("{id}:t1"),
@@ -15859,6 +15893,7 @@ mod tests {
                 ],
                 rev: 1,
                 created: String::new(),
+                created_at: 0,
                 updated_at: 0,
                 updated_label: String::new(),
                 edit_token: String::new(),
@@ -16298,6 +16333,7 @@ mod tests {
                 attributes: attributes.to_vec(),
                 rev: 1,
                 created: String::new(),
+                created_at: 0,
                 updated_at: 0,
                 updated_label: String::new(),
                 edit_token: String::new(),
@@ -21998,12 +22034,11 @@ mod tests {
             ("c", "Dup", "gamma body"),
         ]);
         for summary in source.summaries.borrow_mut().iter_mut() {
-            summary.created = match summary.id.as_str() {
-                "b" => "2026-01-01",
-                "a" | "c" => "2026-01-02",
-                _ => "",
-            }
-            .to_owned();
+            summary.created_at = match summary.id.as_str() {
+                "b" => 1,
+                "a" | "c" => 2,
+                _ => 0,
+            };
         }
         let state = FolioState::new(source, true);
         let mut ui = mount(state.clone());
@@ -33481,7 +33516,7 @@ mod tests {
             .expect("created workspace");
         assert!(
             workspace.info.attributes.iter().any(|attribute| {
-                attribute.namespace == "user"
+                is_visible_property(&attribute.namespace, &attribute.key)
                     && attribute.key == "status"
                     && attribute.value == serde_json::json!("active")
             }),
@@ -36170,7 +36205,7 @@ mod tests {
             .clone();
         assert_eq!(created.body, "# 無題のページ\n\nnew body\n");
         assert!(created.attributes.iter().any(|attribute| {
-            attribute.namespace == "user"
+            is_visible_property(&attribute.namespace, &attribute.key)
                 && attribute.key == "status"
                 && attribute.value == json!("draft")
         }));
@@ -36194,7 +36229,7 @@ mod tests {
                 && attribute.value == json!("tpl-daily")
         }));
         assert!(daily.attributes.iter().any(|attribute| {
-            attribute.namespace == "user"
+            is_visible_property(&attribute.namespace, &attribute.key)
                 && attribute.key == "status"
                 && attribute.value == json!("active")
         }));
@@ -36636,7 +36671,7 @@ mod tests {
                 .attributes
                 .iter()
                 .any(|attribute| {
-                    attribute.namespace == "user"
+                    is_visible_property(&attribute.namespace, &attribute.key)
                         && attribute.key == "status"
                         && attribute.value == json!("完了")
                 })

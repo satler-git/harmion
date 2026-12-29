@@ -65,7 +65,7 @@ internal fun buildLinkList(page: Page, index: LinkIndex): LinkList {
                     target = link.target,
                     creatable = link.creatable,
                     ambiguous = link.ambiguous,
-                    candidates = if (link.ambiguous) index.pagesWithTitle(link.label) else emptyList(),
+                    candidates = if (link.ambiguous) index.candidates(link.target) else emptyList(),
                 )
             },
         )

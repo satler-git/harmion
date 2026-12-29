@@ -1586,6 +1586,9 @@ fn workspace_two_hop_matches_wiki_core_link_graph_on_the_same_fixture() {
             id: content.id.clone(),
             title: content.title.clone(),
             updated_at: content.updated_at,
+            aliases: content.aliases.clone(),
+            content_type: content.content_type.clone(),
+            created_at: content.created_at,
         })
         .collect();
     let bodies: BTreeMap<String, String> = contents
@@ -1615,6 +1618,121 @@ fn workspace_two_hop_matches_wiki_core_link_graph_on_the_same_fixture() {
             content.id
         );
     }
+}
+
+#[test]
+fn workspace_links_match_wiki_core_for_aliases_bare_ids_content_types_and_missing() {
+    let target_id = "a".repeat(64);
+    let mut target = Content::fixture(&target_id, "page", "Target", "target\n".to_owned());
+    target.aliases = vec!["別名".to_owned(), "Unique".to_owned()];
+    target.created_at = 10;
+    let mut other = Content::fixture("other", "page", "Other", "other\n".to_owned());
+    other.aliases = vec!["別名".to_owned()];
+    other.created_at = 20;
+    let snippet = Content::fixture("snip", "snippet", "Target", "[[Target]]\n".to_owned());
+    let attachment = Content::fixture("att", "attachment", "Image", String::new());
+    let source = Content::fixture(
+        "source",
+        "page",
+        "Source",
+        format!(
+            "[[別名]] [[Unique]] [[{target_id}]] [[id:{target_id}]] [[id:att]] [[Image]] [[Ghost]] ![[id:{target_id}]]\n"
+        ),
+    );
+    let contents = vec![target, other, snippet, attachment, source];
+    let state = State::from_contents(
+        contents
+            .iter()
+            .cloned()
+            .map(|content| (content.id.clone(), content))
+            .collect(),
+    );
+    let pages = contents
+        .iter()
+        .map(|content| harmion_wiki_core::PageRef {
+            id: content.id.clone(),
+            title: content.title.clone(),
+            updated_at: content.updated_at,
+            aliases: content.aliases.clone(),
+            content_type: content.content_type.clone(),
+            created_at: content.created_at,
+        })
+        .collect();
+    let bodies: BTreeMap<String, String> = contents
+        .iter()
+        .map(|content| (content.id.clone(), content.body.clone()))
+        .collect();
+    let graph = harmion_wiki_core::LinkGraph::new(pages, &bodies);
+
+    assert_eq!(graph.resolve("Unique").as_deref(), Some(target_id.as_str()));
+    assert_eq!(graph.resolve("別名"), None);
+    assert_eq!(graph.resolve("Image"), None);
+    assert_eq!(graph.resolve("att").as_deref(), Some("att"));
+    assert_eq!(
+        graph.resolve(&target_id).as_deref(),
+        Some(target_id.as_str())
+    );
+    assert_eq!(
+        graph.resolve_node("Ghost").as_deref(),
+        Some("missing:Ghost")
+    );
+
+    for content in &contents {
+        let workspace = state.workspace(&content.id).unwrap();
+        let server_out: Vec<String> = workspace
+            .links
+            .outgoing
+            .iter()
+            .map(|summary| summary.id.clone())
+            .collect();
+        assert_eq!(
+            server_out,
+            graph.outgoing(&content.id),
+            "outgoing mismatch for {}",
+            content.id
+        );
+        let server_back: Vec<String> = workspace
+            .links
+            .backlinks
+            .iter()
+            .map(|summary| summary.id.clone())
+            .collect();
+        assert_eq!(
+            server_back,
+            graph.backlinks(&content.id),
+            "backlink mismatch for {}",
+            content.id
+        );
+        let server_two: Vec<(String, String)> = workspace
+            .links
+            .two_hop
+            .into_iter()
+            .map(|hop| (hop.via.id, hop.target.id))
+            .collect();
+        let core_two: Vec<(String, String)> = graph
+            .two_hop(&content.id)
+            .into_iter()
+            .map(|hop| (hop.via, hop.target))
+            .collect();
+        assert_eq!(server_two, core_two, "2-hop mismatch for {}", content.id);
+    }
+    let source = state.workspace("source").unwrap();
+    assert_eq!(
+        source
+            .links
+            .outgoing
+            .iter()
+            .map(|summary| summary.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![target_id.as_str(), "att"]
+    );
+    assert!(
+        source
+            .links
+            .two_hop
+            .iter()
+            .any(|hop| hop.via.id == target_id && hop.target.id == "snip")
+    );
 }
 
 #[test]

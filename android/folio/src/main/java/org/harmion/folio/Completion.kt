@@ -48,7 +48,7 @@ fun linkCandidates(
     val byId = pages.associateBy(Page::id)
     val candidates =
         pages
-            .filter { it.title.isNotEmpty() }
+            .filter { it.title.isNotEmpty() && it.isNormalPage }
             .map { page ->
                 CoreLinkCompletionCandidate(
                     page.id,

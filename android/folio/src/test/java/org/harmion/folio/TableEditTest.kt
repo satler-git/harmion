@@ -109,16 +109,24 @@ class TableEditTest {
     }
 
     @Test
-    fun `structure helpers keep the header and one column`() {
-        val cells = listOf(listOf("a", "b"), listOf("1", "2"))
+    fun `structure helpers go through core and keep the header and one column`() {
+        val block = "| 項目 | 値 |\n| --- | --- |\n| りんご | 100 |\n"
 
-        assertEquals(3, addRow(cells, 2).size)
-        assertEquals(2, addRow(cells, 2).last().size)
-        assertEquals(1, deleteRow(cells).size)
-        assertEquals(3, addColumn(cells)[0].size)
-        assertEquals(1, deleteColumn(cells)[0].size)
-        assertEquals(1, deleteRow(listOf(listOf("a"))).size)
-        assertEquals(1, deleteColumn(listOf(listOf("a")))[0].size)
+        val added = insertTableRowBelow(block, 1, 1)!!
+        assertEquals(2, added.focus.row)
+        assertTrue(added.text.contains("| りんご | 100 |\n|  |  |"))
+        val removedRow = deleteTableRowAt(added.text, 2, 1)!!
+        assertEquals(block, removedRow.text)
+
+        val addedColumn = insertTableColumnRight(block, 1, 1)!!
+        assertEquals(2, addedColumn.focus.col)
+        assertTrue(addedColumn.text.contains("| 項目 | 値 |  |"))
+        val removedColumn = deleteTableColumnAt(addedColumn.text, 1, 2)!!
+        assertEquals(block, removedColumn.text)
+
+        assertNull(deleteTableRowAt(block, 0, 0))
+        assertNull(deleteTableColumnAt("| a |\n| --- |", 0, 0))
+        assertNull(deleteTableRowAt("| a |\n| --- |", 0, 0))
         assertEquals(Alignment.CENTER, nextAlignment(Alignment.LEFT))
         assertEquals(Alignment.NONE, nextAlignment(Alignment.RIGHT))
     }

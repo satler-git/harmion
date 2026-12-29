@@ -64,7 +64,7 @@ internal fun SearchScreen(
     val query = state.searchQuery
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    val visiblePages = remember(state.pages) { state.pages.filterNot { it.isSettings } }
+    val visiblePages = remember(state.pages) { state.pages.filter { it.isNormalPage } }
     val results = state.searchResults
     val needsCreate = state.searchNeedsCreate && !state.searchLoading && !state.searchFailed
     val now = remember { System.currentTimeMillis() * 1000L }
@@ -79,7 +79,7 @@ internal fun SearchScreen(
                 .ifEmpty {
                     state.recentIds
                         .mapNotNull(state.index::page)
-                        .filterNot { it.isSettings || it.id == daily?.id }
+                        .filterNot { !it.isNormalPage || it.id == daily?.id }
                         .take(20)
                 }
         }

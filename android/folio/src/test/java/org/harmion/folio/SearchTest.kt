@@ -8,14 +8,40 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SearchTest {
-    private fun page(id: String, title: String, body: String, updated: Long = 0) =
-        Page(id = id, title = title, body = body, kinds = setOf("wiki"), updatedAt = updated)
+    private fun page(
+        id: String,
+        title: String,
+        body: String,
+        updated: Long = 0,
+        contentType: String = "page",
+        kinds: Set<String> = setOf("wiki"),
+    ) = Page(
+        id = id,
+        title = title,
+        body = body,
+        kinds = kinds,
+        updatedAt = updated,
+        contentType = contentType,
+    )
 
     @Test
     fun `an exact title suppresses the create action`() {
         val pages = listOf(page("a", "Memo", "x"), page("b", "Memo 2", "x"))
-        assertFalse(searchNeedsCreate(pages, " memo "))
+        assertFalse(searchNeedsCreate(pages, " Memo "))
+        assertTrue(searchNeedsCreate(pages, " memo "))
         assertTrue(searchNeedsCreate(pages, "missing"))
+    }
+
+    @Test
+    fun `non-page content does not suppress the create action`() {
+        val snippet = page("s", "Memo", "x", contentType = "snippet")
+        val settings = page(
+            "set",
+            "Memo",
+            "x",
+            kinds = setOf("wiki", "folio-settings"),
+        )
+        assertTrue(searchNeedsCreate(listOf(snippet, settings), "Memo"))
     }
 
     @Test

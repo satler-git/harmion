@@ -157,6 +157,10 @@ pub struct Summary {
     /// Copied from `Content` for the same-title chooser's
     /// `(created, id)` order (design.md §9 / D-58).
     pub created: String,
+    /// Creation time in Unix epoch microseconds, copied from `Content`, so
+    /// the chooser can use the shared D-58 order instead of a date string.
+    #[serde(default)]
+    pub created_at: i64,
     /// Last write time in Unix epoch microseconds. The home's updated sort
     /// orders by this value instead of relying on list order alone.
     #[serde(default)]
@@ -190,6 +194,7 @@ impl From<&Content> for Summary {
             attributes: content.attributes.clone(),
             rev: content.rev,
             created: content.created.clone(),
+            created_at: content.created_at,
             updated_at: content.updated_at,
             updated_label: content.updated_label.clone(),
             excerpt: excerpt(&content.body),
@@ -410,11 +415,14 @@ mod tests {
     fn summary_carries_the_content_creation_time() {
         let mut content = Content::fixture("p1", "page", "One", "body".to_owned());
         content.created = "2026-01-02".to_owned();
+        content.created_at = 1_700_000_000_000_000;
         let summary = Summary::from(&content);
         assert_eq!(summary.created, "2026-01-02");
+        assert_eq!(summary.created_at, 1_700_000_000_000_000);
 
         let json = serde_json::to_value(&summary).expect("summary serializes");
         assert_eq!(json["created"], "2026-01-02");
+        assert_eq!(json["created_at"], 1_700_000_000_000_000i64);
         assert!(
             json.get("outgoing_count").is_none() && json.get("backlinks_count").is_none(),
             "Summary::from leaves the list-only counts out instead of claiming zero"

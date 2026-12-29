@@ -21,7 +21,6 @@ internal fun traceMissingLink(
 ) {
     if (!BuildConfig.DEBUG || !state.linkTrace) return
     val exact = state.pages.filter { it.title == target }
-    val nfkc = state.pages.filter { titlesMatch(it.title, target) }
     Log.i(
         TAG,
         "missing target=[${capped(target)}] len=${target.length} " +
@@ -29,7 +28,6 @@ internal fun traceMissingLink(
             "pages=${state.pages.size} gen=${index.generation} indexPages=${index.pageCount} " +
             "live=${state.live} cached=${state.cached} open=${openPage.id} " +
             "exact=${exact.take(3).joinToString(",") { "${it.id.take(8)}:${it.title.length}:${it.updatedAt}" }} " +
-            "nfkc=${nfkc.take(3).joinToString(",") { "${it.id.take(8)}:${it.title.length}:${capped(it.title)}" }} " +
             "openInIndex=${index.page(openPage.id) != null}",
     )
 }

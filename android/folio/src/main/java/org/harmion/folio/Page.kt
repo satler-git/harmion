@@ -1,7 +1,6 @@
 package org.harmion.folio
 
 import java.text.BreakIterator
-import java.text.Normalizer
 import org.harmion.folio.core.PageRef as CorePageRef
 import org.harmion.folio.core.plainExcerpt
 import org.harmion.folio.core.isVisibleProperty as coreIsVisibleProperty
@@ -18,6 +17,12 @@ data class Page(
     val body: String,
     val kinds: Set<String>,
     val updatedAt: Long,
+    /** `wiki.aliases` entries; title-like link targets but not page titles. */
+    val aliases: List<String> = emptyList(),
+    /** `wiki.type` value (`page`, `snippet`, `attachment`, ...). */
+    val contentType: String = "page",
+    /** Node creation time in Unix epoch microseconds; zero when unavailable. */
+    val createdAt: Long = 0L,
     val token: String = "",
     val conflicts: Set<String> = emptySet(),
     val deletedConflict: Boolean = false,
@@ -29,6 +34,12 @@ data class Page(
 
     /** App-internal content (cluster settings) is not a user page. */
     val isSettings: Boolean get() = "folio-settings" in kinds
+
+    /** An ordinary page, excluding snippets, attachments and other Content types. */
+    val isPage: Boolean get() = contentType == "page"
+
+    /** Whether this row belongs in normal page lists and title/link candidates. */
+    val isNormalPage: Boolean get() = isPage && !isSettings
 }
 
 /** One content attribute. Only user.* is writable from the app (android-design §16). */
@@ -78,23 +89,44 @@ class LinkIndex(pages: List<Page>) {
     val pageCount: Int = pages.size
 
     private val byId = pages.associateBy { it.id }
-    private val byTitle = pages.filter { it.title.isNotEmpty() }.groupBy { it.title }
     private val graph =
         CoreLinkGraph(
-            pages.map { page -> CorePageRef(page.id, page.title, page.updatedAt) },
+            pages.map { page ->
+                CorePageRef(
+                    id = page.id,
+                    title = page.title,
+                    updatedAt = page.updatedAt,
+                    aliases = page.aliases,
+                    contentType = if (page.isSettings) "folio-settings" else page.contentType,
+                    createdAt = page.createdAt,
+                )
+            },
             pages.associate { it.id to it.body },
         )
 
     fun page(id: String): Page? = byId[id]
 
-    /** How many pages carry this title; more than one makes a title link ambiguous. */
-    fun titleCount(title: String): Int = graph.titleCount(title)
+    /** How many ordinary pages match this title or alias; more than one is ambiguous. */
+    fun titleCount(title: String): Int = candidates(title).size
 
-    /** The pages carrying [title], in the order they were given to the index. */
-    fun pagesWithTitle(title: String): List<Page> = byTitle[title.trim()].orEmpty()
+    /**
+     * Ordinary pages carrying exactly [title], oldest creation first then
+     * Content ID (D-58), as ordered by wiki-core.
+     */
+    fun pagesWithTitle(title: String): List<Page> =
+        graph.titleCandidates(title).mapNotNull(byId::get).filter { it.isNormalPage }
+
+    /** Matching pages for an authored target in the shared resolution branch, D-58 order. */
+    fun candidates(target: String): List<Page> =
+        graph.candidates(target).mapNotNull(byId::get).filter { it.isNormalPage }
 
     /** Canonical id for an authored target, or null when it is missing or ambiguous. */
-    fun resolve(target: String): String? = graph.resolve(target)
+    fun resolve(target: String): String? {
+        val id = graph.resolve(target) ?: return null
+        val page = byId[id]
+        if (page?.isSettings == true && explicitContentId(target) == null) return null
+        return id
+    }
 
     fun linksOf(id: String): List<Link> = graph.linksOf(id).map(::Link)
 
@@ -110,16 +142,25 @@ class LinkIndex(pages: List<Page>) {
 
     private companion object {
         val NEXT_GENERATION = AtomicLong(0)
+
+        fun explicitContentId(target: String): String? {
+            val base = target.trim().substringBefore('|').trim()
+            if (base.startsWith("id:")) {
+                return base.removePrefix("id:").substringBefore('#').trim().takeIf { it.isNotEmpty() }
+            }
+            val value = base.substringBefore('#').trim()
+            if (value.length != 64 || value.any { !it.isDigit() && it.lowercaseChar() !in 'a'..'f' }) {
+                return null
+            }
+            return value.lowercase()
+        }
     }
 }
 
 fun parseLinks(body: String): List<Link> = FolioDocuments.parseLinks(body)
 
-/** NFKC and case-insensitive comparison for "a page with this title already exists". */
-fun titlesMatch(a: String, b: String): Boolean = normalizeTitle(a) == normalizeTitle(b)
-
-private fun normalizeTitle(value: String): String =
-    Normalizer.normalize(value.trim(), Normalizer.Form.NFKC).lowercase(Locale.ROOT)
+/** Exact title equality: case and Unicode width are significant (D14). */
+fun titlesMatch(a: String, b: String): Boolean = a == b
 
 fun pageFrom(view: JSONObject): Page? = runCatching {
     val content = view.optJSONObject("content") ?: return@runCatching null
@@ -129,6 +170,14 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
     var title = ""
     // The node stamps these; the wiki.* attributes are the fallback for an older node.
     var updatedAt = view.optString("updated_at").toLongOrNull() ?: 0L
+    var createdAt = jsonLong(view, "created_at") ?: jsonLong(content, "created_at") ?: 0L
+    var contentType = content.optString("type").takeIf { it.isNotEmpty() } ?: ""
+    val aliases = LinkedHashSet<String>()
+    content.optJSONArray("aliases")?.let { values ->
+        for (i in 0 until values.length()) {
+            values.optString(i).trim().takeIf { it.isNotEmpty() }?.let(aliases::add)
+        }
+    }
     val attributes = mutableListOf<PageAttribute>()
     for (i in 0 until attributesJson.length()) {
         val entry = attributesJson.optJSONObject(i) ?: continue
@@ -143,6 +192,13 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
             if (updatedAt <= 0L) updatedAt = entry.optLong("value")
             continue
         }
+        if (namespace == "wiki" && key == "created_at") {
+            if (createdAt <= 0L) createdAt = entry.longValue() ?: 0L
+            continue
+        }
+        if (namespace == "wiki" && key == "type") {
+            if (contentType.isEmpty()) contentType = entry.opt("value")?.toString().orEmpty()
+        }
         val raw = if (entry.isNull("value")) null else entry.opt("value")
         val value = raw?.toString().orEmpty()
         val values =
@@ -153,7 +209,13 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
             } else {
                 listOf(value)
             }
+        if (namespace == "wiki" && key == "aliases") {
+            values.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.forEach(aliases::add)
+        }
         attributes += PageAttribute(namespace, key, value, values)
+    }
+    if (contentType.isEmpty()) {
+        contentType = if ("attachment" in kinds) "attachment" else "page"
     }
     val body = content.optString("body")
     Page(
@@ -164,6 +226,9 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
         body = body,
         kinds = kinds,
         updatedAt = updatedAt,
+        aliases = aliases.toList(),
+        contentType = contentType,
+        createdAt = createdAt,
         token = view.optString("edit_token"),
         conflicts = view.optJSONArray("conflicts")?.toFieldNames().orEmpty(),
         deletedConflict = view.optBoolean("deletion_conflict"),
@@ -171,6 +236,24 @@ fun pageFrom(view: JSONObject): Page? = runCatching {
         bodyUpdateId = view.optString("body_update_id").takeIf { it.isNotEmpty() },
     )
 }.getOrNull()
+
+private fun jsonLong(objectValue: JSONObject, key: String): Long? =
+    if (!objectValue.has(key) || objectValue.isNull(key)) {
+        null
+    } else {
+        when (val raw = objectValue.opt(key)) {
+            is Number -> raw.toLong()
+            is String -> raw.trim().toLongOrNull()
+            else -> null
+        }
+    }
+
+private fun JSONObject.longValue(): Long? =
+    when (val raw = opt("value")) {
+        is Number -> raw.toLong()
+        is String -> raw.trim().toLongOrNull()
+        else -> null
+    }
 
 private fun JSONArray.toStringSet(): Set<String> {
     val out = LinkedHashSet<String>()

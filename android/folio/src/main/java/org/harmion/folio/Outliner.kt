@@ -2,6 +2,7 @@ package org.harmion.folio
 
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import org.harmion.folio.core.toggleTask as coreToggleTask
 
 internal fun lineStartOf(text: String, offset: Int): Int {
     val at = offset.coerceIn(0, text.length)
@@ -47,29 +48,11 @@ internal fun backspaceOutdent(
 }
 
 /** Toggles a GFM task checkbox on the line containing [offset], keeping the caret where it was. */
-fun toggleTaskText(text: String, offset: Int): String? {
-    val start = lineStartOf(text, offset)
-    val end = lineEndOf(text, start)
-    val line = text.substring(start, end)
-    val match = TASK_LINE.find(line) ?: return null
-    val box = match.groups[2] ?: return null
-    val at = start + box.range.first
-    val next = if (text[at].equals('x', ignoreCase = true)) ' ' else 'x'
-    return text.replaceRange(at, at + 1, next.toString())
-}
+fun toggleTaskText(text: String, offset: Int): String? =
+    coreToggleTask(text, offset)?.text
 
 /** Toggles a GFM task checkbox on the line containing [offset] and puts the caret in its text. */
 fun toggleTaskAt(text: String, offset: Int): TextFieldValue? {
-    val toggled = toggleTaskText(text, offset) ?: return null
-    val start = lineStartOf(text, offset)
-    val end = lineEndOf(text, start)
-    val line = text.substring(start, end)
-    val match = TASK_LINE.find(line) ?: return null
-    val box = match.groups[2] ?: return null
-    val at = start + box.range.first
-    var caret = (text.indexOf(']', at) + 1).coerceAtMost(end)
-    while (caret < end && text[caret] == ' ') caret++
-    return TextFieldValue(toggled, TextRange(caret))
+    val edit = coreToggleTask(text, offset) ?: return null
+    return TextFieldValue(edit.text, TextRange(edit.start, edit.end))
 }
-
-private val TASK_LINE = Regex("""^([ \t]*[-*+][ \t]+\[)([ xX])(\].*)$""")

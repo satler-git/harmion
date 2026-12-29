@@ -67,11 +67,11 @@ internal fun HomeScreen(
     onAllPages: () -> Unit,
     onCreate: () -> Unit,
 ) {
-    val visiblePages = state.pages.filterNot { it.isSettings }
+    val visiblePages = state.pages.filter { it.isNormalPage }
     val recent =
         state.recentIds
             .mapNotNull(state.index::page)
-            .filterNot { it.isSettings }
+            .filter { it.isNormalPage }
             .ifEmpty { visiblePages.take(10) }
             .take(10)
     Box(Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
@@ -157,7 +157,7 @@ internal fun AllPagesScreen(
     var sort by rememberSaveable { mutableStateOf(AllPagesSort.Updated) }
     val pages =
         remember(state.pages, state.index, sort) {
-            val visible = state.pages.filterNot { it.isSettings }
+            val visible = state.pages.filter { it.isNormalPage }
             when (sort) {
                 AllPagesSort.Updated -> visible
                 AllPagesSort.Links ->
@@ -190,7 +190,7 @@ internal fun AllPagesScreen(
             }
             SortSelector(sort) { sort = it }
             ConnectionLines(state, onRetry)
-            if (pages.isEmpty() && state.pages.none { !it.isSettings }) {
+            if (pages.isEmpty() && state.pages.none { it.isNormalPage }) {
                 EmptyCreate(
                     ready = state.status == FolioViewModel.Status.Ready,
                     onCreate = onCreate,

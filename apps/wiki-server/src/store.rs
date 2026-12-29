@@ -595,6 +595,7 @@ impl State {
                 attributes: Vec::new(),
                 rev: 0,
                 created: String::new(),
+                created_at: 0,
                 updated_at: 0,
                 updated_label: String::new(),
                 excerpt: String::new(),

@@ -143,7 +143,7 @@ internal fun EditorToolbar(
     onApply: (TextFieldValue) -> Unit,
 ) {
     if (!enabled) return
-    val visiblePages = remember(pages) { pages.filterNot { it.isSettings } }
+    val visiblePages = remember(pages) { pages.filter { it.isNormalPage } }
     val completion = value?.let { linkCompletion(it.text, it.selection.start) }
     val candidates =
         remember(visiblePages, index, completion?.query) {

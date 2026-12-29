@@ -269,7 +269,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
                 viewModel.createSaving(title)
             },
             onAmbiguousLink = { title ->
-                val candidates = state.index.pagesWithTitle(title)
+                val candidates = state.index.candidates(title)
                 if (candidates.size > 1) {
                     linkedId = null
                     ambiguousContentLink = AmbiguousLinkRequest(title, candidates, null)

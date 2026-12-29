@@ -68,6 +68,16 @@ class CompletionTest {
     }
 
     @Test
+    fun `link candidates only include ordinary pages`() {
+        val pages = listOf(
+            page("Alpha"),
+            Page("s", "Alpine", "", setOf("wiki"), 0, contentType = "snippet"),
+            Page("set", "Alphabet", "", setOf("wiki", "folio-settings"), 0),
+        )
+        assertEquals(listOf("Alpha"), linkCandidates(pages, "Al").map { it.title })
+    }
+
+    @Test
     fun `an empty query starts with the most recently updated page`() {
         val pages = (1..10).map { page("P$it", updated = it.toLong()) }
         assertEquals("P10", linkCandidates(pages, "").first().title)

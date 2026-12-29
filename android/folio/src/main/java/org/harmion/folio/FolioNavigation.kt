@@ -325,10 +325,10 @@ internal fun FolioViewModel.scheduleSearch(query: String) {
                     }
                 val trimmed = query.trim()
                 val existing =
-                    current.pages.filterNot { it.isSettings }.any {
+                    current.pages.filter { it.isNormalPage }.any {
                         titlesMatch(it.title, trimmed)
                     } ||
-                        hits.any { titlesMatch(it.page.title, trimmed) }
+                        hits.any { it.page.isNormalPage && titlesMatch(it.page.title, trimmed) }
                 _state.value =
                     _state.value.copy(
                         searchResults = hits,
