@@ -14,7 +14,10 @@ mod view;
 pub use error::{ApiError, ApiErrorCode, Error};
 pub use frontier::FrontierWait;
 pub use management::{ManagementClient, ManagementSubscription};
-pub use oauth::OAuthTokens;
+pub use oauth::{
+    CredentialSource, OAuthTokens, RefreshGate, RefreshOutcome, StoredCredential, TokenRefresher,
+    parse_scope,
+};
 pub use protocol::frontier::Frontier;
 pub use provider::{ProviderClient, ProviderEvent};
 pub use subscription::{Subscription, SubscriptionCheckpoint, SubscriptionNotification};
@@ -33,7 +36,11 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, body::Incoming};
 use hyper_util::rt::TokioIo;
 use protocol::connect::{ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest};
-use protocol::interpreter::{CallRequest, InvocationId, ProviderId, ProviderRegistration};
+use protocol::interpreter::{
+    CallRequest, CallResponse, CancelResponse, DescribeRequest, InvocationId, ListResponse,
+    ProviderDescription, ProviderId, ProviderManifest, RegisterResponse, UnregisterResponse,
+    WatchRequest, WatchResponse,
+};
 use protocol::query::{Condition, QueryCursor, QueryRequest};
 use protocol::search::{SearchCursor, SearchField, SearchPage, SearchRequest};
 use protocol::{
@@ -47,7 +54,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::{
@@ -123,8 +130,15 @@ pub(crate) async fn api_error(response: Response<Incoming>) -> Error {
 /// No Debug implementation: the bearer credential must never enter diagnostics.
 pub struct Client {
     transport: Transport,
-    credential: [u8; 32],
+    info: ConnectionInfo,
+    credential: RwLock<[u8; 32]>,
     token_format: protocol::TokenFormat,
+    refresh: Option<Arc<RefreshConfig>>,
+}
+
+struct RefreshConfig {
+    gate: RefreshGate,
+    source: Arc<dyn CredentialSource>,
 }
 
 enum Transport {
@@ -144,9 +158,57 @@ impl Client {
     pub fn new(info: ConnectionInfo, credential: [u8; 32]) -> Result<Self, Error> {
         Ok(Self {
             transport: parse_connection(&info)?,
-            credential,
+            info,
+            credential: RwLock::new(credential),
             token_format: protocol::TokenFormat::V1,
+            refresh: None,
         })
+    }
+
+    /// Attach a credential source and refresh gate so a 401 refreshes once
+    /// through the shared single-flight gate and retries the request.
+    pub fn with_refresh(mut self, source: Arc<dyn CredentialSource>, gate: RefreshGate) -> Self {
+        self.refresh = Some(Arc::new(RefreshConfig { gate, source }));
+        self
+    }
+
+    /// Attach a credential source using the process-wide shared refresh gate.
+    pub fn with_shared_refresh(self, source: Arc<dyn CredentialSource>) -> Self {
+        self.with_refresh(source, RefreshGate::shared())
+    }
+
+    /// Build a client whose initial credential is loaded from `source`.
+    pub fn from_source(
+        info: ConnectionInfo,
+        source: Arc<dyn CredentialSource>,
+        gate: RefreshGate,
+    ) -> Result<Self, Error> {
+        let credential = source.load()?;
+        let access =
+            protocol::unhex::<32>(&credential.access_token).map_err(|_| Error::InvalidResponse)?;
+        Ok(Self::new(info, access)?.with_refresh(source, gate))
+    }
+
+    fn credential_bytes(&self) -> [u8; 32] {
+        *self.credential.read().expect("credential lock")
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_client(transport: Transport, credential: [u8; 32]) -> Client {
+    Client {
+        transport,
+        info: ConnectionInfo {
+            version: CONNECTION_INFO_VERSION,
+            cluster_id: protocol::hex(&[0; 32]),
+            node_id: protocol::hex(&[0; 32]),
+            socket: Some("/nonexistent-harmion-test.sock".into()),
+            endpoint: None,
+            certificate: None,
+        },
+        credential: RwLock::new(credential),
+        token_format: protocol::TokenFormat::V1,
+        refresh: None,
     }
 }
 
@@ -516,16 +578,40 @@ impl Client {
         read_only: bool,
         resume_wait: ResumeWait,
     ) -> Result<serde_json::Value, Error> {
-        timeout(DEADLINE, async {
+        let bytes = self
+            .call_bytes(operation, body, owner, read_only, resume_wait)
+            .await?;
+        protocol::decode_app_json(&bytes).map_err(|_| Error::InvalidResponse)
+    }
+
+    async fn call_bytes(
+        &self,
+        operation: &str,
+        body: &[u8],
+        owner: Option<&OwnerAssertion>,
+        read_only: bool,
+        resume_wait: ResumeWait,
+    ) -> Result<Vec<u8>, Error> {
+        let deadline = if operation == "interpreter-call" {
+            Duration::from_millis(protocol::interpreter::MAX_TIMEOUT_MS + 5_000)
+        } else {
+            DEADLINE
+        };
+        let limit = if operation == "interpreter-call" {
+            protocol::interpreter::MAX_RESPONSE_BYTES
+        } else {
+            MAX_APP_RESPONSE_BYTES
+        };
+        timeout(deadline, async {
             let (response, _connection) = self
                 .request(operation, body, owner, read_only, resume_wait)
                 .await?;
-            let bytes = Limited::new(response.into_body(), MAX_APP_RESPONSE_BYTES)
+            let bytes = Limited::new(response.into_body(), limit)
                 .collect()
                 .await
                 .map_err(|_| Error::InvalidResponse)?
                 .to_bytes();
-            protocol::decode_app_json(&bytes).map_err(|_| Error::InvalidResponse)
+            Ok(bytes.to_vec())
         })
         .await
         .map_err(|_| Error::Timeout)?
@@ -556,6 +642,47 @@ impl Client {
         {
             return Err(Error::InvalidRequest);
         }
+        let credential = self.credential_bytes();
+        let (response, connection) = self
+            .request_once(credential, operation, body, owner, read_only, resume_wait)
+            .await?;
+        if response.status() == hyper::StatusCode::OK {
+            return Ok((response, connection));
+        }
+        if response.status() == hyper::StatusCode::UNAUTHORIZED
+            && self.refresh.is_some()
+            && operation != "oauth-token"
+        {
+            // Drop the rejected connection before entering the refresh gate.
+            drop(connection);
+            self.refresh_after_unauthorized(credential).await?;
+            let (response, connection) = self
+                .request_once(
+                    self.credential_bytes(),
+                    operation,
+                    body,
+                    owner,
+                    read_only,
+                    resume_wait,
+                )
+                .await?;
+            if response.status() == hyper::StatusCode::OK {
+                return Ok((response, connection));
+            }
+            return Err(api_error(response).await);
+        }
+        Err(api_error(response).await)
+    }
+
+    async fn request_once(
+        &self,
+        credential: [u8; 32],
+        operation: &str,
+        body: &[u8],
+        owner: Option<&OwnerAssertion>,
+        read_only: bool,
+        resume_wait: ResumeWait,
+    ) -> Result<(Response<Incoming>, Connection), Error> {
         let stream = open_transport(&self.transport).await?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
@@ -564,11 +691,9 @@ impl Client {
             let _ = connection.await;
         });
         let connection = Connection(connection);
-        let mut authorization = hyper::header::HeaderValue::from_str(&format!(
-            "Bearer {}",
-            protocol::hex(&self.credential)
-        ))
-        .map_err(|_| Error::InvalidRequest)?;
+        let mut authorization =
+            hyper::header::HeaderValue::from_str(&format!("Bearer {}", protocol::hex(&credential)))
+                .map_err(|_| Error::InvalidRequest)?;
         authorization.set_sensitive(true);
         let mut builder = Request::post(format!("/app/v1/{operation}"))
             .header("host", TLS_NAME)
@@ -604,10 +729,26 @@ impl Client {
             .send_request(request)
             .await
             .map_err(|_| Error::Transport)?;
-        if response.status() != hyper::StatusCode::OK {
-            return Err(api_error(response).await);
-        }
         Ok((response, connection))
+    }
+
+    async fn refresh_after_unauthorized(&self, failed: [u8; 32]) -> Result<(), Error> {
+        let Some(config) = &self.refresh else {
+            return Err(Error::InvalidRequest);
+        };
+        let token_client = Client::anonymous(self.info.clone())?;
+        let outcome = config
+            .gate
+            .resolve_after_unauthorized(
+                &protocol::hex(&failed),
+                config.source.as_ref(),
+                &token_client,
+            )
+            .await?;
+        let credential = protocol::unhex::<32>(&outcome.credential.access_token)
+            .map_err(|_| Error::InvalidResponse)?;
+        *self.credential.write().expect("credential lock") = credential;
+        Ok(())
     }
 
     /// Read the current grants for this connection from the node.
@@ -738,38 +879,87 @@ impl Client {
         self.call("revoke-self", &[]).await
     }
 
-    pub async fn interpreter_list(&self) -> Result<serde_json::Value, Error> {
-        self.call("interpreter-list", &[]).await
+    pub async fn interpreter_list(&self) -> Result<ListResponse, Error> {
+        let value = self.call("interpreter-list", &[]).await?;
+        serde_json::from_value(value).map_err(|_| Error::InvalidResponse)
     }
 
     pub async fn interpreter_describe(
         &self,
+        request: &DescribeRequest,
+    ) -> Result<ProviderDescription, Error> {
+        let bytes = serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)?;
+        let value = self.call("interpreter-describe", &bytes).await?;
+        serde_json::from_value(value).map_err(|_| Error::InvalidResponse)
+    }
+
+    pub async fn interpreter_describe_provider(
+        &self,
         provider: ProviderId,
-    ) -> Result<serde_json::Value, Error> {
-        self.call("interpreter-describe", &provider.0).await
+    ) -> Result<ProviderDescription, Error> {
+        self.interpreter_describe(&DescribeRequest {
+            provider_id: Some(provider),
+            name: None,
+        })
+        .await
+    }
+
+    pub async fn interpreter_describe_name(
+        &self,
+        name: &str,
+    ) -> Result<ProviderDescription, Error> {
+        self.interpreter_describe(&DescribeRequest {
+            provider_id: None,
+            name: Some(name.to_owned()),
+        })
+        .await
     }
 
     pub async fn interpreter_register(
         &self,
-        registration: &ProviderRegistration,
-    ) -> Result<serde_json::Value, Error> {
-        let bytes = serde_json::to_vec(registration).map_err(|_| Error::InvalidRequest)?;
-        self.call("interpreter-register", &bytes).await
+        manifest: &ProviderManifest,
+    ) -> Result<RegisterResponse, Error> {
+        let bytes = serde_json::to_vec(manifest).map_err(|_| Error::InvalidRequest)?;
+        let value = self.call("interpreter-register", &bytes).await?;
+        serde_json::from_value(value).map_err(|_| Error::InvalidResponse)
     }
 
-    pub async fn interpreter_call(
+    pub async fn interpreter_unregister(
         &self,
-        request: &CallRequest,
-    ) -> Result<serde_json::Value, Error> {
+        provider: ProviderId,
+    ) -> Result<UnregisterResponse, Error> {
+        let bytes = serde_json::to_vec(&protocol::interpreter::UnregisterRequest {
+            provider_id: provider,
+        })
+        .map_err(|_| Error::InvalidRequest)?;
+        let value = self.call("interpreter-unregister", &bytes).await?;
+        serde_json::from_value(value).map_err(|_| Error::InvalidResponse)
+    }
+
+    pub async fn interpreter_watch(&self, request: &WatchRequest) -> Result<WatchResponse, Error> {
         let bytes = serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)?;
-        self.call("interpreter-call", &bytes).await
+        let value = self.call("interpreter-watch", &bytes).await?;
+        serde_json::from_value(value).map_err(|_| Error::InvalidResponse)
+    }
+
+    pub async fn interpreter_call(&self, request: &CallRequest) -> Result<CallResponse, Error> {
+        let bytes = serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)?;
+        let response = self
+            .call_bytes("interpreter-call", &bytes, None, false, ResumeWait::Wait)
+            .await?;
+        protocol::interpreter::decode_call_response(&response).map_err(|_| Error::InvalidResponse)
     }
 
     pub async fn interpreter_cancel(
         &self,
         invocation: InvocationId,
-    ) -> Result<serde_json::Value, Error> {
-        self.call("interpreter-cancel", &invocation.0).await
+    ) -> Result<CancelResponse, Error> {
+        let request = protocol::interpreter::CancelRequest {
+            invocation_id: protocol::hex(&invocation.0),
+        };
+        let bytes = serde_json::to_vec(&request).map_err(|_| Error::InvalidRequest)?;
+        let value = self.call("interpreter-cancel", &bytes).await?;
+        serde_json::from_value(value).map_err(|_| Error::InvalidResponse)
     }
 
     pub async fn query(&self, condition: Condition, limit: u32) -> Result<QueryPage, Error> {

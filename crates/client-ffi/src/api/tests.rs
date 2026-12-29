@@ -101,3 +101,18 @@ fn query_limits_are_clamped_before_authentication() {
         "invalid_condition"
     );
 }
+
+#[test]
+fn api_error_reply_keeps_http_code_and_exposes_v2_api_code() {
+    let error = harmion_client::Error::Api(harmion_client::ApiError {
+        status: 409,
+        code: Some(harmion_client::ApiErrorCode::InterpreterMismatch),
+        index: None,
+        body: br#"{"error":"interpreter_mismatch"}"#.to_vec(),
+    });
+    let reply: Value = serde_json::from_str(&failure(&error)).unwrap();
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["code"], "http_409");
+    assert_eq!(reply["error"]["api_code"], "interpreter_mismatch");
+    assert_eq!(reply["error"]["http_status"], 409);
+}

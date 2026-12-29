@@ -5,6 +5,10 @@
 //! open across calls so an interactive TUI over SSH does not spawn a new ssh
 //! process for every request.
 use crate::{Error, OwnerAssertion, OwnerSigner, ProtectedDir, protocol};
+use protocol::connect::ConnectionApproval;
+use protocol::interpreter::{
+    DescribeRequest, InterpreterApproveRequest, InterpreterRevokeRequest, ProviderId,
+};
 use protocol::management::{MAX_FRAME_BYTES, RequestFrame, ResponseFrame};
 use protocol::owner::{Challenge, ChallengeRequest};
 use serde_json::Value as Json;
@@ -143,7 +147,6 @@ fn status_for_code(code: &str) -> u16 {
         "unauthenticated" => 401,
         "forbidden"
         | "peer_retired"
-        | "interpreter_not_approved"
         | "interpreter_provider_mismatch"
         | "owner_assertion_required"
         | "owner_assertion_invalid"
@@ -155,6 +158,10 @@ fn status_for_code(code: &str) -> u16 {
         | "batch_conflict"
         | "request_id_reuse"
         | "interpreter_name_conflict"
+        | "interpreter_not_approved"
+        | "interpreter_mismatch"
+        | "invocation_id_conflict"
+        | "interpreter_cancelled"
         | "owner_challenge_used"
         | "connection_completed"
         | "connection_pending"
@@ -181,7 +188,7 @@ fn status_for_code(code: &str) -> u16 {
         | "frontier_capacity"
         | "capacity"
         | "peer_capacity" => 429,
-        "interpreter_unavailable" | "search_unavailable" => 503,
+        "interpreter_unavailable" | "interpreter_buffer_exhausted" | "search_unavailable" => 503,
         "interpreter_invalid_response" | "peer_unavailable" => 502,
         "interpreter_timeout" => 504,
         "unsupported" => 501,
@@ -412,6 +419,53 @@ impl ManagementClient {
             &signature,
         )
         .await
+    }
+
+    /// List every Interpreter registration (all apps and states) including
+    /// revoked-name tombstones.
+    pub async fn interpreter_list(&self) -> Result<Json, Error> {
+        self.call("interpreter-list", &[]).await
+    }
+
+    /// Describe one Interpreter registration by `provider_id` or `name`.
+    pub async fn interpreter_describe(&self, request: &DescribeRequest) -> Result<Json, Error> {
+        protocol::interpreter::validate_describe_request(request)
+            .map_err(|_| Error::InvalidRequest)?;
+        let bytes = serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)?;
+        self.call("interpreter-describe", &bytes).await
+    }
+
+    /// Approve a pending Interpreter registration (R2; sign with `call_owner`
+    /// when owner enforcement is on).
+    pub async fn interpreter_approve(
+        &self,
+        request: &InterpreterApproveRequest,
+    ) -> Result<Json, Error> {
+        protocol::interpreter::validate_interpreter_approve_request(request)
+            .map_err(|_| Error::InvalidRequest)?;
+        let bytes = serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)?;
+        self.call("interpreter-approve", &bytes).await
+    }
+
+    /// Revoke an Interpreter registration and create a name tombstone (R2).
+    pub async fn interpreter_revoke(&self, provider_id: ProviderId) -> Result<Json, Error> {
+        let bytes = serde_json::to_vec(&InterpreterRevokeRequest { provider_id })
+            .map_err(|_| Error::InvalidRequest)?;
+        self.call("interpreter-revoke", &bytes).await
+    }
+
+    /// List pending integrated connections.
+    pub async fn connect_list(&self) -> Result<Json, Error> {
+        self.call("connect-list", &[]).await
+    }
+
+    /// Approve or deny an integrated connection, including
+    /// `expected_manifest_digests` for replaced names.
+    pub async fn connect_approve(&self, approval: &ConnectionApproval) -> Result<Json, Error> {
+        protocol::connect::validate_connection_approval(approval)
+            .map_err(|_| Error::InvalidRequest)?;
+        let bytes = serde_json::to_vec(approval).map_err(|_| Error::InvalidRequest)?;
+        self.call("connect-approve", &bytes).await
     }
 
     /// Consume an export stream. Each chunk is a sequence of JSON lines, the

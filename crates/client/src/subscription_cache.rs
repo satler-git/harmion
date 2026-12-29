@@ -748,13 +748,12 @@ mod tests {
 
     /// A client whose transport never connects, so `subscribe` always fails.
     fn failing_client() -> Client {
-        Client {
-            transport: crate::Transport::Unix(std::path::PathBuf::from(
+        crate::test_client(
+            crate::Transport::Unix(std::path::PathBuf::from(
                 "/nonexistent-harmion-subscription-test.sock",
             )),
-            credential: [0; 32],
-            token_format: protocol::TokenFormat::V1,
-        }
+            [0; 32],
+        )
     }
 
     fn view(body: &str) -> Value {
@@ -1254,11 +1253,7 @@ mod tests {
             ));
         }
         let (requests, server) = scripted_app_server(socket.clone(), responses).await;
-        let client = Client {
-            transport: crate::Transport::Unix(socket),
-            credential: [1; 32],
-            token_format: protocol::TokenFormat::V1,
-        };
+        let client = crate::test_client(crate::Transport::Unix(socket), [1; 32]);
         let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
         assert!(cache.subscribe(&client).await.unwrap());
         let notification = cache.next(&client).await.unwrap();
@@ -1328,11 +1323,7 @@ mod tests {
             Vec::new(),
         )];
         let (requests, server) = scripted_app_server(socket.clone(), responses).await;
-        let client = Client {
-            transport: crate::Transport::Unix(socket),
-            credential: [1; 32],
-            token_format: protocol::TokenFormat::V1,
-        };
+        let client = crate::test_client(crate::Transport::Unix(socket), [1; 32]);
         let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
         cache.subscription = Some(Subscription::from_checkpoint(saved.checkpoint).unwrap());
         cache.needs_publish = false;
@@ -1414,11 +1405,7 @@ mod tests {
             .to_string(),
         ];
         let (requests, server) = scripted_app_server(socket.clone(), responses).await;
-        let client = Client {
-            transport: crate::Transport::Unix(socket),
-            credential: [1; 32],
-            token_format: protocol::TokenFormat::V1,
-        };
+        let client = crate::test_client(crate::Transport::Unix(socket), [1; 32]);
         let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
         assert!(cache.subscribe(&client).await.unwrap());
         assert!(matches!(
@@ -1484,11 +1471,7 @@ mod tests {
             Vec::new(),
         )];
         let (requests, server) = scripted_app_server(socket.clone(), responses).await;
-        let client = Client {
-            transport: crate::Transport::Unix(socket),
-            credential: [1; 32],
-            token_format: protocol::TokenFormat::V1,
-        };
+        let client = crate::test_client(crate::Transport::Unix(socket), [1; 32]);
         let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
         cache.subscription = Some(Subscription::from_checkpoint(saved.checkpoint).unwrap());
         cache.needs_publish = false;
@@ -1526,11 +1509,7 @@ mod tests {
         .unwrap();
         let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
         let (requests, server) = fake_app_server(socket.clone()).await;
-        let client = Client {
-            transport: crate::Transport::Unix(socket),
-            credential: [1; 32],
-            token_format: protocol::TokenFormat::V1,
-        };
+        let client = crate::test_client(crate::Transport::Unix(socket), [1; 32]);
         assert!(cache.subscribe(&client).await.unwrap());
         assert!(cache.needs_publish);
 

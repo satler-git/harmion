@@ -122,7 +122,17 @@ fn failure(error: &harmion_client::Error) -> String {
         E::ProviderAttachRejected { code } => format!("provider_rejected_{code}"),
         E::Signer(_) => "signer".to_owned(),
     };
-    error_reply(&code, error.to_string())
+    let mut reply = json!({
+        "ok": false,
+        "error": {"code": code, "message": error.to_string()},
+    });
+    if let Some(api) = error.api() {
+        if let Some(api_code) = &api.code {
+            reply["error"]["api_code"] = json!(api_code.as_str());
+        }
+        reply["error"]["http_status"] = json!(api.status);
+    }
+    reply.to_string()
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
