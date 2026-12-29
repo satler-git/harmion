@@ -381,7 +381,7 @@ async fn manual_sync_does_not_schedule_an_extra_recovery_wave() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn startup_migrates_legacy_admin_secret_and_preserves_ordinary_apps_and_data() {
+async fn startup_removes_legacy_admin_secret_and_preserves_full_grant_apps_and_data() {
     const PUBLIC_KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEQA48jpEO00FYkzCP5HvEDl3Jg+7s10JkfQ8b1yAS8z fixture";
     let base = Base::new();
@@ -474,7 +474,7 @@ async fn startup_migrates_legacy_admin_secret_and_preserves_ordinary_apps_and_da
         .iter()
         .find(|app| app["app_id"] == hex(&legacy_id.0))
         .unwrap();
-    assert_eq!(legacy["revoked"], true);
+    assert_eq!(legacy["revoked"], false);
     let ordinary = apps
         .iter()
         .find(|app| app["app_id"] == hex(&ordinary_id.0))
@@ -484,10 +484,10 @@ async fn startup_migrates_legacy_admin_secret_and_preserves_ordinary_apps_and_da
     let info: ConnectionInfo =
         serde_json::from_slice(&std::fs::read(root.join("connection.json")).unwrap()).unwrap();
     let legacy_client = Client::new(info.clone(), legacy_secret).unwrap();
-    assert!(matches!(
-        legacy_client.call("get", &content.0).await,
-        Err(harmion_client::Error::Api(api)) if api.status == 401
-    ));
+    assert_eq!(
+        legacy_client.get(content).await.unwrap()["content"]["body"],
+        "legacy body"
+    );
     let ordinary_client = Client::new(info, ordinary_secret).unwrap();
     assert_eq!(
         ordinary_client.get(content).await.unwrap()["content"]["body"],
@@ -509,8 +509,8 @@ async fn startup_migrates_legacy_admin_secret_and_preserves_ordinary_apps_and_da
         .transaction(|tx| tx.app_by_id(legacy_id))
         .unwrap()
         .unwrap();
-    assert!(stored_legacy.revoked);
-    assert_eq!(stored_legacy.grants, Grants::default());
+    assert!(!stored_legacy.revoked);
+    assert_eq!(stored_legacy.grants, Grants::administrator());
     let stored_ordinary = store
         .transaction(|tx| tx.app_by_id(ordinary_id))
         .unwrap()
@@ -519,8 +519,8 @@ async fn startup_migrates_legacy_admin_secret_and_preserves_ordinary_apps_and_da
     assert_eq!(stored_ordinary.grants, ordinary_grants);
     store
         .transaction(|tx| {
-            assert!(!tx.oauth_app_has_family(legacy_id, 0)?);
-            assert!(tx.oauth_code([0x32; 32])?.is_none());
+            assert!(tx.oauth_app_has_family(legacy_id, 0)?);
+            assert!(tx.oauth_code([0x32; 32])?.is_some());
             assert!(tx.oauth_app_has_family(ordinary_id, 0)?);
             Ok(())
         })

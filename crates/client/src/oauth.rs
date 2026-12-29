@@ -19,9 +19,9 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
 };
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as TokioMutex;
 
 /// Rotated token pair returned by the local token endpoint.
 #[derive(Clone, PartialEq, Eq)]
@@ -98,6 +98,10 @@ pub struct RefreshOutcome {
     pub credential: StoredCredential,
     /// True when this call actually presented the refresh token to the node.
     pub refreshed: bool,
+    /// Present when the rotated pair could not be persisted through
+    /// `CredentialSource::save`. The caller can still use `credential`, which
+    /// the gate keeps in memory and retries on the next resolution.
+    pub save_error: Option<String>,
 }
 
 /// Single-flight coordinator for OAuth refresh-token rotation.
@@ -107,7 +111,20 @@ pub struct RefreshOutcome {
 /// Provider WebSocket reconnects) use by default.
 #[derive(Clone, Default)]
 pub struct RefreshGate {
-    lock: Arc<Mutex<()>>,
+    lock: Arc<TokioMutex<()>>,
+    cache: Arc<StdMutex<GateCache>>,
+}
+
+#[derive(Clone, Default)]
+struct GateCache {
+    pending: Option<PendingCredential>,
+}
+
+#[derive(Clone)]
+struct PendingCredential {
+    credential: StoredCredential,
+    tokens: OAuthTokens,
+    stale_disk: StoredCredential,
 }
 
 impl RefreshGate {
@@ -119,6 +136,94 @@ impl RefreshGate {
     pub fn shared() -> Self {
         static GATE: OnceLock<RefreshGate> = OnceLock::new();
         GATE.get_or_init(Self::new).clone()
+    }
+
+    fn clear_pending(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.pending = None;
+        }
+    }
+
+    fn pending(&self) -> Option<PendingCredential> {
+        self.cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.pending.clone())
+    }
+
+    fn set_pending(&self, pending: Option<PendingCredential>) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.pending = pending;
+        }
+    }
+
+    /// Load the latest credential, preferring an in-memory rotated pair whose
+    /// `save` failed over the older value still on disk. Retries the save when
+    /// the disk still holds the stale credential.
+    fn load_and_reconcile(
+        &self,
+        source: &dyn CredentialSource,
+    ) -> Result<(StoredCredential, Option<String>), Error> {
+        let pending = self.pending();
+        match source.load() {
+            Ok(disk) => Ok(self.reconcile_pending(source, pending, disk)),
+            Err(error) => match pending {
+                Some(pending) => {
+                    let save_error = match source.save(&pending.tokens) {
+                        Ok(()) => {
+                            self.clear_pending();
+                            None
+                        }
+                        Err(error) => Some(format!("{error}")),
+                    };
+                    Ok((pending.credential, save_error))
+                }
+                None => Err(error),
+            },
+        }
+    }
+
+    fn reconcile_pending(
+        &self,
+        source: &dyn CredentialSource,
+        pending: Option<PendingCredential>,
+        disk: StoredCredential,
+    ) -> (StoredCredential, Option<String>) {
+        let Some(pending) = pending else {
+            return (disk, None);
+        };
+        if disk == pending.credential {
+            self.clear_pending();
+            return (disk, None);
+        }
+        if disk == pending.stale_disk {
+            return match source.save(&pending.tokens) {
+                Ok(()) => {
+                    self.clear_pending();
+                    (pending.credential, None)
+                }
+                Err(error) => (pending.credential, Some(format!("{error}"))),
+            };
+        }
+        // Another writer replaced the stale credential with a different value;
+        // treat the persisted value as authoritative.
+        self.clear_pending();
+        (disk, None)
+    }
+
+    /// Synchronous credential load used when constructing a client. Prefers a
+    /// rotated in-memory credential when the last disk save failed.
+    pub fn load(&self, source: &dyn CredentialSource) -> Result<StoredCredential, Error> {
+        self.load_and_reconcile(source)
+            .map(|(credential, _)| credential)
+    }
+
+    /// Like [`RefreshGate::load`], and also reports a failed re-save attempt.
+    pub fn load_with_status(
+        &self,
+        source: &dyn CredentialSource,
+    ) -> Result<(StoredCredential, Option<String>), Error> {
+        self.load_and_reconcile(source)
     }
 
     /// Resolve usable credentials after `failed_access_token` was rejected with
@@ -137,24 +242,41 @@ impl RefreshGate {
         refresher: &dyn TokenRefresher,
     ) -> Result<RefreshOutcome, Error> {
         let _guard = self.lock.lock().await;
-        let current = source.load()?;
+        let (current, mut save_error) = self.load_and_reconcile(source)?;
         if current.access_token != failed_access_token {
             return Ok(RefreshOutcome {
                 credential: current,
                 refreshed: false,
+                save_error,
             });
         }
         let tokens = refresher
             .refresh(&current.client_id, &current.refresh_token)
             .await?;
-        source.save(&tokens)?;
+        let credential = StoredCredential {
+            client_id: current.client_id,
+            access_token: tokens.access_token.clone(),
+            refresh_token: tokens.refresh_token.clone(),
+        };
+        let stale_disk = source.load().unwrap_or_else(|_| credential.clone());
+        match source.save(&tokens) {
+            Ok(()) => {
+                self.clear_pending();
+                save_error = None;
+            }
+            Err(error) => {
+                self.set_pending(Some(PendingCredential {
+                    credential: credential.clone(),
+                    tokens,
+                    stale_disk,
+                }));
+                save_error = Some(format!("{error}"));
+            }
+        }
         Ok(RefreshOutcome {
-            credential: StoredCredential {
-                client_id: current.client_id,
-                access_token: tokens.access_token,
-                refresh_token: tokens.refresh_token,
-            },
+            credential,
             refreshed: true,
+            save_error,
         })
     }
 }
@@ -307,7 +429,7 @@ mod tests {
     use super::*;
     use std::sync::{
         Mutex as StdMutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use std::time::Duration;
 
@@ -454,5 +576,113 @@ mod tests {
         assert_eq!(outcome.credential.access_token, "11".repeat(32));
         assert_eq!(refresher.calls.load(Ordering::SeqCst), 0);
         assert_eq!(source.saves.load(Ordering::SeqCst), 0);
+    }
+
+    struct FailingSaveSource {
+        credential: StdMutex<StoredCredential>,
+        saves: AtomicUsize,
+        save_attempts: AtomicUsize,
+        fail: AtomicBool,
+    }
+
+    impl FailingSaveSource {
+        fn new(credential: StoredCredential) -> Self {
+            Self {
+                credential: StdMutex::new(credential),
+                saves: AtomicUsize::new(0),
+                save_attempts: AtomicUsize::new(0),
+                fail: AtomicBool::new(true),
+            }
+        }
+    }
+
+    impl CredentialSource for FailingSaveSource {
+        fn load(&self) -> Result<StoredCredential, Error> {
+            Ok(self.credential.lock().unwrap().clone())
+        }
+
+        fn save(&self, tokens: &OAuthTokens) -> Result<(), Error> {
+            self.save_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(Error::InvalidResponse);
+            }
+            let mut credential = self.credential.lock().unwrap();
+            credential.access_token = tokens.access_token.clone();
+            credential.refresh_token = tokens.refresh_token.clone();
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_save_keeps_rotated_pair_in_memory_and_never_reuses_old_refresh_token() {
+        let old_access = "aa".repeat(32);
+        let old_refresh = "bb".repeat(32);
+        let source = Arc::new(FailingSaveSource::new(stored(&old_access, &old_refresh)));
+        let refresher = Arc::new(CountingRefresher {
+            calls: AtomicUsize::new(0),
+        });
+        let gate = RefreshGate::new();
+        let outcome = gate
+            .resolve_after_unauthorized(&old_access, source.as_ref(), refresher.as_ref())
+            .await
+            .unwrap();
+        assert!(outcome.refreshed);
+        assert!(outcome.save_error.is_some());
+        assert_eq!(outcome.credential.access_token, "11".repeat(32));
+        assert_eq!(outcome.credential.refresh_token, "22".repeat(32));
+        // The disk still holds the stale pair because saving failed.
+        assert_eq!(source.load().unwrap().access_token, old_access);
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+
+        // Presenting the old rejected access token again adopts the in-memory
+        // pair without presenting the old (rotated) refresh token again.
+        let adopted = gate
+            .resolve_after_unauthorized(&old_access, source.as_ref(), refresher.as_ref())
+            .await
+            .unwrap();
+        assert!(!adopted.refreshed);
+        assert!(adopted.save_error.is_some());
+        assert_eq!(adopted.credential.access_token, "11".repeat(32));
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+
+        // `load` prefers the in-memory pair over the stale disk value.
+        let loaded = gate.load(source.as_ref()).unwrap();
+        assert_eq!(loaded.access_token, "11".repeat(32));
+        assert!(source.save_attempts.load(Ordering::SeqCst) >= 3);
+
+        // Once saving succeeds, the retry persists the held pair.
+        source.fail.store(false, Ordering::SeqCst);
+        let (loaded, save_error) = gate.load_with_status(source.as_ref()).unwrap();
+        assert!(save_error.is_none());
+        assert_eq!(loaded.access_token, "11".repeat(32));
+        assert_eq!(source.load().unwrap().access_token, "11".repeat(32));
+        assert_eq!(source.load().unwrap().refresh_token, "22".repeat(32));
+        assert_eq!(source.saves.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn adopted_rotated_token_can_fall_back_to_one_real_refresh() {
+        let source = MemorySource::new(stored(&"bb".repeat(32), &"44".repeat(32)));
+        let refresher = CountingRefresher {
+            calls: AtomicUsize::new(0),
+        };
+        let gate = RefreshGate::new();
+        // Another component already rotated the disk to `bb`; adopting it skips
+        // refresh. When that adopted token is itself rejected, one more gate
+        // entry performs the real refresh exactly once.
+        let adopted = gate
+            .resolve_after_unauthorized(&"aa".repeat(32), &source, &refresher)
+            .await
+            .unwrap();
+        assert!(!adopted.refreshed);
+        assert_eq!(adopted.credential.access_token, "bb".repeat(32));
+        let refreshed = gate
+            .resolve_after_unauthorized(&"bb".repeat(32), &source, &refresher)
+            .await
+            .unwrap();
+        assert!(refreshed.refreshed);
+        assert_eq!(refreshed.credential.access_token, "11".repeat(32));
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
     }
 }

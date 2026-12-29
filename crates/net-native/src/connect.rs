@@ -308,11 +308,10 @@ pub(crate) async fn handle_admin<S: Store + Send + 'static>(
                     )
                 })
                 .await?;
-            let after = crate::interpreter::Service::snapshot_registrations(store).await?;
-            store
-                .interpreter
-                .record_registry_diff(&before, &after)
-                .await;
+            let after = crate::interpreter::Service::snapshot_registrations(store).await;
+            if let Ok(after) = &after {
+                store.interpreter.record_registry_diff(&before, after).await;
+            }
             if let Some(app) = result.app
                 && let Some(grants) = result.grants.clone()
             {
@@ -326,6 +325,9 @@ pub(crate) async fn handle_admin<S: Store + Send + 'static>(
                 .interpreter
                 .apply_detach_targets(store, &result.detached)
                 .await;
+            if let Err(error) = after {
+                tracing::warn!(%error, "failed to snapshot interpreter registrations");
+            }
             if result.app.is_some() {
                 store.changes.send_replace(());
             }

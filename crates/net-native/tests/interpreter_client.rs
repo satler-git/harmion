@@ -461,6 +461,15 @@ async fn start_fake_provider_server(
     socket: &std::path::Path,
     accepted: String,
 ) -> (Arc<FakeState>, tokio::task::JoinHandle<()>) {
+    start_fake_provider_server_with_token(socket, accepted, "bb".repeat(32), "cc".repeat(32)).await
+}
+
+async fn start_fake_provider_server_with_token(
+    socket: &std::path::Path,
+    accepted: String,
+    access_token: String,
+    refresh_token: String,
+) -> (Arc<FakeState>, tokio::task::JoinHandle<()>) {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     let state = Arc::new(FakeState {
@@ -468,8 +477,8 @@ async fn start_fake_provider_server(
         token_requests: AtomicUsize::new(0),
         token_response: TokenResponse {
             token_type: "Bearer".into(),
-            access_token: "bb".repeat(32),
-            refresh_token: "cc".repeat(32),
+            access_token,
+            refresh_token,
             expires_in: 600,
             scope: "read:all".into(),
             client_id: "33".repeat(32),
@@ -728,6 +737,72 @@ async fn client_auto_refresh_shares_one_gate_across_concurrent_calls() {
     let value = client.call("get", &[]).await.unwrap();
     assert_eq!(value["ok"], true);
     assert_eq!(state.token_requests.load(Ordering::SeqCst), 1);
+    server.abort();
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[tokio::test]
+async fn client_401_after_adopting_another_components_token_falls_back_to_one_refresh() {
+    let socket = temp_socket("fake-client-refresh-fallback");
+    let (state, server) = start_fake_provider_server_with_token(
+        &socket,
+        "dd".repeat(32),
+        "dd".repeat(32),
+        "ee".repeat(32),
+    )
+    .await;
+    let info = ConnectionInfo {
+        version: CONNECTION_INFO_VERSION,
+        cluster_id: hex(&[1; 32]),
+        node_id: hex(&[2; 32]),
+        socket: Some(socket.to_string_lossy().into_owned()),
+        endpoint: None,
+        certificate: None,
+    };
+    // The client starts with `aa`; another component already saved `bb`, which
+    // the server also rejects. The first gate entry adopts `bb`, the retry gets
+    // 401 again, and the fallback performs exactly one real refresh to `dd`.
+    let source = Arc::new(MemorySource::new(&"bb".repeat(32), &"44".repeat(32)));
+    let client = Client::new(info, [0xaa; 32]).unwrap().with_refresh(
+        Arc::clone(&source) as Arc<dyn CredentialSource>,
+        RefreshGate::new(),
+    );
+    let value = client.call("get", &[]).await.unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(state.token_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(source.saves.load(Ordering::SeqCst), 1);
+    assert_eq!(source.load().unwrap().access_token, "dd".repeat(32));
+    server.abort();
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[tokio::test]
+async fn client_does_not_refresh_twice_when_the_refreshed_token_is_also_rejected() {
+    let socket = temp_socket("fake-client-refresh-single");
+    let (state, server) = start_fake_provider_server_with_token(
+        &socket,
+        "ff".repeat(32),
+        "dd".repeat(32),
+        "ee".repeat(32),
+    )
+    .await;
+    let info = ConnectionInfo {
+        version: CONNECTION_INFO_VERSION,
+        cluster_id: hex(&[1; 32]),
+        node_id: hex(&[2; 32]),
+        socket: Some(socket.to_string_lossy().into_owned()),
+        endpoint: None,
+        certificate: None,
+    };
+    let source = Arc::new(MemorySource::new(&"aa".repeat(32), &"44".repeat(32)));
+    let client = Client::new(info, [0xaa; 32]).unwrap().with_refresh(
+        Arc::clone(&source) as Arc<dyn CredentialSource>,
+        RefreshGate::new(),
+    );
+    let error = client.call("get", &[]).await.unwrap_err();
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(state.token_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(source.saves.load(Ordering::SeqCst), 1);
     server.abort();
     let _ = std::fs::remove_file(&socket);
 }

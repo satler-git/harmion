@@ -147,7 +147,6 @@ fn status_for_code(code: &str) -> u16 {
         "unauthenticated" => 401,
         "forbidden"
         | "peer_retired"
-        | "interpreter_provider_mismatch"
         | "owner_assertion_required"
         | "owner_assertion_invalid"
         | "owner_recovery_invalid"
@@ -823,5 +822,28 @@ mod tests {
         let api = error.api().unwrap();
         assert_eq!(api.status, 409);
         assert_eq!(api.index, Some(2));
+    }
+
+    #[test]
+    fn interpreter_v2_contract_codes_map_to_contract_statuses() {
+        for (code, status) in [
+            ("invalid_request", 400),
+            ("unauthenticated", 401),
+            ("forbidden", 403),
+            ("not_found", 404),
+            ("interpreter_name_conflict", 409),
+            ("interpreter_mismatch", 409),
+            ("interpreter_not_approved", 409),
+            ("invocation_id_conflict", 409),
+            ("interpreter_cancelled", 409),
+            ("interpreter_input_too_large", 413),
+            ("interpreter_capacity", 429),
+            ("interpreter_invalid_response", 502),
+            ("interpreter_unavailable", 503),
+            ("interpreter_buffer_exhausted", 503),
+            ("interpreter_timeout", 504),
+        ] {
+            assert_eq!(status_for_code(code), status, "{code}");
+        }
     }
 }

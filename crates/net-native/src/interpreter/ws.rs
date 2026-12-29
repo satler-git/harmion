@@ -7,10 +7,14 @@ use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Response, StatusCode, header, upgrade::Upgraded};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{Duration, timeout};
 
 /// The Provider WS single-frame limit is the Interpreter v2 contract limit
 /// (1 MiB), stricter than the generic protocol frame cap.
 const MAX_BUFFERED: usize = MAX_WS_FRAME_BYTES + 14;
+/// Every outbound frame must make progress within this deadline; a Provider
+/// that stops reading must not stall the connection task indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WsError {
@@ -24,6 +28,8 @@ pub enum WsError {
     Closed,
     #[error("websocket text is not valid UTF-8")]
     InvalidUtf8,
+    #[error("websocket write timed out")]
+    Timeout,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,8 +191,17 @@ impl WsConnection {
     }
     async fn send_frame(&mut self, frame: Frame) -> Result<(), WsError> {
         let encoded = encode_frame(&frame, None).map_err(|_| WsError::Protocol("invalid frame"))?;
-        self.io.write_all(&encoded).await?;
-        self.io.flush().await?;
+        match timeout(WRITE_TIMEOUT, async {
+            self.io.write_all(&encoded).await?;
+            self.io.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(WsError::Io(error)),
+            Err(_) => return Err(WsError::Timeout),
+        }
         if frame.opcode == Opcode::Close {
             self.closed = true;
         }

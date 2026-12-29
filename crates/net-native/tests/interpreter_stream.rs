@@ -677,3 +677,35 @@ async fn chunked_response_between_8_and_32_mib_is_returned() {
         9 * 1024 * 1024
     );
 }
+
+#[tokio::test]
+async fn non_chunked_response_over_256_kib_is_rejected_as_invalid() {
+    let node = start_node().await;
+    let (provider_credential, caller_credential, provider_id, digest) = setup_provider(&node).await;
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let envelope = json!({
+        "status": "ok",
+        "data": {"blob": "x".repeat(300 * 1024)},
+        "displays": [],
+    });
+    assert!(serde_json::to_vec(&envelope).unwrap().len() > RECOMMENDED_CHUNK_BYTES);
+    let task = start_call(
+        &node.socket,
+        &caller_credential,
+        json!({"provider": "wiki/a", "input": {}, "timeout_ms": 5000}),
+    )
+    .await;
+    let invoke = read_invoke(&mut provider).await;
+    provider
+        .send_json(&rpc_result(&invoke["id"], envelope))
+        .await;
+    let response = task.await.unwrap();
+    assert_eq!(response.status, 502, "{:?}", response.body);
+    assert_eq!(response.body["error"], "interpreter_invalid_response");
+}

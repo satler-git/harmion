@@ -31,14 +31,28 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// A Provider that stops reading must not grow the node's memory without bound.
 /// The bounded queue plus a send deadline applies backpressure.
-const PROVIDER_QUEUE_DEPTH: usize = 32;
+const PROVIDER_QUEUE_DEPTH: usize = 8;
+/// Control notifications (`cancel`, `detached`, `Close`) have their own
+/// bounded queue so a full invocation queue can never drop them.
+const PROVIDER_CONTROL_DEPTH: usize = 64;
 const PROVIDER_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_PING_INTERVAL_MS: u64 = 20_000;
 const DEFAULT_PONG_TIMEOUT_MS: u64 = 10_000;
+/// Number of recent visible-scope events retained for watch history. A client
+/// whose `since_sequence` predates the retained window must resynchronize with
+/// `interpreter-list`.
+const WATCH_HISTORY_LIMIT: usize = 256;
 
 enum ProviderCommand {
     Send(Json),
     Close,
+}
+
+#[derive(Clone)]
+struct ProviderQueues {
+    commands: mpsc::Sender<ProviderCommand>,
+    control: mpsc::Sender<ProviderCommand>,
+    abort: watch::Sender<bool>,
 }
 
 enum Outcome {
@@ -181,12 +195,16 @@ impl WatchEvent {
 struct Inner {
     sessions: SessionTable,
     invocations: InvocationTable,
-    connections: BTreeMap<ConnectionId, mpsc::Sender<ProviderCommand>>,
+    connections: BTreeMap<ConnectionId, ProviderQueues>,
     waiters: BTreeMap<CallId, oneshot::Sender<Outcome>>,
     assemblies: BTreeMap<CallId, Assembly>,
+    /// Chunks moved out of `assemblies` for lock-free verification.
+    processing: BTreeSet<CallId>,
     generation_calls: BTreeMap<u64, usize>,
     next_sequence: u64,
+    authorization_epoch: u64,
     events: VecDeque<WatchEvent>,
+    watch_apps: BTreeMap<AppId, WatchAppState>,
     watch_epoch: String,
 }
 impl Inner {
@@ -197,9 +215,12 @@ impl Inner {
             connections: BTreeMap::new(),
             waiters: BTreeMap::new(),
             assemblies: BTreeMap::new(),
+            processing: BTreeSet::new(),
             generation_calls: BTreeMap::new(),
             next_sequence: 0,
+            authorization_epoch: 0,
             events: VecDeque::new(),
+            watch_apps: BTreeMap::new(),
             watch_epoch,
         }
     }
@@ -229,6 +250,7 @@ impl Inner {
     ) -> Option<(ActiveInvocation, Option<oneshot::Sender<Outcome>>)> {
         let active = self.invocations.finish(call_id)?;
         self.assemblies.remove(&call_id);
+        self.processing.remove(&call_id);
         self.decrement_generation(active.generation);
         let waiter = self.waiters.remove(&call_id);
         Some((active, waiter))
@@ -241,6 +263,7 @@ impl Inner {
         let mut waiters = Vec::new();
         for invocation in active {
             self.assemblies.remove(&invocation.call_id);
+            self.processing.remove(&invocation.call_id);
             if let Some(waiter) = self.waiters.remove(&invocation.call_id) {
                 waiters.push(waiter);
             }
@@ -249,35 +272,83 @@ impl Inner {
     }
 
     fn record_event(&mut self, kind: WatchEventKind) -> u64 {
+        if matches!(
+            kind,
+            WatchEventKind::Provider { .. } | WatchEventKind::AppGrants { .. }
+        ) {
+            self.authorization_epoch = self.authorization_epoch.wrapping_add(1);
+        }
         self.next_sequence = self.next_sequence.saturating_add(1);
         let seq = self.next_sequence;
         self.events.push_back(WatchEvent { seq, kind });
+        while self.events.len() > WATCH_HISTORY_LIMIT {
+            self.events.pop_front();
+        }
         seq
     }
 
-    fn current_visible_sequence(&self, caller: AppId, patterns: &[String]) -> u64 {
-        self.events
-            .iter()
-            .filter(|event| event.visible(caller, patterns))
-            .map(|event| event.seq)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Returns `(current_visible_sequence, changed_since)`.
-    fn visible_state(&self, caller: AppId, patterns: &[String], since: u64) -> (u64, bool) {
-        let mut current = 0;
-        let mut changed = false;
+    /// Advance one caller's visible-scope counter through the retained event
+    /// history. Events that are invisible to the caller do not advance its
+    /// sequence, so Provider activity outside its `call_patterns` cannot leak.
+    fn advance_app(&mut self, caller: AppId, patterns: &[String]) -> WatchAppState {
+        let mut state = self.watch_apps.get(&caller).copied().unwrap_or_default();
+        let earliest = self.events.front().map(|event| event.seq);
+        let gap = match earliest {
+            Some(earliest) => state.processed.saturating_add(1) < earliest,
+            None => state.processed < self.next_sequence,
+        };
+        if gap {
+            // Some events were evicted before this caller observed them. Record
+            // one conservative change and require a reset for older cursors.
+            state.sequence = state.sequence.saturating_add(1);
+            state.known_from = state.sequence;
+            state.processed = match earliest {
+                Some(earliest) => earliest.saturating_sub(1),
+                None => self.next_sequence,
+            };
+        }
         for event in &self.events {
+            if event.seq <= state.processed {
+                continue;
+            }
+            state.processed = event.seq;
             if event.visible(caller, patterns) {
-                current = current.max(event.seq);
-                if event.seq > since {
-                    changed = true;
-                }
+                state.sequence = state.sequence.saturating_add(1);
             }
         }
-        (current.max(since), changed)
+        if state.processed < self.next_sequence {
+            state.sequence = state.sequence.saturating_add(1);
+            state.known_from = state.sequence;
+            state.processed = self.next_sequence;
+        }
+        self.watch_apps.insert(caller, state);
+        state
     }
+
+    /// Returns the caller-visible sequence, whether it moved past `since`, and
+    /// whether the caller's cursor is older than the retained history.
+    fn visible_state(&mut self, caller: AppId, patterns: &[String], since: u64) -> WatchState {
+        let state = self.advance_app(caller, patterns);
+        WatchState {
+            sequence: state.sequence,
+            changed: state.sequence > since,
+            reset_required: since < state.known_from,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WatchAppState {
+    processed: u64,
+    sequence: u64,
+    known_from: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WatchState {
+    sequence: u64,
+    changed: bool,
+    reset_required: bool,
 }
 
 pub struct Service {
@@ -286,6 +357,8 @@ pub struct Service {
     events: watch::Sender<u64>,
     ping_interval_ms: AtomicU64,
     pong_timeout_ms: AtomicU64,
+    #[cfg(test)]
+    verify_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for Service {
@@ -297,7 +370,7 @@ impl Default for Service {
 impl Service {
     pub fn new() -> Self {
         let mut epoch = [0u8; 32];
-        let _ = getrandom::fill(&mut epoch);
+        getrandom::fill(&mut epoch).expect("interpreter watch epoch entropy unavailable");
         let ping = env_millis("HARMION_PROVIDER_PING_MS")
             .or_else(|| env_millis("HARMION_INTERPRETER_PING_INTERVAL_MS"))
             .unwrap_or(DEFAULT_PING_INTERVAL_MS);
@@ -310,6 +383,8 @@ impl Service {
             events: watch::channel(0).0,
             ping_interval_ms: AtomicU64::new(ping),
             pong_timeout_ms: AtomicU64::new(pong),
+            #[cfg(test)]
+            verify_hook: Mutex::new(None),
         }
     }
 
@@ -335,6 +410,67 @@ impl Service {
             .map_err(|_| Error::Transport("interpreter state poisoned".into()))
     }
 
+    fn connection_queues(&self, connection: ConnectionId) -> Option<ProviderQueues> {
+        self.lock().ok()?.connections.get(&connection).cloned()
+    }
+
+    async fn send_control_with_timeout(
+        &self,
+        connection: ConnectionId,
+        command: ProviderCommand,
+        timeout: Duration,
+    ) {
+        let Some(queues) = self.connection_queues(connection) else {
+            return;
+        };
+        match tokio::time::timeout(timeout, queues.control.send(command)).await {
+            Ok(Ok(())) => {}
+            _ => self.fail_connection(connection),
+        }
+    }
+
+    async fn send_control(&self, connection: ConnectionId, command: ProviderCommand) {
+        self.send_control_with_timeout(connection, command, PROVIDER_SEND_TIMEOUT)
+            .await;
+    }
+
+    fn send_control_now(&self, connection: ConnectionId, command: ProviderCommand) {
+        let Some(queues) = self.connection_queues(connection) else {
+            return;
+        };
+        if queues.control.try_send(command).is_err() {
+            self.fail_connection(connection);
+        }
+    }
+
+    /// Stop a Provider connection whose control queue can no longer accept
+    /// notifications. In-flight calls fail with 503; the connection task is
+    /// signalled to close and the normal close path records connection events.
+    fn fail_connection(&self, connection: ConnectionId) {
+        let waiters = {
+            let Ok(mut inner) = self.lock() else {
+                return;
+            };
+            if let Some(queues) = inner.connections.remove(&connection) {
+                let _ = queues.abort.send_replace(true);
+            }
+            let generations: Vec<u64> = inner
+                .sessions
+                .sessions_for_connection(connection)
+                .into_iter()
+                .map(|session| session.generation)
+                .collect();
+            let mut waiters = Vec::new();
+            for generation in generations {
+                waiters.extend(inner.fail_generation(generation));
+            }
+            waiters
+        };
+        for waiter in waiters {
+            let _ = waiter.send(Outcome::Unavailable);
+        }
+    }
+
     fn emit_event(&self, kind: WatchEventKind) {
         let seq = {
             let Ok(mut inner) = self.lock() else { return };
@@ -351,56 +487,37 @@ impl Service {
     /// permitted by its `call_patterns` (or all of them when revoked).
     pub(crate) async fn app_changed<S: Store + Send + 'static>(
         &self,
-        store: &SharedStore<S>,
+        _store: &SharedStore<S>,
         app: AppId,
         grants: &Grants,
         revoked: bool,
     ) {
-        let active: Vec<(CallId, ProviderId)> = {
+        let active: Vec<CallId> = {
             let Ok(inner) = self.lock() else { return };
             inner
                 .waiters
                 .keys()
                 .filter_map(|call_id| {
                     let active = inner.invocations.get(*call_id)?;
-                    (active.app == app).then_some((*call_id, active.provider))
+                    (active.app == app).then_some(*call_id)
                 })
                 .collect()
         };
         if active.is_empty() && !revoked {
             return;
         }
-        let names = if active.is_empty() {
-            BTreeMap::new()
-        } else {
-            store
-                .run(|s| {
-                    s.transaction(|tx| {
-                        let mut names = BTreeMap::new();
-                        for registration in tx.interpreter_registrations()? {
-                            names.insert(registration.provider, registration.name);
-                        }
-                        Ok(names)
-                    })
-                })
-                .await
-                .unwrap_or_default()
-        };
         let mut failures = Vec::new();
         let mut cancels = Vec::new();
         let mut closes = Vec::new();
         {
             let Ok(mut inner) = self.lock() else { return };
-            for (call_id, provider) in active {
-                let Some(name) = names.get(&provider) else {
-                    continue;
-                };
-                if !revoked && wire::patterns_match(&grants.call_patterns, name) {
-                    continue;
-                }
+            for call_id in active {
                 let Some(active) = inner.invocations.get(call_id).cloned() else {
                     continue;
                 };
+                if !revoked && wire::patterns_match(&grants.call_patterns, &active.name) {
+                    continue;
+                }
                 let connection = inner
                     .sessions
                     .session(active.generation)
@@ -418,20 +535,20 @@ impl Service {
                         },
                     ));
                 }
-                if let Some(sender) =
-                    connection.and_then(|connection| inner.connections.get(&connection))
+                if let Some(connection) = connection
+                    && inner.connections.contains_key(&connection)
                 {
-                    cancels.push((sender.clone(), cancel_message(call_id)));
+                    cancels.push((connection, cancel_message(call_id)));
                 }
             }
             if revoked {
-                for (connection, sender) in &inner.connections {
+                for connection in inner.connections.keys() {
                     if inner
                         .sessions
                         .connection(*connection)
                         .is_some_and(|connection| connection.app == app)
                     {
-                        closes.push(sender.clone());
+                        closes.push(*connection);
                     }
                 }
             }
@@ -439,11 +556,12 @@ impl Service {
         for (waiter, outcome) in failures {
             let _ = waiter.send(outcome);
         }
-        for (sender, message) in cancels {
-            let _ = sender.try_send(ProviderCommand::Send(message));
+        for (connection, message) in cancels {
+            self.send_control(connection, ProviderCommand::Send(message))
+                .await;
         }
-        for sender in closes {
-            let _ = sender.try_send(ProviderCommand::Close);
+        for connection in closes {
+            self.send_control(connection, ProviderCommand::Close).await;
         }
     }
 
@@ -594,31 +712,40 @@ impl Service {
         let caller = store
             .run(move |s| registry::caller(s, &auth, SystemHost.now_micros()))
             .await?;
-        let (watch_epoch, sequence) = {
-            let inner = self.lock()?;
-            (
-                inner.watch_epoch.clone(),
-                inner.current_visible_sequence(caller.app, &caller.grants.call_patterns),
-            )
-        };
-        let records = store
-            .run(move |s| registry::list(s, &credential, SystemHost.now_micros()))
-            .await?;
-        let inner = self.lock()?;
-        let providers = records
-            .iter()
-            .map(|record| {
-                record
-                    .summary(inner.sessions.is_connected(record.registration.provider))
-                    .map_err(Error::Node)
+        // The list, connection states, and visible sequence must describe the
+        // same point in time. Retry when a visible registry event lands while
+        // the DB read is in flight.
+        for attempt in 0..3 {
+            let (watch_epoch, seq_before) = {
+                let mut inner = self.lock()?;
+                let state = inner.advance_app(caller.app, &caller.grants.call_patterns);
+                (inner.watch_epoch.clone(), state.sequence)
+            };
+            let list_credential = credential.clone();
+            let records = store
+                .run(move |s| registry::list(s, &list_credential, SystemHost.now_micros()))
+                .await?;
+            let mut inner = self.lock()?;
+            let state = inner.advance_app(caller.app, &caller.grants.call_patterns);
+            if state.sequence != seq_before && attempt < 2 {
+                continue;
+            }
+            let providers = records
+                .iter()
+                .map(|record| {
+                    record
+                        .summary(inner.sessions.is_connected(record.registration.provider))
+                        .map_err(Error::Node)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(serde_json::to_value(ListResponse {
+                watch_epoch,
+                sequence: state.sequence.to_string(),
+                providers,
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(serde_json::to_value(ListResponse {
-            watch_epoch,
-            sequence: sequence.to_string(),
-            providers,
-        })
-        .map_err(|_| harmion_node::Error::InvalidRequest)?)
+            .map_err(|_| harmion_node::Error::InvalidRequest)?);
+        }
+        Err(harmion_node::Error::InvalidRequest.into())
     }
 
     async fn describe<S: Store + Send + 'static>(
@@ -672,7 +799,7 @@ impl Service {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(request.wait_ms);
         loop {
             let response = {
-                let inner = self.lock()?;
+                let mut inner = self.lock()?;
                 if inner.watch_epoch != request.watch_epoch {
                     Some(WatchResponse {
                         reset_required: true,
@@ -681,20 +808,27 @@ impl Service {
                         changed: true,
                     })
                 } else {
-                    let (sequence, changed) =
+                    let state =
                         inner.visible_state(caller.app, &caller.grants.call_patterns, since);
-                    if changed {
+                    if state.reset_required {
+                        Some(WatchResponse {
+                            reset_required: true,
+                            watch_epoch: inner.watch_epoch.clone(),
+                            sequence: "0".to_owned(),
+                            changed: true,
+                        })
+                    } else if state.changed {
                         Some(WatchResponse {
                             reset_required: false,
                             watch_epoch: inner.watch_epoch.clone(),
-                            sequence: sequence.to_string(),
+                            sequence: state.sequence.to_string(),
                             changed: true,
                         })
                     } else if tokio::time::Instant::now() >= deadline {
                         Some(WatchResponse {
                             reset_required: false,
                             watch_epoch: inner.watch_epoch.clone(),
-                            sequence: sequence.to_string(),
+                            sequence: state.sequence.to_string(),
                             changed: false,
                         })
                     } else {
@@ -712,7 +846,7 @@ impl Service {
                 Ok(Err(_)) => return Err(harmion_node::Error::InvalidRequest.into()),
                 Err(_) => {
                     let response = {
-                        let inner = self.lock()?;
+                        let mut inner = self.lock()?;
                         if inner.watch_epoch != request.watch_epoch {
                             WatchResponse {
                                 reset_required: true,
@@ -721,16 +855,25 @@ impl Service {
                                 changed: true,
                             }
                         } else {
-                            let (sequence, changed) = inner.visible_state(
+                            let state = inner.visible_state(
                                 caller.app,
                                 &caller.grants.call_patterns,
                                 since,
                             );
-                            WatchResponse {
-                                reset_required: false,
-                                watch_epoch: inner.watch_epoch.clone(),
-                                sequence: sequence.to_string(),
-                                changed,
+                            if state.reset_required {
+                                WatchResponse {
+                                    reset_required: true,
+                                    watch_epoch: inner.watch_epoch.clone(),
+                                    sequence: "0".to_owned(),
+                                    changed: true,
+                                }
+                            } else {
+                                WatchResponse {
+                                    reset_required: false,
+                                    watch_epoch: inner.watch_epoch.clone(),
+                                    sequence: state.sequence.to_string(),
+                                    changed: state.changed,
+                                }
                             }
                         }
                     };
@@ -752,9 +895,14 @@ impl Service {
         let outcome = store
             .run(move |s| registry::register(s, &mut SystemHost, &credential, manifest))
             .await?;
-        let after = Self::snapshot_registrations(store).await?;
-        self.record_registry_diff(&before, &after).await;
+        let after = Self::snapshot_registrations(store).await;
+        if let Ok(after) = &after {
+            self.record_registry_diff(&before, after).await;
+        }
         self.apply_detach_targets(store, &outcome.detached).await;
+        if let Err(error) = after {
+            tracing::warn!(%error, "failed to snapshot interpreter registrations");
+        }
         let digest = outcome.registration.manifest_digest()?;
         Ok(serde_json::to_value(RegisterResponse {
             provider_id: outcome.registration.provider,
@@ -779,9 +927,14 @@ impl Service {
                 registry::unregister(s, &credential, SystemHost.now_micros(), request.provider_id)
             })
             .await?;
-        let after = Self::snapshot_registrations(store).await?;
-        self.record_registry_diff(&before, &after).await;
+        let after = Self::snapshot_registrations(store).await;
+        if let Ok(after) = &after {
+            self.record_registry_diff(&before, after).await;
+        }
         self.apply_detach_targets(store, &outcome.detached).await;
+        if let Err(error) = after {
+            tracing::warn!(%error, "failed to snapshot interpreter registrations");
+        }
         Ok(serde_json::to_value(UnregisterResponse {
             unregistered: true,
             provider_id: outcome.registration.provider,
@@ -912,9 +1065,14 @@ impl Service {
                         )
                     })
                     .await?;
-                let after = Self::snapshot_registrations(store).await?;
-                self.record_registry_diff(&before, &after).await;
+                let after = Self::snapshot_registrations(store).await;
+                if let Ok(after) = &after {
+                    self.record_registry_diff(&before, after).await;
+                }
                 self.apply_detach_targets(store, &outcome.detached).await;
+                if let Err(error) = after {
+                    tracing::warn!(%error, "failed to snapshot interpreter registrations");
+                }
                 Ok(json!({
                     "provider_id": outcome.registration.provider,
                     "name": outcome.registration.name,
@@ -929,9 +1087,14 @@ impl Service {
                 let outcome = store
                     .run(move |s| registry::revoke(s, &mut SystemHost, Actor::Owner, provider))
                     .await?;
-                let after = Self::snapshot_registrations(store).await?;
-                self.record_registry_diff(&before, &after).await;
+                let after = Self::snapshot_registrations(store).await;
+                if let Ok(after) = &after {
+                    self.record_registry_diff(&before, after).await;
+                }
                 self.apply_detach_targets(store, &outcome.detached).await;
+                if let Err(error) = after {
+                    tracing::warn!(%error, "failed to snapshot interpreter registrations");
+                }
                 Ok(json!({
                     "provider_id": outcome.registration.provider,
                     "name": outcome.registration.name,
@@ -949,10 +1112,28 @@ impl Service {
         credential: Credential,
         request: CallRequest,
     ) -> Result<Json, Error> {
+        let started_at = SystemHost.now_micros();
+        let audit_credential = credential.clone();
+        let audit_request = request.clone();
         let prepared = store
             .run(move |s| invocation::prepare_call(s, &mut SystemHost, &credential, &request))
-            .await?;
-        self.dispatch(store, prepared).await
+            .await;
+        match prepared {
+            Ok(prepared) => self.dispatch(store, prepared).await,
+            Err(error) => {
+                if let Error::Node(node_error) = &error {
+                    record_prepare_failure_audit(
+                        store,
+                        &audit_credential,
+                        &audit_request,
+                        node_error,
+                        started_at,
+                    )
+                    .await;
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn dispatch<S: Store + Send + 'static>(
@@ -974,6 +1155,18 @@ impl Service {
             timeout_ms,
             max_concurrency,
         } = prepared;
+        let started_at = SystemHost.now_micros();
+        let audit_base = InterpreterAudit {
+            at: started_at,
+            caller_app_id: caller,
+            provider_id: provider,
+            name: provider_name.clone(),
+            owner_app_id,
+            manifest_digest: manifest_digest.clone(),
+            invocation_id,
+            status: String::new(),
+            duration_ms: 0,
+        };
         let invoke = wire::rpc_request(
             &serde_json::to_value(call_id).map_err(invalid_json)?,
             wire::RPC_INVOKE,
@@ -990,48 +1183,99 @@ impl Service {
             .map_err(invalid_json)?,
         );
         if serde_json::to_vec(&invoke).map_err(invalid_json)?.len() > wire::MAX_WS_FRAME_BYTES {
+            record_early_audit(store, &audit_base, "input_too_large", started_at).await;
             return Err(harmion_node::Error::InterpreterInputTooLarge.into());
         }
-        let now = SystemHost.now_micros();
-        let deadline = now.saturating_add((timeout_ms as i64).saturating_mul(1_000));
-        let (sender, waiter) = {
-            let mut inner = self.lock()?;
-            let session = inner
-                .sessions
-                .active_session(provider)
-                .cloned()
-                .ok_or(harmion_node::Error::InterpreterUnavailable)?;
-            if session.manifest_digest != manifest_digest {
-                return Err(harmion_node::Error::InterpreterUnavailable.into());
+        let call_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut attempts = 0u8;
+        let (sender, waiter, now) = loop {
+            enum Step {
+                Retry,
+                Fail(&'static str, harmion_node::Error),
+                Ready(
+                    mpsc::Sender<ProviderCommand>,
+                    oneshot::Receiver<Outcome>,
+                    i64,
+                ),
             }
-            let sender = inner
-                .connections
-                .get(&session.connection)
-                .cloned()
-                .ok_or(harmion_node::Error::InterpreterUnavailable)?;
-            inner
-                .invocations
-                .begin(
-                    ActiveInvocation {
-                        call_id,
-                        invocation_id,
-                        app: caller,
-                        provider,
-                        generation: session.generation,
-                        manifest_digest: manifest_digest.clone(),
-                        started_at: now,
-                        deadline,
-                    },
-                    max_concurrency,
-                )
-                .map_err(|error| Error::Node(harmion_node::Error::from(error)))?;
-            *inner
-                .generation_calls
-                .entry(session.generation)
-                .or_insert(0) += 1;
-            let (tx, rx) = oneshot::channel();
-            inner.waiters.insert(call_id, tx);
-            (sender, rx)
+            let epoch_before = self.lock()?.authorization_epoch;
+            if let Err(error) =
+                validate_call(store, caller, &provider_name, provider, &manifest_digest).await
+            {
+                record_early_audit(store, &audit_base, audit_status(&error), started_at).await;
+                return Err(error);
+            }
+            let step = {
+                let mut inner = self.lock()?;
+                if inner.authorization_epoch != epoch_before && attempts < 3 {
+                    Step::Retry
+                } else {
+                    match inner.sessions.active_session(provider).cloned() {
+                        Some(session) if session.manifest_digest == manifest_digest => {
+                            let sender = inner
+                                .connections
+                                .get(&session.connection)
+                                .map(|queues| queues.commands.clone());
+                            match sender {
+                                None => Step::Fail(
+                                    "unavailable",
+                                    harmion_node::Error::InterpreterUnavailable,
+                                ),
+                                Some(sender) => {
+                                    let now = SystemHost.now_micros();
+                                    let deadline = now
+                                        .saturating_add((timeout_ms as i64).saturating_mul(1_000));
+                                    match inner.invocations.begin(
+                                        ActiveInvocation {
+                                            call_id,
+                                            invocation_id,
+                                            app: caller,
+                                            provider,
+                                            name: provider_name.clone(),
+                                            generation: session.generation,
+                                            manifest_digest: manifest_digest.clone(),
+                                            started_at: now,
+                                            deadline,
+                                        },
+                                        max_concurrency,
+                                    ) {
+                                        Ok(()) => {
+                                            *inner
+                                                .generation_calls
+                                                .entry(session.generation)
+                                                .or_insert(0) += 1;
+                                            let (tx, rx) = oneshot::channel();
+                                            inner.waiters.insert(call_id, tx);
+                                            Step::Ready(sender, rx, now)
+                                        }
+                                        Err(error) => {
+                                            let node_error = harmion_node::Error::from(error);
+                                            Step::Fail(
+                                                audit_status_for_node(&node_error),
+                                                node_error,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => Step::Fail("unavailable", harmion_node::Error::InterpreterUnavailable),
+                    }
+                }
+            };
+            match step {
+                Step::Retry => {
+                    attempts += 1;
+                    continue;
+                }
+                Step::Fail(status, node_error) => {
+                    record_early_audit(store, &audit_base, status, started_at).await;
+                    return Err(Error::Node(node_error));
+                }
+                Step::Ready(sender, waiter, now) => {
+                    break (sender, waiter, now);
+                }
+            }
         };
         let audit = InterpreterAudit {
             at: now,
@@ -1052,23 +1296,30 @@ impl Service {
             started_at: now,
             armed: true,
         };
-        let send_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let sent =
-            tokio::time::timeout_at(send_deadline, sender.send(ProviderCommand::Send(invoke)))
+            tokio::time::timeout_at(call_deadline, sender.send(ProviderCommand::Send(invoke)))
                 .await;
-        if !matches!(sent, Ok(Ok(()))) {
-            self.abort_local(call_id);
-            guard.armed = false;
-            guard.record("unavailable").await;
-            return Err(harmion_node::Error::InterpreterUnavailable.into());
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.abort_local(call_id);
+                guard.armed = false;
+                guard.record("unavailable").await;
+                return Err(harmion_node::Error::InterpreterUnavailable.into());
+            }
+            Err(_) => {
+                self.abort_local(call_id);
+                guard.armed = false;
+                guard.record("timeout").await;
+                return Err(harmion_node::Error::InterpreterTimeout.into());
+            }
         }
-        let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let mut waiter = waiter;
-        let outcome = match tokio::time::timeout_at(wait_deadline, &mut waiter).await {
+        let outcome = match tokio::time::timeout_at(call_deadline, &mut waiter).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => Outcome::Unavailable,
             Err(_) => {
-                if self.expire_local(call_id)? {
+                if self.expire_local(call_id).await? {
                     guard.armed = false;
                     guard.record("timeout").await;
                     return Err(harmion_node::Error::InterpreterTimeout.into());
@@ -1155,21 +1406,20 @@ impl Service {
                 .session(active.generation)
                 .map(|session| session.connection);
             inner.assemblies.remove(&active.call_id);
+            inner.processing.remove(&active.call_id);
             inner.decrement_generation(active.generation);
             let waiter = inner.waiters.remove(&active.call_id);
-            let cancel_message = connection.and_then(|connection| {
-                inner
-                    .connections
-                    .get(&connection)
-                    .map(|sender| (sender.clone(), cancel_message(active.call_id)))
-            });
+            let cancel_message = connection
+                .filter(|connection| inner.connections.contains_key(connection))
+                .map(|connection| (connection, cancel_message(active.call_id)));
             (waiter, cancel_message)
         };
         if let Some(waiter) = waiter {
             let _ = waiter.send(Outcome::Cancelled);
         }
-        if let Some((sender, message)) = cancel_message {
-            let _ = sender.try_send(ProviderCommand::Send(message));
+        if let Some((connection, message)) = cancel_message {
+            self.send_control(connection, ProviderCommand::Send(message))
+                .await;
         }
         Ok(
             serde_json::to_value(wire::CancelResponse { cancelled: true })
@@ -1177,7 +1427,7 @@ impl Service {
         )
     }
 
-    fn expire_local(&self, call_id: CallId) -> Result<bool, Error> {
+    async fn expire_local(&self, call_id: CallId) -> Result<bool, Error> {
         let cancel = {
             let mut inner = self.lock()?;
             let Some(active) = inner.invocations.get(call_id).cloned() else {
@@ -1190,31 +1440,34 @@ impl Service {
             let Some(_) = inner.take_call(call_id) else {
                 return Ok(false);
             };
-            connection.and_then(|connection| {
-                inner
-                    .connections
-                    .get(&connection)
-                    .map(|sender| (sender.clone(), cancel_message(active.call_id)))
-            })
+            connection
+                .filter(|connection| inner.connections.contains_key(connection))
+                .map(|connection| (connection, cancel_message(active.call_id)))
         };
-        if let Some((sender, message)) = cancel {
-            let _ = sender.try_send(ProviderCommand::Send(message));
+        if let Some((connection, message)) = cancel {
+            self.send_control(connection, ProviderCommand::Send(message))
+                .await;
         }
         Ok(true)
     }
 
     fn abort_local(&self, call_id: CallId) {
-        let Ok(mut inner) = self.lock() else { return };
-        let Some(active) = inner.invocations.get(call_id).cloned() else {
-            return;
+        let cancel = {
+            let Ok(mut inner) = self.lock() else { return };
+            let Some(active) = inner.invocations.get(call_id).cloned() else {
+                return;
+            };
+            let connection = inner
+                .sessions
+                .session(active.generation)
+                .map(|session| session.connection);
+            let _ = inner.take_call(call_id);
+            connection
+                .filter(|connection| inner.connections.contains_key(connection))
+                .map(|connection| (connection, cancel_message(active.call_id)))
         };
-        let connection = inner
-            .sessions
-            .session(active.generation)
-            .map(|session| session.connection);
-        let _ = inner.take_call(call_id);
-        if let Some(sender) = connection.and_then(|connection| inner.connections.get(&connection)) {
-            let _ = sender.try_send(ProviderCommand::Send(cancel_message(active.call_id)));
+        if let Some((connection, message)) = cancel {
+            self.send_control_now(connection, ProviderCommand::Send(message));
         }
     }
 
@@ -1262,7 +1515,7 @@ impl Service {
                 }
             }
         }
-        self.enqueue_notifications(&notifications);
+        self.enqueue_notifications(&notifications).await;
         for waiter in failed {
             let _ = waiter.send(Outcome::Unavailable);
         }
@@ -1272,15 +1525,22 @@ impl Service {
         }
     }
 
-    fn enqueue_notifications(&self, notifications: &[(ConnectionId, Json)]) {
+    async fn enqueue_notifications(&self, notifications: &[(ConnectionId, Json)]) {
         if notifications.is_empty() {
             return;
         }
-        let Ok(inner) = self.lock() else { return };
-        for (connection, value) in notifications {
-            if let Some(sender) = inner.connections.get(connection) {
-                let _ = sender.try_send(ProviderCommand::Send(value.clone()));
+        let mut pending = Vec::with_capacity(notifications.len());
+        {
+            let Ok(inner) = self.lock() else { return };
+            for (connection, value) in notifications {
+                if inner.connections.contains_key(connection) {
+                    pending.push((*connection, value.clone()));
+                }
             }
+        }
+        for (connection, value) in pending {
+            self.send_control(connection, ProviderCommand::Send(value))
+                .await;
         }
     }
 
@@ -1294,12 +1554,21 @@ impl Service {
     ) -> Result<(), Error> {
         let mut ws = WsConnection::accept(upgrade).await.map_err(ws_error)?;
         let now = SystemHost.now_micros();
-        let (connection, mut rx) = {
+        let (connection, mut rx, mut control_rx, mut abort_rx) = {
             let mut inner = self.lock()?;
             let connection = inner.sessions.open_connection(app, now);
             let (tx, rx) = mpsc::channel(PROVIDER_QUEUE_DEPTH);
-            inner.connections.insert(connection.id, tx);
-            (connection, rx)
+            let (control_tx, control_rx) = mpsc::channel(PROVIDER_CONTROL_DEPTH);
+            let (abort_tx, abort_rx) = watch::channel(false);
+            inner.connections.insert(
+                connection.id,
+                ProviderQueues {
+                    commands: tx,
+                    control: control_tx,
+                    abort: abort_tx,
+                },
+            );
+            (connection, rx, control_rx, abort_rx)
         };
         let ping_interval = self.ping_interval();
         let pong_timeout = self.pong_timeout();
@@ -1311,6 +1580,25 @@ impl Service {
         let mut result: Result<(), Error> = Ok(());
         loop {
             tokio::select! {
+                biased;
+                _ = abort_rx.changed() => {
+                    close = (1001, "forced close".to_owned());
+                    break;
+                }
+                outgoing = control_rx.recv() => {
+                    match outgoing {
+                        Some(ProviderCommand::Send(value)) => {
+                            if send_json(&mut ws, &value).await.is_err() {
+                                close = (1001, "write failed".to_owned());
+                                break;
+                            }
+                        }
+                        Some(ProviderCommand::Close) | None => {
+                            close = (1000, "closed".to_owned());
+                            break;
+                        }
+                    }
+                }
                 _ = heartbeat.tick() => {
                     if pong_deadline.is_none() {
                         if ws.send_ping().await.is_err() {
@@ -1332,19 +1620,38 @@ impl Service {
                 incoming = ws.read_message() => {
                     match incoming {
                         Ok(WsMessage::Text(text)) => {
-                            match self.handle_provider_text(
-                                &mut ws,
-                                &store,
-                                connection.id,
-                                app,
-                                &text,
-                            ).await {
-                                Ok(true) => {}
-                                Ok(false) => {
+                            let handled = {
+                                let pong = async {
+                                    match pong_deadline {
+                                        Some(deadline) => {
+                                            tokio::time::sleep_until(deadline).await;
+                                        }
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                };
+                                tokio::select! {
+                                    biased;
+                                    _ = pong => None,
+                                    result = self.handle_provider_text(
+                                        &mut ws,
+                                        &store,
+                                        connection.id,
+                                        app,
+                                        &text,
+                                    ) => Some(result),
+                                }
+                            };
+                            match handled {
+                                None => {
+                                    close = (1001, "pong timeout".to_owned());
+                                    break;
+                                }
+                                Some(Ok(true)) => {}
+                                Some(Ok(false)) => {
                                     close = (1000, "closed".to_owned());
                                     break;
                                 }
-                                Err(error) => {
+                                Some(Err(error)) => {
                                     result = Err(error);
                                     close = (1002, "protocol error".to_owned());
                                     break;
@@ -1352,6 +1659,12 @@ impl Service {
                             }
                         }
                         Ok(WsMessage::Pong) => {
+                            if pong_deadline
+                                .is_some_and(|deadline| tokio::time::Instant::now() > deadline)
+                            {
+                                close = (1001, "pong timeout".to_owned());
+                                break;
+                            }
                             pong_deadline = None;
                         }
                         Ok(WsMessage::Binary(_)) => {
@@ -1524,20 +1837,7 @@ impl Service {
                     {
                         Ok(registration) => registration,
                         Err(error) => {
-                            let (code, message) = match error {
-                                Error::Node(harmion_node::Error::InterpreterProviderMismatch) => {
-                                    (wire::RPC_PROVIDER_MISMATCH, "provider mismatch")
-                                }
-                                Error::Node(harmion_node::Error::InterpreterMismatch) => {
-                                    (wire::RPC_DIGEST_MISMATCH, "manifest digest mismatch")
-                                }
-                                Error::Node(
-                                    harmion_node::Error::InterpreterNotApproved
-                                    | harmion_node::Error::NotFound
-                                    | harmion_node::Error::Forbidden,
-                                ) => (wire::RPC_NOT_APPROVED, "not approved"),
-                                _ => (wire::RPC_INTERNAL_ERROR, "attach failed"),
-                            };
+                            let (code, message) = attach_rejection(&error);
                             let error = wire::rpc_error(&id, code, message);
                             let _ = send_json(ws, &error).await;
                             return Ok(true);
@@ -1583,6 +1883,37 @@ impl Service {
                             return Ok(false);
                         }
                     };
+                    // The authorization read above and the session insert below
+                    // are not atomic. Re-check the registration after inserting
+                    // so a concurrent revoke/supersede cannot leave an orphan
+                    // attach active (TOCTOU).
+                    if let Err(error) = self
+                        .authorize_attach(
+                            store,
+                            app,
+                            SystemHost.now_micros(),
+                            params.provider_id,
+                            &params.manifest_digest,
+                        )
+                        .await
+                    {
+                        let waiters = {
+                            let mut inner = self.lock()?;
+                            let removed = inner.sessions.detach(connection, params.provider_id);
+                            let mut waiters = Vec::new();
+                            for session in &removed {
+                                waiters.extend(inner.fail_generation(session.generation));
+                            }
+                            waiters
+                        };
+                        for waiter in waiters {
+                            let _ = waiter.send(Outcome::Unavailable);
+                        }
+                        let (code, message) = attach_rejection(&error);
+                        let error = wire::rpc_error(&id, code, message);
+                        let _ = send_json(ws, &error).await;
+                        return Ok(true);
+                    }
                     let detached = attached.detached;
                     let attached = attached.session;
                     let result = wire::rpc_result(
@@ -1602,7 +1933,7 @@ impl Service {
                         .iter()
                         .map(|event| (event.connection, detached_notification(event)))
                         .collect();
-                    self.enqueue_notifications(&notifications);
+                    self.enqueue_notifications(&notifications).await;
                     if !was_connected && attached.connection == connection {
                         self.record_connection_event(
                             registration.app,
@@ -1640,6 +1971,13 @@ impl Service {
                     for waiter in waiters {
                         let _ = waiter.send(Outcome::Unavailable);
                     }
+                    self.note_connection_event(
+                        store,
+                        params.provider_id,
+                        was_connected,
+                        is_connected,
+                    )
+                    .await;
                     let result = wire::rpc_result(
                         &id,
                         serde_json::to_value(wire::DetachResult {
@@ -1648,17 +1986,7 @@ impl Service {
                         })
                         .map_err(invalid_json)?,
                     );
-                    if send_json(ws, &result).await.is_err() {
-                        return Ok(false);
-                    }
-                    self.note_connection_event(
-                        store,
-                        params.provider_id,
-                        was_connected,
-                        is_connected,
-                    )
-                    .await;
-                    Ok(true)
+                    Ok(send_json(ws, &result).await.is_ok())
                 }
                 _ => {
                     let error =
@@ -1678,11 +2006,18 @@ impl Service {
                             .as_object()
                             .is_some_and(|object| object.contains_key("chunked"))
                         {
-                            self.finish_chunked(connection, call_id, value);
+                            self.finish_chunked(connection, call_id, value).await;
                         } else {
-                            let outcome = match wire::decode_provider_result(value) {
-                                Ok(outcome) => Outcome::Success(outcome),
-                                Err(_) => Outcome::InvalidResponse,
+                            let encoded_len = serde_json::to_vec(&value)
+                                .map(|bytes| bytes.len())
+                                .unwrap_or(usize::MAX);
+                            let outcome = if encoded_len > wire::RECOMMENDED_CHUNK_BYTES {
+                                Outcome::InvalidResponse
+                            } else {
+                                match wire::decode_provider_result(value) {
+                                    Ok(outcome) => Outcome::Success(outcome),
+                                    Err(_) => Outcome::InvalidResponse,
+                                }
                             };
                             self.complete_call(connection, call_id, outcome);
                         }
@@ -1696,7 +2031,7 @@ impl Service {
             RpcMessage::Notification { method, params } => {
                 match method.as_str() {
                     wire::RPC_RESULT_START => {
-                        self.handle_result_start(connection, params);
+                        self.handle_result_start(connection, params).await;
                     }
                     wire::RPC_RESULT_CHUNK => {
                         self.handle_result_chunk(connection, params);
@@ -1725,7 +2060,7 @@ impl Service {
         Some(active)
     }
 
-    fn handle_result_start(&self, connection: ConnectionId, params: Json) {
+    async fn handle_result_start(&self, connection: ConnectionId, params: Json) {
         let params: ResultStartParams = match serde_json::from_value(params) {
             Ok(params) => params,
             Err(_) => return,
@@ -1733,7 +2068,7 @@ impl Service {
         let call_id = params.call_id;
         let mut failed: Option<oneshot::Sender<Outcome>> = None;
         let mut buffer_exhausted = false;
-        let mut cancel: Option<(mpsc::Sender<ProviderCommand>, Json)> = None;
+        let mut cancel: Option<(ConnectionId, Json)> = None;
         {
             let Ok(mut inner) = self.lock() else { return };
             let Some(active) = self.active_for_connection(&inner, connection, call_id) else {
@@ -1741,6 +2076,7 @@ impl Service {
             };
             if wire::validate_result_start(&params).is_err()
                 || inner.assemblies.contains_key(&call_id)
+                || inner.processing.contains(&call_id)
             {
                 if let Some((_, waiter)) = inner.take_call(call_id) {
                     failed = waiter;
@@ -1768,17 +2104,18 @@ impl Service {
                         if let Some((_, waiter)) = inner.take_call(call_id) {
                             failed = waiter;
                         }
-                        if let Some(sender) =
-                            connection.and_then(|connection| inner.connections.get(&connection))
+                        if let Some(connection) = connection
+                            && inner.connections.contains_key(&connection)
                         {
-                            cancel = Some((sender.clone(), cancel_message(call_id)));
+                            cancel = Some((connection, cancel_message(call_id)));
                         }
                     }
                 }
             }
         }
-        if let Some((sender, message)) = cancel {
-            let _ = sender.try_send(ProviderCommand::Send(message));
+        if let Some((connection, message)) = cancel {
+            self.send_control(connection, ProviderCommand::Send(message))
+                .await;
         }
         if let Some(waiter) = failed {
             let outcome = if buffer_exhausted {
@@ -1806,6 +2143,7 @@ impl Service {
                 return;
             }
             let invalid = wire::validate_result_chunk(&params).is_err()
+                || inner.processing.contains(&call_id)
                 || inner.assemblies.get(&call_id).is_none_or(|assembly| {
                     params.seq != assembly.payloads.len() as u64
                         || assembly.payloads.len() as u64 >= assembly.chunks
@@ -1828,7 +2166,7 @@ impl Service {
         }
     }
 
-    fn finish_chunked(&self, connection: ConnectionId, call_id: CallId, value: Json) {
+    async fn finish_chunked(&self, connection: ConnectionId, call_id: CallId, value: Json) {
         let result: ChunkedResult = match serde_json::from_value(value) {
             Ok(result) => result,
             Err(_) => {
@@ -1836,9 +2174,7 @@ impl Service {
                 return;
             }
         };
-        let mut outcome = Outcome::InvalidResponse;
-        let mut waiter: Option<oneshot::Sender<Outcome>> = None;
-        {
+        let assembly = {
             let Ok(mut inner) = self.lock() else { return };
             if self
                 .active_for_connection(&inner, connection, call_id)
@@ -1846,46 +2182,80 @@ impl Service {
             {
                 return;
             }
-            if wire::validate_chunked_result(&result).is_err() {
-                if let Some((_, sender)) = inner.take_call(call_id) {
-                    waiter = sender;
-                }
-            } else {
-                let valid = inner.assemblies.get(&call_id).is_some_and(|assembly| {
+            let valid = wire::validate_chunked_result(&result).is_ok()
+                && !inner.processing.contains(&call_id)
+                && inner.assemblies.get(&call_id).is_some_and(|assembly| {
                     assembly.payloads.len() as u64 == assembly.chunks
                         && assembly.received_bytes == assembly.total_bytes
                         && assembly.total_bytes == result.total_bytes
                 });
-                if !valid {
-                    if let Some((_, sender)) = inner.take_call(call_id) {
-                        waiter = sender;
-                    }
-                } else if let Some(assembly) = inner.assemblies.get(&call_id) {
-                    let joined = assembly.payloads.concat();
-                    let digest = harmion_protocol::hex(&harmion_protocol::owner::args_hash(
-                        joined.as_bytes(),
-                    ));
-                    let decoded = if digest == result.sha256 {
-                        serde_json::from_str::<Json>(&joined)
-                            .ok()
-                            .and_then(|value| wire::decode_provider_result(value).ok())
-                    } else {
-                        None
-                    };
-                    if let Some(decoded) = decoded {
-                        outcome = Outcome::Success(decoded);
-                        if let Some((_, sender)) = inner.take_call(call_id) {
-                            waiter = sender;
-                        }
-                    } else if let Some((_, sender)) = inner.take_call(call_id) {
-                        waiter = sender;
-                    }
+            if !valid {
+                let waiter = inner.take_call(call_id).and_then(|(_, waiter)| waiter);
+                drop(inner);
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(Outcome::InvalidResponse);
                 }
+                return;
             }
+            let assembly = inner
+                .assemblies
+                .remove(&call_id)
+                .expect("validated assembly must exist");
+            inner.processing.insert(call_id);
+            assembly
+        };
+        let _guard = FinishGuard {
+            service: self,
+            call_id,
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.verify_hook.lock().ok().and_then(|hook| hook.clone()) {
+            hook();
         }
+        // Verification (join, SHA-256, JSON parse, response validation) runs
+        // without the global interpreter mutex. The moved `Assembly` keeps its
+        // 64 MiB budget reservation until this block ends.
+        let decoded = self.verify_chunked_payloads(&assembly, &result);
+        drop(assembly);
+        let waiter = {
+            let Ok(mut inner) = self.lock() else { return };
+            inner.processing.remove(&call_id);
+            if self
+                .active_for_connection(&inner, connection, call_id)
+                .is_none()
+            {
+                return;
+            }
+            inner.take_call(call_id).and_then(|(_, waiter)| waiter)
+        };
         if let Some(waiter) = waiter {
+            let outcome = match decoded {
+                Some(outcome) => Outcome::Success(outcome),
+                None => Outcome::InvalidResponse,
+            };
             let _ = waiter.send(outcome);
         }
+    }
+
+    fn verify_chunked_payloads(
+        &self,
+        assembly: &Assembly,
+        result: &ChunkedResult,
+    ) -> Option<ProviderOutcome> {
+        let total = usize::try_from(assembly.total_bytes).ok()?;
+        let mut joined = String::with_capacity(total);
+        for payload in &assembly.payloads {
+            joined.push_str(payload);
+        }
+        if joined.len() != total {
+            return None;
+        }
+        let digest = harmion_protocol::hex(&harmion_protocol::owner::args_hash(joined.as_bytes()));
+        if digest != result.sha256 {
+            return None;
+        }
+        let value: Json = serde_json::from_str(&joined).ok()?;
+        wire::decode_provider_result(value).ok()
     }
 
     fn fail_call(&self, connection: ConnectionId, call_id: CallId, outcome: Outcome) {
@@ -1915,11 +2285,12 @@ impl Service {
             }
             // A single-frame result after `interpreter.result.start` violates
             // the chunked response protocol.
-            let outcome = if inner.assemblies.contains_key(&call_id) {
-                Outcome::InvalidResponse
-            } else {
-                outcome
-            };
+            let outcome =
+                if inner.assemblies.contains_key(&call_id) || inner.processing.contains(&call_id) {
+                    Outcome::InvalidResponse
+                } else {
+                    outcome
+                };
             (
                 inner.take_call(call_id).and_then(|(_, waiter)| waiter),
                 outcome,
@@ -1942,6 +2313,212 @@ fn detached_notification(event: &DetachedSession) -> Json {
         wire::RPC_DETACHED,
         serde_json::to_value(params).unwrap_or(Json::Null),
     )
+}
+
+fn attach_rejection(error: &Error) -> (i64, &'static str) {
+    match error {
+        Error::Node(harmion_node::Error::InterpreterProviderMismatch) => {
+            (wire::RPC_PROVIDER_MISMATCH, "provider mismatch")
+        }
+        Error::Node(harmion_node::Error::InterpreterMismatch) => {
+            (wire::RPC_DIGEST_MISMATCH, "manifest digest mismatch")
+        }
+        Error::Node(
+            harmion_node::Error::InterpreterNotApproved
+            | harmion_node::Error::NotFound
+            | harmion_node::Error::Forbidden,
+        ) => (wire::RPC_NOT_APPROVED, "not approved"),
+        _ => (wire::RPC_INTERNAL_ERROR, "attach failed"),
+    }
+}
+
+fn audit_status_for_node(error: &harmion_node::Error) -> &'static str {
+    match error {
+        harmion_node::Error::Unauthenticated => "unauthorized",
+        harmion_node::Error::Forbidden => "forbidden",
+        harmion_node::Error::NotFound => "not_found",
+        harmion_node::Error::InterpreterMismatch
+        | harmion_node::Error::InterpreterProviderMismatch => "mismatch",
+        harmion_node::Error::InterpreterNotApproved => "not_approved",
+        harmion_node::Error::InterpreterInputTooLarge => "input_too_large",
+        harmion_node::Error::InterpreterCapacity => "capacity",
+        harmion_node::Error::InterpreterUnavailable => "unavailable",
+        harmion_node::Error::InterpreterCancelled => "cancelled",
+        harmion_node::Error::InterpreterTimeout => "timeout",
+        harmion_node::Error::InterpreterInvalidResponse => "invalid_response",
+        harmion_node::Error::InterpreterBufferExhausted => "buffer_exhausted",
+        harmion_node::Error::InvocationIdConflict => "invocation_id_conflict",
+        harmion_node::Error::InvalidRequest => "invalid_request",
+        _ => "error",
+    }
+}
+
+fn audit_status(error: &Error) -> &'static str {
+    match error {
+        Error::Node(error) => audit_status_for_node(error),
+        _ => "error",
+    }
+}
+
+async fn record_early_audit<S: Store + Send + 'static>(
+    store: &SharedStore<S>,
+    audit: &InterpreterAudit,
+    status: &str,
+    started_at: i64,
+) {
+    let mut audit = audit.clone();
+    let at = SystemHost.now_micros();
+    audit.at = at;
+    audit.status = status.to_owned();
+    audit.duration_ms = u64::try_from(at.saturating_sub(started_at)).unwrap_or(0) / 1_000;
+    if let Err(error) = store
+        .run(move |s| invocation::record_audit(s, &audit))
+        .await
+    {
+        tracing::warn!(%error, "failed to append interpreter audit");
+    }
+}
+
+async fn record_prepare_failure_audit<S: Store + Send + 'static>(
+    store: &SharedStore<S>,
+    credential: &Credential,
+    request: &CallRequest,
+    error: &harmion_node::Error,
+    started_at: i64,
+) {
+    let credential = credential.clone();
+    let caller = match store
+        .run(move |s| registry::caller(s, &credential, SystemHost.now_micros()))
+        .await
+    {
+        Ok(caller) => caller,
+        Err(_) => return,
+    };
+    let name = request.provider.clone();
+    let pinned_provider = request
+        .provider_id
+        .as_deref()
+        .and_then(|text| harmion_protocol::unhex::<32>(text).ok())
+        .map(ProviderId);
+    let pinned_digest = request.manifest_digest.clone();
+    let invocation_id = request
+        .invocation_id
+        .as_deref()
+        .and_then(|text| harmion_protocol::unhex::<32>(text).ok())
+        .map(InvocationId)
+        .unwrap_or(InvocationId([0; 32]));
+    let name_for_db = name.clone();
+    let digest_for_db = pinned_digest.clone();
+    let metadata = store
+        .run(move |s| {
+            s.transaction(|tx| {
+                let registration = match pinned_provider {
+                    Some(provider) => tx.interpreter_registration(provider)?,
+                    None => tx.approved_interpreter_by_name(&name_for_db)?,
+                };
+                let mut provider_id = pinned_provider.unwrap_or(ProviderId([0; 32]));
+                let mut owner = AppId([0; 32]);
+                let mut digest = digest_for_db.unwrap_or_default();
+                if let Some(registration) = registration {
+                    provider_id = registration.provider;
+                    owner = registration.app;
+                    if digest.is_empty() {
+                        digest = registration.manifest_digest().unwrap_or_default();
+                    }
+                }
+                Ok((provider_id, owner, digest))
+            })
+        })
+        .await
+        .unwrap_or((
+            pinned_provider.unwrap_or(ProviderId([0; 32])),
+            AppId([0; 32]),
+            pinned_digest.unwrap_or_default(),
+        ));
+    let audit = InterpreterAudit {
+        at: started_at,
+        caller_app_id: caller.app,
+        provider_id: metadata.0,
+        name,
+        owner_app_id: metadata.1,
+        manifest_digest: metadata.2,
+        invocation_id,
+        status: String::new(),
+        duration_ms: 0,
+    };
+    record_early_audit(store, &audit, audit_status_for_node(error), started_at).await;
+}
+
+async fn validate_call<S: Store + Send + 'static>(
+    store: &SharedStore<S>,
+    caller: AppId,
+    provider_name: &str,
+    provider: ProviderId,
+    manifest_digest: &str,
+) -> Result<(), Error> {
+    let provider_name = provider_name.to_owned();
+    let manifest_digest = manifest_digest.to_owned();
+    store
+        .run(move |s| {
+            s.transaction(|tx| {
+                let now = SystemHost.now_micros();
+                let app = tx
+                    .app_by_id(caller)?
+                    .ok_or(harmion_node::Error::Unauthenticated)?;
+                if app.revoked || now >= app.expires_at {
+                    return Err(harmion_node::Error::Unauthenticated);
+                }
+                if !app.grants.can_call_name(&provider_name) {
+                    return Err(harmion_node::Error::Forbidden);
+                }
+                let registration = tx
+                    .interpreter_registration(provider)?
+                    .ok_or(harmion_node::Error::InterpreterUnavailable)?;
+                if registration.status != ProviderStatus::Approved
+                    || registration.name != provider_name
+                {
+                    return Err(harmion_node::Error::InterpreterUnavailable);
+                }
+                if registration
+                    .manifest_digest()
+                    .map_err(|_| harmion_node::Error::InterpreterUnavailable)?
+                    != manifest_digest
+                {
+                    return Err(harmion_node::Error::InterpreterMismatch);
+                }
+                let provider_app = tx
+                    .app_by_id(registration.app)?
+                    .ok_or(harmion_node::Error::InterpreterUnavailable)?;
+                if provider_app.revoked
+                    || now >= provider_app.expires_at
+                    || !provider_app.grants.can_provide_name(&registration.name)
+                {
+                    return Err(harmion_node::Error::InterpreterUnavailable);
+                }
+                let manifest = registration
+                    .decoded()
+                    .map_err(|_| harmion_node::Error::InterpreterUnavailable)?;
+                if !provider_app.grants.reads_within_read(&manifest.reads)
+                    || manifest.contract_version != harmion_protocol::interpreter::CONTRACT_VERSION
+                {
+                    return Err(harmion_node::Error::InterpreterUnavailable);
+                }
+                Ok(())
+            })
+        })
+        .await
+}
+
+struct FinishGuard<'a> {
+    service: &'a Service,
+    call_id: CallId,
+}
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.service.lock() {
+            inner.processing.remove(&self.call_id);
+        }
+    }
 }
 
 fn env_millis(name: &str) -> Option<u64> {

@@ -437,11 +437,10 @@ pub async fn dispatch<S: Store + Send + 'static>(
                     )
                 })
                 .await?;
-            let after = crate::interpreter::Service::snapshot_registrations(store).await?;
-            store
-                .interpreter
-                .record_registry_diff(&before, &after)
-                .await;
+            let after = crate::interpreter::Service::snapshot_registrations(store).await;
+            if let Ok(after) = &after {
+                store.interpreter.record_registry_diff(&before, after).await;
+            }
             store.interpreter.record_app_grants_change(app);
             store
                 .interpreter
@@ -451,6 +450,9 @@ pub async fn dispatch<S: Store + Send + 'static>(
                 .interpreter
                 .app_changed(store, app, &grants, revoked)
                 .await;
+            if let Err(error) = after {
+                tracing::warn!(%error, "failed to snapshot interpreter registrations");
+            }
             store.changes.send_replace(());
             Ok(json!({"changed": true}))
         }

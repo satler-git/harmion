@@ -33,6 +33,8 @@ use tokio::{
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(60);
 const ATTACH_DEADLINE: Duration = Duration::from_secs(10);
+/// Bound queued events observed while waiting for an attach/detach response.
+const PENDING_EVENT_LIMIT: usize = 256;
 
 /// One message delivered to a Provider implementation.
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +256,9 @@ impl ProviderClient {
                     }
                     other => {
                         if let Some(event) = self.handle_incoming(other).await? {
+                            if self.pending.len() >= PENDING_EVENT_LIMIT {
+                                return Err(Error::Transport);
+                            }
                             self.pending.push_back(event);
                         }
                     }
@@ -427,8 +432,36 @@ impl ProviderClient {
 
     async fn reconnect_attempt(&mut self) -> Result<(), Error> {
         let mut next = Self::connect(self.info.clone(), self.credential).await?;
-        for (provider_id, digest) in &self.attached {
-            next.attach(*provider_id, digest).await?;
+        let attachments: Vec<(ProviderId, String)> = self
+            .attached
+            .iter()
+            .map(|(provider_id, digest)| (*provider_id, digest.clone()))
+            .collect();
+        let attempted = attachments.len();
+        let mut stale = Vec::new();
+        let mut last_rejection = None;
+        for (provider_id, digest) in attachments {
+            match next.attach(provider_id, &digest).await {
+                Ok(_) => {}
+                Err(error @ Error::ProviderAttachRejected { code })
+                    if (-32013..=-32010).contains(&code) =>
+                {
+                    stale.push(provider_id);
+                    last_rejection = Some(error);
+                }
+                Err(error) => {
+                    for provider_id in stale {
+                        self.attached.remove(&provider_id);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        for provider_id in &stale {
+            self.attached.remove(provider_id);
+        }
+        if attempted > 0 && next.attached.is_empty() {
+            return Err(last_rejection.unwrap_or(Error::Transport));
         }
         *self = next;
         Ok(())
@@ -466,13 +499,31 @@ impl ProviderClient {
             Ok(()) => Ok(()),
             Err(Error::Api(api)) if api.status == 401 => {
                 let token_client = Client::anonymous(self.info.clone())?;
-                let failed = protocol::hex(&self.credential);
-                let outcome = gate
-                    .resolve_after_unauthorized(&failed, source, &token_client)
-                    .await?;
-                self.credential = protocol::unhex::<32>(&outcome.credential.access_token)
-                    .map_err(|_| Error::InvalidResponse)?;
-                self.reconnect_attempt().await
+                let mut credential = self.credential;
+                let mut actual_refresh = false;
+                let mut gate_entries = 0u8;
+                loop {
+                    gate_entries += 1;
+                    let failed = protocol::hex(&credential);
+                    let outcome = gate
+                        .resolve_after_unauthorized(&failed, source, &token_client)
+                        .await?;
+                    if outcome.refreshed {
+                        actual_refresh = true;
+                    }
+                    credential = protocol::unhex::<32>(&outcome.credential.access_token)
+                        .map_err(|_| Error::InvalidResponse)?;
+                    self.credential = credential;
+                    match self.reconnect_attempt().await {
+                        Ok(()) => return Ok(()),
+                        Err(Error::Api(api))
+                            if api.status == 401 && !actual_refresh && gate_entries < 2 =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
             }
             Err(error) => Err(error),
         }

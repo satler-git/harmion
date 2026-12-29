@@ -1,6 +1,10 @@
+use harmion_client::{ProviderClient, ProviderEvent};
 use harmion_domain::*;
 use harmion_net_native::{SharedStore, SystemHost, app, tls::TlsIdentity};
-use harmion_node::{application, storage::Identity};
+use harmion_node::{
+    application,
+    storage::{Identity, Store},
+};
 use harmion_protocol::interpreter::*;
 use harmion_protocol::{self as protocol, *};
 use harmion_store_sqlite::SqliteStore;
@@ -29,6 +33,7 @@ fn temp_socket(name: &str) -> PathBuf {
 
 struct Node {
     owner: OwnerApi,
+    store: SharedStore<SqliteStore>,
     socket: PathBuf,
     stop: watch::Sender<bool>,
     server: tokio::task::JoinHandle<()>,
@@ -72,6 +77,7 @@ async fn start_node() -> Node {
     });
     Node {
         owner,
+        store,
         socket,
         stop,
         server,
@@ -445,6 +451,14 @@ async fn watch_resets_on_epoch_mismatch_and_hides_invisible_provider_activity() 
     .await;
     assert_eq!(changed["changed"], true);
     assert_ne!(changed["sequence"], sequence);
+    assert_eq!(
+        changed["sequence"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap(),
+        sequence.parse::<u64>().unwrap() + 1
+    );
 
     // Epoch mismatch resets immediately.
     let reset = watch(
@@ -494,6 +508,69 @@ async fn watch_resets_on_epoch_mismatch_and_hides_invisible_provider_activity() 
     assert_eq!(grants_changed["changed"], true);
 
     let _ = (wiki_digest, ledger_digest);
+}
+
+#[tokio::test]
+async fn watch_history_overflow_requires_a_reset() {
+    let node = start_node().await;
+    let provider_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, provider_credential) = issue_app(&node, provider_grants).await;
+    let caller_grants = GrantSpec {
+        read: None,
+        write: None,
+        provide_patterns: Vec::new(),
+        call_patterns: vec!["wiki/*".into()],
+    };
+    let (_, caller_credential) = issue_app(&node, caller_grants).await;
+    let registered =
+        register_provider(&node, &provider_credential, &manifest("wiki/a", &["wiki"])).await;
+    let (provider_id, digest) = registration_fields(&registered);
+    let listed = list(&node, &caller_credential).await;
+    let epoch = listed["watch_epoch"].as_str().unwrap().to_owned();
+    let sequence = listed["sequence"].as_str().unwrap().to_owned();
+    // More visible events than the retained history window, none observed by
+    // the caller through list/watch.
+    for index in 0..300 {
+        let mut updated = manifest("wiki/a", &["wiki"]);
+        updated.description = format!("update {index}");
+        let registered = register_provider(&node, &provider_credential, &updated).await;
+        assert_eq!(registered["provider_id"], provider_id);
+    }
+    let _ = digest;
+    let reset = watch(
+        &node,
+        &caller_credential,
+        json!({
+            "watch_epoch": epoch,
+            "since_sequence": sequence,
+            "wait_ms": 1000,
+        }),
+    )
+    .await;
+    assert_eq!(reset["reset_required"], true);
+    assert_eq!(reset["changed"], true);
+    assert_eq!(reset["sequence"], "0");
+
+    // After resynchronizing with list, watch proceeds normally.
+    let relisted = list(&node, &caller_credential).await;
+    let fresh_sequence = relisted["sequence"].as_str().unwrap().to_owned();
+    let steady = watch(
+        &node,
+        &caller_credential,
+        json!({
+            "watch_epoch": epoch,
+            "since_sequence": fresh_sequence,
+            "wait_ms": 100,
+        }),
+    )
+    .await;
+    assert_eq!(steady["reset_required"], false);
+    assert_eq!(steady["changed"], false);
 }
 
 #[tokio::test]
@@ -759,4 +836,302 @@ async fn call_pins_conflict_and_cancel_authorization() {
     assert_eq!(response.status, 409, "{:?}", response.body);
     assert_eq!(response.body["error"], "interpreter_cancelled");
     let _ = caller_grants;
+}
+
+#[tokio::test]
+async fn provider_reconnect_skips_stale_attach_and_continues_other_providers() {
+    let node = start_node().await;
+    let provider_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, provider_credential) = issue_app(&node, provider_grants).await;
+    let caller_grants = GrantSpec {
+        read: None,
+        write: None,
+        provide_patterns: Vec::new(),
+        call_patterns: vec!["wiki/*".into()],
+    };
+    let (_, caller_credential) = issue_app(&node, caller_grants).await;
+    let first =
+        register_provider(&node, &provider_credential, &manifest("wiki/a", &["wiki"])).await;
+    let (first_id, first_digest) = registration_fields(&first);
+    let second =
+        register_provider(&node, &provider_credential, &manifest("wiki/b", &["wiki"])).await;
+    let (second_id, second_digest) = registration_fields(&second);
+    let info = ConnectionInfo {
+        version: CONNECTION_INFO_VERSION,
+        cluster_id: hex(&[1; 32]),
+        node_id: hex(&[2; 32]),
+        socket: Some(node.socket.to_string_lossy().into_owned()),
+        endpoint: None,
+        certificate: None,
+    };
+    let mut provider = ProviderClient::connect_attached(
+        info,
+        provider_credential,
+        &[
+            AttachParams {
+                provider_id: ProviderId(unhex(&first_id).unwrap()),
+                manifest_digest: first_digest,
+            },
+            AttachParams {
+                provider_id: ProviderId(unhex(&second_id).unwrap()),
+                manifest_digest: second_digest,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    node.owner
+        .call(
+            "interpreter-revoke",
+            &serde_json::to_vec(&json!({"provider_id": first_id})).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // The stale provider's attach is rejected with -32010; the other provider
+    // must still be reattached and serve calls.
+    provider.reconnect().await.unwrap();
+
+    let task = {
+        let socket = node.socket.clone();
+        tokio::spawn(async move {
+            app_call(
+                &socket,
+                Some(&caller_credential),
+                "interpreter-call",
+                &serde_json::to_vec(
+                    &json!({"provider": "wiki/b", "input": {}, "timeout_ms": 5000}),
+                )
+                .unwrap(),
+            )
+            .await
+        })
+    };
+    let call_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match provider.next().await.unwrap() {
+                ProviderEvent::Invocation { call_id, params } if params.name == "wiki/b" => {
+                    break call_id;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    provider
+        .succeed(call_id, json!({"ok": true}), Vec::new())
+        .await
+        .unwrap();
+    let response = task.await.unwrap();
+    assert_eq!(response.status, 200, "{:?}", response.body);
+}
+
+#[tokio::test]
+async fn timeout_budget_covers_a_blocked_provider_send() {
+    let node = start_node().await;
+    let provider_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, provider_credential) = issue_app(&node, provider_grants).await;
+    let caller_grants = GrantSpec {
+        read: None,
+        write: None,
+        provide_patterns: Vec::new(),
+        call_patterns: vec!["wiki/*".into()],
+    };
+    let (_, caller_credential) = issue_app(&node, caller_grants).await;
+    let mut provider_manifest = manifest("wiki/a", &["wiki"]);
+    provider_manifest.max_concurrency = Some(32);
+    let registered = register_provider(&node, &provider_credential, &provider_manifest).await;
+    let (provider_id, digest) = registration_fields(&registered);
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    // Stop reading so the single large invoke frame blocks the WS writer and
+    // fills the bounded invocation queue. Every call shares one deadline for
+    // queueing and waiting, so each must return timeout near 300 ms.
+    let tasks: Vec<_> = (0..16)
+        .map(|_| {
+            let socket = node.socket.clone();
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let body = json!({
+                    "provider": "wiki/a",
+                    "input": {"blob": "x".repeat(240 * 1024)},
+                    "timeout_ms": 300,
+                });
+                let response = app_call(
+                    &socket,
+                    Some(&caller_credential),
+                    "interpreter-call",
+                    &serde_json::to_vec(&body).unwrap(),
+                )
+                .await;
+                (response, started.elapsed())
+            })
+        })
+        .collect();
+    for task in tasks {
+        let (response, elapsed) = task.await.unwrap();
+        if response.status == 429 {
+            continue;
+        }
+        assert_eq!(
+            response.status, 504,
+            "{:?} after {elapsed:?}",
+            response.body
+        );
+        assert_eq!(response.body["error"], "interpreter_timeout");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "call exceeded its timeout budget: {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn audit_records_prepare_rejections_and_dispatch_early_failures() {
+    let node = start_node().await;
+    let provider_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (provider_app, provider_credential) = issue_app(&node, provider_grants).await;
+    let registered =
+        register_provider(&node, &provider_credential, &manifest("wiki/a", &["wiki"])).await;
+    let (provider_id, _) = registration_fields(&registered);
+    let (forbidden_app, forbidden_credential) = issue_app(
+        &node,
+        GrantSpec {
+            read: None,
+            write: None,
+            provide_patterns: Vec::new(),
+            call_patterns: vec!["other/*".into()],
+        },
+    )
+    .await;
+    let (allowed_app, allowed_credential) = issue_app(
+        &node,
+        GrantSpec {
+            read: None,
+            write: None,
+            provide_patterns: Vec::new(),
+            call_patterns: vec!["wiki/*".into()],
+        },
+    )
+    .await;
+    let forbidden = call(
+        &node,
+        &forbidden_credential,
+        json!({"provider": "wiki/a", "input": {}, "timeout_ms": 1000}),
+    )
+    .await;
+    assert_eq!(forbidden.status, 403, "{:?}", forbidden.body);
+    let missing = call(
+        &node,
+        &allowed_credential,
+        json!({"provider": "wiki/missing", "input": {}, "timeout_ms": 1000}),
+    )
+    .await;
+    assert_eq!(missing.status, 404, "{:?}", missing.body);
+    let unavailable = call(
+        &node,
+        &allowed_credential,
+        json!({"provider": "wiki/a", "input": {}, "timeout_ms": 1000}),
+    )
+    .await;
+    assert_eq!(unavailable.status, 503, "{:?}", unavailable.body);
+
+    let entries = node
+        .store
+        .run(|s| s.transaction(|tx| tx.interpreter_audit_entries(10)))
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 3);
+    let statuses: Vec<_> = entries.iter().map(|entry| entry.status.as_str()).collect();
+    assert_eq!(statuses, ["unavailable", "not_found", "forbidden"]);
+    assert_eq!(entries[0].caller_app_id, AppId(allowed_app));
+    assert_eq!(
+        entries[0].provider_id,
+        ProviderId(unhex(&provider_id).unwrap())
+    );
+    assert_eq!(entries[0].owner_app_id, AppId(provider_app));
+    assert_eq!(entries[0].name, "wiki/a");
+    assert_eq!(entries[1].caller_app_id, AppId(allowed_app));
+    assert_eq!(entries[1].name, "wiki/missing");
+    assert_eq!(entries[2].caller_app_id, AppId(forbidden_app));
+    assert_eq!(
+        entries[2].provider_id,
+        ProviderId(unhex(&provider_id).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn detach_records_watch_event_even_when_the_reply_cannot_be_sent() {
+    let node = start_node().await;
+    let provider_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, provider_credential) = issue_app(&node, provider_grants).await;
+    let caller_grants = GrantSpec {
+        read: None,
+        write: None,
+        provide_patterns: Vec::new(),
+        call_patterns: vec!["wiki/*".into()],
+    };
+    let (_, caller_credential) = issue_app(&node, caller_grants).await;
+    let registered =
+        register_provider(&node, &provider_credential, &manifest("wiki/a", &["wiki"])).await;
+    let (provider_id, digest) = registration_fields(&registered);
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let listed = list(&node, &caller_credential).await;
+    let epoch = listed["watch_epoch"].as_str().unwrap().to_owned();
+    let sequence = listed["sequence"].as_str().unwrap().to_owned();
+    provider
+        .send_json(&rpc_request(
+            &json!("detach-1"),
+            RPC_DETACH,
+            json!({"provider_id": provider_id}),
+        ))
+        .await;
+    // Close the socket before the node can deliver the detach response; the
+    // connection event must still reach watchers.
+    drop(provider);
+    let changed = watch(
+        &node,
+        &caller_credential,
+        json!({
+            "watch_epoch": epoch,
+            "since_sequence": sequence,
+            "wait_ms": 2000,
+        }),
+    )
+    .await;
+    assert_eq!(changed["changed"], true, "{changed:?}");
+    let relisted = list(&node, &caller_credential).await;
+    assert_eq!(relisted["providers"][0]["connected"], false);
 }

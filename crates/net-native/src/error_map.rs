@@ -112,3 +112,103 @@ pub fn code(error: &Error) -> (String, Option<u32>) {
     let (_, code, index) = parts(error);
     (code.to_owned(), index)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpreter_v2_contract_error_codes_match_statuses() {
+        // Contract `interpreter-v2.md` §8.
+        for (error, status, code) in [
+            (
+                harmion_node::Error::InvalidRequest,
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                harmion_node::Error::Unauthenticated,
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+            ),
+            (
+                harmion_node::Error::Forbidden,
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                harmion_node::Error::NotFound,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+            (
+                harmion_node::Error::InterpreterNameConflict,
+                StatusCode::CONFLICT,
+                "interpreter_name_conflict",
+            ),
+            (
+                harmion_node::Error::InterpreterMismatch,
+                StatusCode::CONFLICT,
+                "interpreter_mismatch",
+            ),
+            (
+                harmion_node::Error::InterpreterNotApproved,
+                StatusCode::CONFLICT,
+                "interpreter_not_approved",
+            ),
+            (
+                harmion_node::Error::InvocationIdConflict,
+                StatusCode::CONFLICT,
+                "invocation_id_conflict",
+            ),
+            (
+                harmion_node::Error::InterpreterCancelled,
+                StatusCode::CONFLICT,
+                "interpreter_cancelled",
+            ),
+            (
+                harmion_node::Error::InterpreterInputTooLarge,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "interpreter_input_too_large",
+            ),
+            (
+                harmion_node::Error::InterpreterCapacity,
+                StatusCode::TOO_MANY_REQUESTS,
+                "interpreter_capacity",
+            ),
+            (
+                harmion_node::Error::InterpreterInvalidResponse,
+                StatusCode::BAD_GATEWAY,
+                "interpreter_invalid_response",
+            ),
+            (
+                harmion_node::Error::InterpreterUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "interpreter_unavailable",
+            ),
+            (
+                harmion_node::Error::InterpreterBufferExhausted,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "interpreter_buffer_exhausted",
+            ),
+            (
+                harmion_node::Error::InterpreterTimeout,
+                StatusCode::GATEWAY_TIMEOUT,
+                "interpreter_timeout",
+            ),
+        ] {
+            let (actual_status, actual_code, index) = parts(&Error::Node(error));
+            assert_eq!(actual_status, status);
+            assert_eq!(actual_code, code);
+            assert_eq!(index, None);
+        }
+        // Provider mismatch is a 403 `forbidden` per contract §8; the removed
+        // dead code `interpreter_provider_mismatch` must not reappear.
+        let (status, code, _) = parts(&Error::Node(
+            harmion_node::Error::InterpreterProviderMismatch,
+        ));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(code, "forbidden");
+        assert_ne!(code, "interpreter_provider_mismatch");
+    }
+}

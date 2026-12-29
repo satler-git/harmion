@@ -578,8 +578,10 @@ async fn dispatch<S: Store + Send + 'static>(
         let outcome = store
             .run(move |s| application::revoke_self(s, SystemHost.now_micros(), &credential))
             .await?;
-        let after = Service::snapshot_registrations(store).await?;
-        interpreter.record_registry_diff(&before, &after).await;
+        let after = Service::snapshot_registrations(store).await;
+        if let Ok(after) = &after {
+            interpreter.record_registry_diff(&before, after).await;
+        }
         interpreter.record_app_grants_change(outcome.app);
         interpreter
             .apply_detach_targets(store, &outcome.detached)
@@ -592,6 +594,9 @@ async fn dispatch<S: Store + Send + 'static>(
                 true,
             )
             .await;
+        if let Err(error) = after {
+            tracing::warn!(%error, "failed to snapshot interpreter registrations");
+        }
         store.changes.send_replace(());
         return Ok(json!({"revoked":true}));
     }

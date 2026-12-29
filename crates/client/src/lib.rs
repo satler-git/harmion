@@ -183,7 +183,7 @@ impl Client {
         source: Arc<dyn CredentialSource>,
         gate: RefreshGate,
     ) -> Result<Self, Error> {
-        let credential = source.load()?;
+        let credential = gate.load(source.as_ref())?;
         let access =
             protocol::unhex::<32>(&credential.access_token).map_err(|_| Error::InvalidResponse)?;
         Ok(Self::new(info, access)?.with_refresh(source, gate))
@@ -653,23 +653,37 @@ impl Client {
             && self.refresh.is_some()
             && operation != "oauth-token"
         {
-            // Drop the rejected connection before entering the refresh gate.
-            drop(connection);
-            self.refresh_after_unauthorized(credential).await?;
-            let (response, connection) = self
-                .request_once(
-                    self.credential_bytes(),
-                    operation,
-                    body,
-                    owner,
-                    read_only,
-                    resume_wait,
-                )
-                .await?;
-            if response.status() == hyper::StatusCode::OK {
-                return Ok((response, connection));
+            let mut credential = credential;
+            let mut connection = Some(connection);
+            let mut actual_refresh = false;
+            let mut gate_entries = 0u8;
+            loop {
+                // Drop the rejected connection before entering the refresh gate.
+                drop(connection.take());
+                gate_entries += 1;
+                let outcome = self.refresh_after_unauthorized(credential).await?;
+                if outcome.refreshed {
+                    actual_refresh = true;
+                }
+                credential = self.credential_bytes();
+                let (response, next_connection) = self
+                    .request_once(credential, operation, body, owner, read_only, resume_wait)
+                    .await?;
+                if response.status() == hyper::StatusCode::OK {
+                    return Ok((response, next_connection));
+                }
+                if response.status() == hyper::StatusCode::UNAUTHORIZED
+                    && !actual_refresh
+                    && gate_entries < 2
+                {
+                    // Another component had rotated the credential to a token
+                    // that is also expired. Re-enter the gate once so a real
+                    // refresh can run; actual refresh is capped at one.
+                    connection = Some(next_connection);
+                    continue;
+                }
+                return Err(api_error(response).await);
             }
-            return Err(api_error(response).await);
         }
         Err(api_error(response).await)
     }
@@ -732,7 +746,7 @@ impl Client {
         Ok((response, connection))
     }
 
-    async fn refresh_after_unauthorized(&self, failed: [u8; 32]) -> Result<(), Error> {
+    async fn refresh_after_unauthorized(&self, failed: [u8; 32]) -> Result<RefreshOutcome, Error> {
         let Some(config) = &self.refresh else {
             return Err(Error::InvalidRequest);
         };
@@ -748,7 +762,7 @@ impl Client {
         let credential = protocol::unhex::<32>(&outcome.credential.access_token)
             .map_err(|_| Error::InvalidResponse)?;
         *self.credential.write().expect("credential lock") = credential;
-        Ok(())
+        Ok(outcome)
     }
 
     /// Read the current grants for this connection from the node.
