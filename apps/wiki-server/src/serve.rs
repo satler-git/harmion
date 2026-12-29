@@ -23,18 +23,10 @@ fn optional_attributes(params: &Value, key: &str) -> RpcResult<Vec<crate::model:
     }
 }
 
-pub(super) fn serve(
-    path: &Path,
-    data: Option<PathBuf>,
-    node: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn serve(path: &Path, node: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let provider_dir = node.clone();
-    let state = match node {
-        Some(dir) => State::open_node(dir),
-        None => State::load(data),
-    }
-    .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
-    let status = state.status();
+    let state =
+        State::open_node(node).map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
     ensure_socket_parent(path)?;
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_socket() => {
@@ -57,22 +49,14 @@ pub(super) fn serve(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
-    eprintln!(
-        "wiki-server listening on {} (backend={}, persistence={})",
-        path.display(),
-        status["backend"].as_str().unwrap_or("?"),
-        status["persistence"].as_str().unwrap_or("-")
-    );
+    eprintln!("wiki-server listening on {}", path.display());
     let state = Arc::new(Mutex::new(state));
     let stop = Arc::new(AtomicBool::new(false));
     stop_on_signal(Arc::clone(&stop), path.to_path_buf());
     // The startup snapshot is complete; the Provider loop serves invocations
     // from it and never performs node writes.
     let (provider_stop, provider_watch) = tokio::sync::watch::channel(false);
-    let provider_threads = match provider_dir {
-        Some(dir) => provider_loop::spawn(dir, Arc::clone(&state), provider_watch),
-        None => Vec::new(),
-    };
+    let provider_threads = provider_loop::spawn(provider_dir, Arc::clone(&state), provider_watch);
 
     let clients = Arc::new(Mutex::new(Clients::default()));
     let mut handlers = Vec::new();
@@ -687,36 +671,24 @@ pub(super) fn dispatch_result(
                 let state = state.lock().expect("state lock");
                 state.ensure_writable("attachment_put")?;
                 state.node_handle()
-            };
-            if let Some(node) = node {
-                let gate = {
-                    let state = state.lock().expect("state lock");
-                    state.node_gate()
-                };
-                let _gate = gate.lock().expect("node gate");
-                let id = {
-                    let state = state.lock().expect("state lock");
-                    state.fresh_id()
-                };
-                let content = node
-                    .lock()
-                    .expect("node lock")
-                    .attachment_put(&id, &prepared, &bytes)?;
-                let mut state = state.lock().expect("state lock");
-                let content = state.remember_node_content(content)?;
-                return Ok(serde_json::to_value(content).expect("content serializes"));
             }
-            let cas = {
+            .ok_or_else(|| RpcError::internal("attachment_put requires a node connection"))?;
+            let gate = {
                 let state = state.lock().expect("state lock");
-                state.cas_handle()
+                state.node_gate()
             };
-            cas.write(&prepared.hash, &bytes)
-                .map_err(RpcError::internal)?;
+            let _gate = gate.lock().expect("node gate");
+            let id = {
+                let state = state.lock().expect("state lock");
+                state.fresh_id()
+            };
+            let content = node
+                .lock()
+                .expect("node lock")
+                .attachment_put(&id, &prepared, &bytes)?;
             let mut state = state.lock().expect("state lock");
-            Ok(
-                serde_json::to_value(state.attachment_create(prepared, &bytes)?)
-                    .expect("content serializes"),
-            )
+            let content = state.remember_node_content(content)?;
+            Ok(serde_json::to_value(content).expect("content serializes"))
         }
         "attachment_get" => {
             let id = required_str(params, "id")?;
@@ -727,10 +699,6 @@ pub(super) fn dispatch_result(
             // CAS/node read, hash/binding verification and base64 run without
             // the store lock.
             let (content, bytes) = match source {
-                crate::store::AttachmentSource::Local { cas, content } => {
-                    let bytes = crate::store::attachment_bytes(&cas, &content)?;
-                    (content, bytes)
-                }
                 crate::store::AttachmentSource::Node { node, content } => {
                     let bytes = node.lock().expect("node lock").attachment_get(&id)?;
                     crate::store::verify_attachment_bytes(&content, &bytes)?;
@@ -740,6 +708,12 @@ pub(super) fn dispatch_result(
                     let (content, bytes) = crate::store::node_attachment(&node, &id)?;
                     crate::store::verify_attachment_bytes(&content, &bytes)?;
                     (content, bytes)
+                }
+                #[cfg(test)]
+                crate::store::AttachmentSource::Local { .. } => {
+                    return Err(RpcError::internal(
+                        "attachment_get requires a node connection",
+                    ));
                 }
             };
             let attr = |key: &str| {
@@ -764,14 +738,15 @@ pub(super) fn dispatch_result(
                 state.attachment_gc_source()?
             };
             match source {
-                crate::store::AttachmentGcSource::Local { cas, referenced } => {
-                    crate::store::gc_cas(&cas, &referenced)
-                }
                 crate::store::AttachmentGcSource::Node { node, referenced } => {
                     let gate = state.lock().expect("state lock").node_gate();
                     let _gate = gate.lock().expect("node gate");
                     node.lock().expect("node lock").attachment_gc(&referenced)
                 }
+                #[cfg(test)]
+                crate::store::AttachmentGcSource::Local { .. } => Err(RpcError::internal(
+                    "attachment_gc requires a node connection",
+                )),
             }
         }
         "transclude" => {
@@ -793,23 +768,6 @@ pub(super) fn dispatch_result(
                 state.export_inputs()
             };
             crate::export::export(&contents, raw, dir.as_deref().map(Path::new), &cas)
-        }
-        "import" => {
-            let dir = required_str(params, "dir")?;
-            let dir = Path::new(&dir);
-            // Restore originals outside the store lock, then apply the Content
-            // changes under it.
-            let cas = {
-                let state = state.lock().expect("state lock");
-                state.ensure_writable("import")?;
-                state.cas_handle()
-            };
-            let originals =
-                crate::import::restore_originals(dir, &cas).map_err(RpcError::bad_request)?;
-            let mut state = state.lock().expect("state lock");
-            let mut report = state.import_dir_contents(dir)?;
-            report.originals = originals;
-            Ok(serde_json::to_value(report).expect("import report serializes"))
         }
         "subscribe" => {
             let scope = SubscriptionScope::from_params(params).map_err(RpcError::bad_request)?;
@@ -919,7 +877,7 @@ mod tests {
     #[test]
     fn oversized_request_gets_413_over_the_socket() {
         let (mut client, server) = UnixStream::pair().unwrap();
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = thread::spawn(move || handle_client(server, state, stop));
         let payload = vec![b'x'; MAX_REQUEST_LINE + 1];
@@ -941,7 +899,7 @@ mod tests {
 
     #[test]
     fn single_and_batch_save_share_one_receipt_contract() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let stop = AtomicBool::new(false);
         let (first_id, second_id, first_token, second_token) = {
             let state = state.lock().unwrap();
@@ -1034,7 +992,7 @@ mod tests {
 
     #[test]
     fn update_meta_round_trips_attributes_and_checks_revision() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let pages = page_ids(&state, 1);
         let (id, _, rev) = pages[0].clone();
         let updated = rpc(
@@ -1154,7 +1112,7 @@ mod tests {
 
     #[test]
     fn snapshot_streams_consistently_then_changes_continue_from_its_base() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let pages = page_ids(&state, 1);
         let target = pages[0].0.clone();
         let token = pages[0].1.clone();
@@ -1236,7 +1194,7 @@ mod tests {
 
     #[test]
     fn a_batch_save_is_one_sequence_and_one_change_batch() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let pages = page_ids(&state, 2);
         let (first, first_token, _) = pages[0].clone();
         let (second, second_token, _) = pages[1].clone();
@@ -1279,7 +1237,7 @@ mod tests {
 
     #[test]
     fn old_save_title_update_and_delete_all_emit_changes() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let pages = page_ids(&state, 3);
         let (subscription, mut cursor, _) = subscribe(&state, "wiki", false);
 
@@ -1341,7 +1299,7 @@ mod tests {
 
     #[test]
     fn a_summary_only_in_scope_update_is_delivered_without_an_in_scope_change() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let (wiki_id, wiki_token) = {
             let mut state = state.lock().unwrap();
             let page = state
@@ -1395,7 +1353,7 @@ mod tests {
 
     #[test]
     fn stale_scoped_and_restarted_cursors_require_a_reset() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let pages = page_ids(&state, 1);
         let (id, _, mut rev) = pages[0].clone();
         let (subscription, cursor, _) = subscribe(&state, "wiki", false);
@@ -1442,22 +1400,16 @@ mod tests {
         let stale = resume_with(&state, &subscription, &cursor, 0, None);
         assert_eq!(stale["type"], "reset_required");
 
-        let path = std::env::temp_dir().join(format!(
-            "wiki-server-subscription-{}.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let first = Arc::new(Mutex::new(State::load(Some(path.clone())).unwrap()));
+        let first = Arc::new(Mutex::new(State::fixture_state()));
         let (first_sub, first_cursor, _) = subscribe(&first, "wiki", false);
-        let second = Arc::new(Mutex::new(State::load(Some(path.clone())).unwrap()));
+        let second = Arc::new(Mutex::new(State::fixture_state()));
         let restarted = resume_with(&second, &first_sub, &first_cursor, 0, None);
         assert_eq!(restarted["type"], "reset_required");
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn a_waiting_resume_does_not_hold_the_store_mutex_or_block_saves_and_reads() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let pages = page_ids(&state, 1);
         let (id, token, _) = pages[0].clone();
         let (subscription, cursor, _) = subscribe(&state, "wiki", false);
@@ -1539,7 +1491,7 @@ mod tests {
 
     #[test]
     fn a_node_pump_wait_never_holds_the_store_and_maps_changes_and_reset() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let pages = page_ids(&state, 2);
         let (save_id, save_token, _) = pages[0].clone();
         let (remote_id, _, _) = pages[1].clone();
@@ -1635,7 +1587,7 @@ mod tests {
 
     #[test]
     fn a_node_disconnect_resets_subscriptions() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let scope = SubscriptionScope {
             kind: Some("wiki".to_owned()),
         };
@@ -1663,7 +1615,7 @@ mod tests {
 
     #[test]
     fn a_node_snapshot_removes_contents_deleted_while_the_pump_was_down() {
-        let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+        let state = Arc::new(Mutex::new(State::fixture_state()));
         let pages = page_ids(&state, 2);
         let kept = pages[0].0.clone();
         let removed = pages[1].0.clone();
@@ -2400,7 +2352,7 @@ mod tests {
 
     #[test]
     fn changes_carry_affected_link_count_summaries() {
-        let mut store = State::load(None).unwrap();
+        let mut store = State::fixture_state();
         let first = store
             .create_page("Link Source", String::new(), Vec::new(), Vec::new())
             .unwrap();

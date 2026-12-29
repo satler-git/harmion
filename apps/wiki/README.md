@@ -10,8 +10,8 @@ status and platform gaps are in
 
 - [`crates/wiki-core`](../../crates/wiki-core): wiki syntax, links,
   transclusion, outline, canonical fences, link index.
-- [`apps/wiki-server`](../wiki-server): Unix-socket JSON-RPC, local store,
-  workspace/index, snippet conversion, export, dev node snapshot.
+- [`apps/wiki-server`](../wiki-server): Unix-socket JSON-RPC, node-backed
+  snapshot/store, workspace/index, snippet conversion, export, provider loop.
 - [`apps/wiki-gui`](../wiki-gui): Folio shell (AntiWebUI).
 - [`apps/wiki-lsp`](../wiki-lsp): stdio LSP for `wiki://<id>`.
 - [`apps/wiki/nvim`](nvim): Neovim plugin and integration test.
@@ -21,7 +21,7 @@ status and platform gaps are in
 ```sh
 nix develop
 cargo build -p harmion-wiki-server -p harmion-wiki-gui -p harmion-wiki-lsp
-./target/debug/wiki-server serve --socket target/wiki.sock --data target/wiki-data.json
+./target/debug/wiki-server serve --socket target/wiki.sock --node ./node-a
 WIKI_SOCKET=target/wiki.sock ./target/debug/wiki-gui
 ```
 
@@ -29,9 +29,10 @@ Without `--socket` or `WIKI_SOCKET`, the server and all clients use
 `$XDG_RUNTIME_DIR/harmion/wiki.sock` (falling back to
 `/tmp/harmion-wiki-m0.sock` when `XDG_RUNTIME_DIR` is unset).
 
-Search (`search` RPC and the GUI palette) requires the node backend
-(`serve --node DIR`). The `--data` JSON backend is a local fixture store and
-returns 503 for search, so the GUI does not keep a separate search index.
+`serve` requires `--node DIR`: production uses the Harmion node as the source
+of truth. Search (`search` RPC and the GUI palette) uses the connected node's
+Search API, so the GUI does not keep a separate search index. The local JSON
+store, fixture startup and bulk import subcommand have been removed.
 
 If the GUI cannot create a window, run it inside `nix develop`; the devShell
 sets the Vulkan/EGL paths. The Folio shell starts by default.
@@ -55,35 +56,34 @@ See [apps/wiki/nvim/README.md](nvim/README.md).
 
 - `list`, `open`, `workspace`, `search`, `save`
 - `status`, `create_page`, `create_snippet`, `convert_fence`, `delete`,
-  `transclude`, `export`, `import`, `conflicts`, `provider_list`, `provider_call`
+  `transclude`, `export`, `conflicts`, `provider_list`, `provider_call`,
+  `attachment_put`, `attachment_get`, `attachment_gc`
 
 CLI helpers: `list`, `open`, `workspace`, `search`, `save`, `status`,
 `conflicts`, `transclude`, `export`.
 
-## Dev node mode
+## Node mode
 
-`serve --node DIR` loads a snapshot of `kind=wiki` Contents and reads the
-normal app credentials from `<node>/credentials.json` (mode 0600) produced by
-`wiki-server connect --node DIR`. Body saves, page/snippet creation, fence
-conversion, metadata updates and delete are wired to the node: the server
-re-reads the node, refuses if the body changed since the snapshot, and saves
-with a fresh edit token. `admin.secret` is not used (it has been removed from
-the node). What is still missing against a node:
+`serve --node DIR` is required. It loads a snapshot of `kind=wiki` Contents and
+reads the normal app credentials from `<node>/credentials.json` (mode 0600)
+produced by `wiki-server connect --node DIR`. Body saves, page/snippet
+creation, fence conversion, metadata updates, delete and attachments are wired
+to the node: the server re-reads the node, refuses if the body changed since
+the snapshot, and saves with a fresh edit token. `admin.secret` is not used
+(it has been removed from the node). Subscribe/resume follow node changes
+after the startup snapshot. What is still missing against a node:
 
 - app-level kind/delete conflict resolution (owner/admin only),
-- bulk `import` (outside the node write allowlist, returns 501),
-- push updates (reads start from a startup snapshot; subscribe/resume follow changes).
+- node attachment originals are image-only and GC only reports the referenced
+  set (the node owns the originals).
 
-Prefer `wiki-server connect` over this mode for real data. See
-[docs/apps/folio/status.md](../../docs/apps/folio/status.md).
+See [docs/apps/folio/status.md](../../docs/apps/folio/status.md).
 
 ## Tests
 
 ```sh
-cargo test -p harmion-wiki-core
-cargo test -p harmion-wiki-server
-cargo test -p harmion-wiki-lsp
-# with a server on target/wiki-m0.sock:
+cargo nextest run -p harmion-wiki-server -p harmion-wiki-lsp
+# with `serve --node` on target/wiki-m0.sock (tests create their own Content):
 nvim --headless -u NONE -i NONE -c 'luafile apps/wiki/nvim/test/m0.lua'
 ```
 

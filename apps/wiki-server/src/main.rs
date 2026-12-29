@@ -1,16 +1,16 @@
-//! Wiki local-first JSON-RPC server.
+//! Wiki Unix-socket JSON-RPC server.
 //!
 //! One JSON object per newline over a Unix socket. The M0 methods (`list`,
 //! `open`, `workspace`, `search`, `save`) keep their request/response shapes;
-//! M1/M3 adds persistence and the `status`, `create_page`, `create_snippet`,
-//! `convert_fence`, `delete`, `transclude`, `export` and `conflicts` methods.
+//! M1/M3 adds the `status`, `create_page`, `create_snippet`, `convert_fence`,
+//! `delete`, `transclude`, `export` and `conflicts` methods against a local
+//! Harmion node.
 
 mod attachments;
 mod auth;
 mod backend;
 mod error;
 mod export;
-mod import;
 mod model;
 mod provider;
 mod provider_loop;
@@ -66,15 +66,11 @@ enum Command {
     Serve {
         #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
-        /// Persist all Contents to this JSON file (atomic, mode 0600).
-        /// Omit for an in-memory server seeded with fixtures.
-        #[arg(long, conflicts_with = "node")]
-        data: Option<PathBuf>,
         /// Use OAuth credentials from `<DIR>/credentials.json` and read
         /// `kind=wiki` Contents from a real local node. Run
         /// `wiki-server connect --node DIR` once first.
-        #[arg(long, conflicts_with = "data")]
-        node: Option<PathBuf>,
+        #[arg(long)]
+        node: PathBuf,
     },
     /// Connect this Wiki app to a local node through the integrated OAuth flow.
     ///
@@ -178,11 +174,6 @@ enum Command {
         #[arg(long, default_value_os_t = default_socket())]
         socket: PathBuf,
     },
-    Import {
-        dir: PathBuf,
-        #[arg(long, default_value_os_t = default_socket())]
-        socket: PathBuf,
-    },
     /// Create a page; the body is read from stdin.
     #[command(name = "create_page")]
     CreatePage {
@@ -253,7 +244,7 @@ enum Command {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
-        Command::Serve { socket, data, node } => serve(&socket, data, node),
+        Command::Serve { socket, node } => serve(&socket, node),
         Command::Connect {
             node,
             name,
@@ -316,11 +307,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &socket,
             "export",
             json!({ "dir": dir.map(|dir| dir.display().to_string()), "raw": raw }),
-        ),
-        Command::Import { dir, socket } => print_call(
-            &socket,
-            "import",
-            json!({ "dir": dir.display().to_string() }),
         ),
         Command::CreatePage {
             title,

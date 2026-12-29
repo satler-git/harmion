@@ -14,7 +14,7 @@
 |---|---|
 | 基盤の Search | v1 の全文検索をノード API・SQLite FTS5 n-gram 索引・App HTTPS・Rust SDK・Android SDK に実装（2026-12-18）。検索セッションはメモリのみ |
 | Query | 実装済み。条件 AST、カーソル、Read の適用 |
-| Wiki の検索 | 接続済み。wiki-server はノード接続時だけ標準の Search API を使い、JSON/メモリの開発用バックエンドでは検索を拒否する（503）。wiki-gui・Neovim・LSP は wiki-server 経由。Android Folio はページ・テンプレート選択とも Search API を使い、購読ページのローカル全文検索を持たない |
+| Wiki の検索 | 接続済み。wiki-server は `serve --node` 必須で標準の Search API を使う。wiki-gui・Neovim・LSP は wiki-server 経由。Android Folio はページ・テンプレート選択とも Search API を使い、購読ページのローカル全文検索を持たない |
 | Mote の検索 | Mote CLI・HUD・Android は接続済み（本文のみ、`filter` で Capture を限定）。Android の検索 UI は[実装済み](../apps/mote/search.md) |
 
 ## 2. 契約（v1）
@@ -164,7 +164,7 @@
 
 | アプリ | いまの回避 | 移行後 |
 |---|---|---|
-| Wiki | ローカル検索は削除済み。wiki-server はノード接続時のみ Search API を使い、wiki-gui はオフラインで検索できない。Android Folio は Search API の結果と順位を使い、購読ページはタイトル表示・ページ移動のためにだけ使う | 接続済み。wiki-server は `fields` に `wiki.title`・`wiki.aliases`・`wiki.tags`・`wiki.format`・`wiki.language`・本文を指定し、Android Folio は `wiki.title`・`wiki.aliases`・`wiki.name`・`wiki.format`・`wiki.language`・本文を指定する。どちらも `filter` で `kind=wiki` を渡す。結果の順位はノードのまま |
+| Wiki | ローカル検索は削除済み。wiki-server は `serve --node` 必須で Search API を使い、wiki-gui はオフラインで検索できない。Android Folio は Search API の結果と順位を使い、購読ページはタイトル表示・ページ移動のためにだけ使う | 接続済み。wiki-server は `fields` に `wiki.title`・`wiki.aliases`・`wiki.tags`・`wiki.format`・`wiki.language`・本文を指定し、Android Folio は `wiki.title`・`wiki.aliases`・`wiki.name`・`wiki.format`・`wiki.language`・本文を指定する。どちらも `filter` で `kind=wiki` を渡す。結果の順位はノードのまま |
 | Mote | 端末内の購読絞り込み（旧要件） | Mote CLI・HUD・Android は接続済み。`fields` は本文だけを指定する。入力ごとにローカルノードへ問い合わせ、古い応答を捨てる。ノードが応答できない間は検索できない |
 
 ## 10. 解決済みの論点

@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn websocket_dispatch_matches_local_provider_call() {
-        let state = State::load(None).unwrap();
+        let state = State::fixture_state();
         for name in NAMES {
             let input = json!({"id": "p-home", "depth": 2});
             let local = provider::call(&state, name, &input).unwrap();
@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn dispatch_turns_local_errors_into_provider_failures() {
-        let state = State::load(None).unwrap();
+        let state = State::fixture_state();
         let unknown = dispatch(&state, "wiki/nope", &json!({"id": "p-home"})).unwrap_err();
         assert_eq!(unknown.code, "not_found");
         assert!(unknown.message.contains("unknown Wiki provider"));
@@ -751,7 +751,7 @@ mod tests {
             },
             provider_id: ProviderId([0x22; 32]),
             credentials: stale,
-            state: Arc::new(Mutex::new(State::load(None).unwrap())),
+            state: Arc::new(Mutex::new(State::fixture_state())),
             stop: stop_rx,
         };
         let runtime = tokio::runtime::Builder::new_current_thread()

@@ -403,7 +403,7 @@ impl NodeAdapter {
                 "retryable": false,
                 "transient": false,
                 "media_type": prepared.media_type,
-                "resolution": "use a local wiki-server backend for non-image attachments",
+                "resolution": "attach an image; the node backend stores image attachments only",
             })));
         }
         let kinds = ["attachment".to_owned(), "wiki".to_owned()];
@@ -532,7 +532,7 @@ impl NodeAdapter {
 
     /// Read the attachment original from the node. The node verifies its own
     /// reference and read grant; the caller verifies the bytes against the
-    /// Content metadata as the local backend does.
+    /// Content metadata like the server's other attachment paths.
     pub fn attachment_get(&mut self, id: &str) -> RpcResult<Vec<u8>> {
         let content = parse_content_id(id)?;
         let runtime = self.runtime.clone();

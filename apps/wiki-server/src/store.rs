@@ -1,11 +1,11 @@
-//! In-memory Content store, optional atomic JSON persistence, CRUD, fence
-//! conversion and the `Workspace` composition.
+//! In-memory Content snapshot, node-backed writes, CRUD, fence conversion and
+//! the `Workspace` composition.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(test)]
@@ -13,7 +13,7 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harmion_wiki_core::{EmbeddedBlock, canonical_block, outline, scan_embedded_blocks};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::attachments::{self, Cas, MAX_ATTACHMENT_BYTES};
@@ -33,12 +33,16 @@ use crate::write::{
 use harmion_wiki_core::normalize_body;
 
 const SAVE_LIMIT: usize = 1024 * 1024;
-const STORE_VERSION: u32 = 2;
 
+#[cfg(test)]
 pub const JOURNAL_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000001";
+#[cfg(test)]
 const BUDGET_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000002";
+#[cfg(test)]
 const MONTHLY_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000003";
+#[cfg(test)]
 const CREDIT_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000004";
+#[cfg(test)]
 const POWER_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000005";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,24 +66,14 @@ pub struct ConvertReport {
     pub after_body: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct StoreFile {
-    version: u32,
-    contents: Vec<Content>,
-    /// Replay metadata and the change position live in the same atomic file as
-    /// the contents they describe.
-    #[serde(default)]
-    receipts: Vec<(String, StoredWriteReceipt)>,
-    #[serde(default)]
-    sequence: u64,
-}
-
 #[allow(clippy::large_enum_variant)]
 pub(crate) type NodeHandle = Arc<Mutex<Box<dyn NodeBackend>>>;
 
 /// Where an attachment original lives, plus the Content metadata that verifies
 /// its hash and binding.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AttachmentSource {
+    #[cfg(test)]
     Local {
         cas: Cas,
         content: Content,
@@ -98,6 +92,7 @@ pub(crate) enum AttachmentSource {
 
 /// Where `attachment_gc` should collect unreferenced originals.
 pub(crate) enum AttachmentGcSource {
+    #[cfg(test)]
     Local {
         cas: Cas,
         referenced: BTreeSet<String>,
@@ -109,10 +104,8 @@ pub(crate) enum AttachmentGcSource {
 }
 
 enum Backend {
+    #[cfg(test)]
     Memory,
-    Json {
-        path: PathBuf,
-    },
     /// Shared so a save can be prepared under the store mutex and then run
     /// against the node without holding that mutex.
     Node(NodeHandle),
@@ -146,63 +139,6 @@ pub struct State {
 }
 
 impl State {
-    /// Construct a server state from an optional `--data` path. The fallback is
-    /// an in-memory fixture store; an existing file is loaded, and a new file is
-    /// seeded atomically. (The per-Content `open` method below is the RPC read.)
-    pub fn load(data: Option<PathBuf>) -> Result<Self, String> {
-        let Some(path) = data else {
-            let mut contents = fixtures();
-            ensure_local_identities(&mut contents);
-            return Ok(Self {
-                contents,
-                backend: Backend::Memory,
-                cas: Cas::memory(),
-                watch: Arc::new((Mutex::new(0), Condvar::new())),
-                conflicts: RefCell::new(BTreeMap::new()),
-                write_receipts: BTreeMap::new(),
-                hub: SubscriptionHub::new(0),
-                node_gate: Arc::new(Mutex::new(())),
-            });
-        };
-        if path.exists() {
-            let loaded = load_store(&path)?;
-            restrict_file(&path)
-                .map_err(|error| format!("cannot set mode 0600 on {}: {error}", path.display()))?;
-            let mut contents = loaded.contents;
-            let changed = ensure_local_identities(&mut contents);
-            if changed {
-                write_store(&path, &contents, &loaded.receipts, loaded.sequence)
-                    .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-            }
-            let cas = Cas::files(attachments_dir(&path));
-            return Ok(Self {
-                contents,
-                backend: Backend::Json { path },
-                cas,
-                watch: Arc::new((Mutex::new(loaded.sequence), Condvar::new())),
-                conflicts: RefCell::new(BTreeMap::new()),
-                write_receipts: loaded.receipts,
-                hub: SubscriptionHub::new(loaded.sequence),
-                node_gate: Arc::new(Mutex::new(())),
-            });
-        }
-        let mut contents = fixtures();
-        ensure_local_identities(&mut contents);
-        write_store(&path, &contents, &BTreeMap::new(), 0)
-            .map_err(|error| format!("cannot seed {}: {error}", path.display()))?;
-        let cas = Cas::files(attachments_dir(&path));
-        Ok(Self {
-            contents,
-            backend: Backend::Json { path },
-            cas,
-            watch: Arc::new((Mutex::new(0), Condvar::new())),
-            conflicts: RefCell::new(BTreeMap::new()),
-            write_receipts: BTreeMap::new(),
-            hub: SubscriptionHub::new(0),
-            node_gate: Arc::new(Mutex::new(())),
-        })
-    }
-
     /// Node-backed store. Reads are a startup snapshot of `kind=wiki`; writes
     /// go through the App API with OAuth credentials from `connect`.
     pub fn open_node(dir: PathBuf) -> Result<Self, String> {
@@ -223,7 +159,9 @@ impl State {
 
     #[cfg(test)]
     fn from_contents(mut contents: BTreeMap<String, Content>) -> Self {
-        ensure_local_identities(&mut contents);
+        for content in contents.values_mut() {
+            init_local_identity(content, false);
+        }
         Self {
             contents,
             backend: Backend::Memory,
@@ -237,6 +175,11 @@ impl State {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_state() -> Self {
+        Self::from_contents(fixtures())
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_node_for_test(
         contents: BTreeMap<String, Content>,
         node: Box<dyn NodeBackend>,
@@ -246,32 +189,19 @@ impl State {
         state
     }
 
-    pub fn backend_name(&self) -> &'static str {
-        match self.backend {
-            Backend::Memory => "memory",
-            Backend::Json { .. } => "json",
-            Backend::Node(_) => "node",
-        }
-    }
-
-    pub fn persistence_path(&self) -> Option<&Path> {
-        match &self.backend {
-            Backend::Json { path } => Some(path),
-            _ => None,
-        }
-    }
-
     pub fn node_dir(&self) -> Option<PathBuf> {
         match &self.backend {
             Backend::Node(node) => Some(node.lock().expect("node lock").dir().to_path_buf()),
-            _ => None,
+            #[cfg(test)]
+            Backend::Memory => None,
         }
     }
 
     pub(crate) fn node_handle(&self) -> Option<NodeHandle> {
         match &self.backend {
             Backend::Node(node) => Some(Arc::clone(node)),
-            _ => None,
+            #[cfg(test)]
+            Backend::Memory => None,
         }
     }
 
@@ -290,8 +220,6 @@ impl State {
             .count();
         json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "backend": self.backend_name(),
-            "persistence": self.persistence_path().map(|path| path.display().to_string()),
             "node_dir": self.node_dir().map(|path| path.display().to_string()),
             "contents": {
                 "total": total,
@@ -392,13 +320,9 @@ impl State {
         Ok(content)
     }
 
-    /// The CAS handle, cloned so I/O can run outside the store lock.
-    pub fn cas_handle(&self) -> Cas {
-        self.cas.clone()
-    }
-
     /// Create an attachment Content for bytes already registered in the CAS.
     /// `prepared` must have been produced from the same bytes.
+    #[cfg(test)]
     pub fn attachment_create(
         &mut self,
         prepared: PreparedAttachment,
@@ -475,14 +399,18 @@ impl State {
                 node: Arc::clone(node),
                 content: content.clone(),
             }),
-            (Some(content), _) => Ok(AttachmentSource::Local {
+            #[cfg(test)]
+            (Some(content), Backend::Memory) => Ok(AttachmentSource::Local {
                 cas: self.cas.clone(),
                 content: content.clone(),
             }),
             (None, Backend::Node(node)) => Ok(AttachmentSource::NodeMissing {
                 node: Arc::clone(node),
             }),
-            (None, _) => Err(RpcError::not_found(format!("content {id:?} not found"))),
+            #[cfg(test)]
+            (None, Backend::Memory) => {
+                Err(RpcError::not_found(format!("content {id:?} not found")))
+            }
         }
     }
 
@@ -514,7 +442,8 @@ impl State {
                 node: Arc::clone(node),
                 referenced,
             }),
-            _ => Ok(AttachmentGcSource::Local {
+            #[cfg(test)]
+            Backend::Memory => Ok(AttachmentGcSource::Local {
                 cas: self.cas.clone(),
                 referenced,
             }),
@@ -690,11 +619,8 @@ impl State {
     }
 
     pub fn search(&mut self, query: &str) -> RpcResult<Vec<Summary>> {
-        let Backend::Node(node) = &mut self.backend else {
-            return Err(RpcError::new(
-                503,
-                "search requires the node backend; start wiki-server with --node DIR",
-            ));
+        let Some(node) = self.node_handle() else {
+            return Err(RpcError::new(503, "search requires a node connection"));
         };
         let mut node = node.lock().expect("node lock");
         let ids = node.search(query)?;
@@ -764,7 +690,7 @@ impl State {
         init_local_identity(&mut content, true);
         check_size(&content)?;
         let id = content.id.clone();
-        if let Backend::Node(node) = &mut self.backend {
+        if let Some(node) = self.node_handle() {
             content = node.lock().expect("node lock").create_content(&content)?;
         }
         self.mutate(|contents| {
@@ -830,7 +756,7 @@ impl State {
         init_local_identity(&mut content, true);
         check_size(&content)?;
         let id = content.id.clone();
-        if let Backend::Node(node) = &mut self.backend {
+        if let Some(node) = self.node_handle() {
             content = node.lock().expect("node lock").create_content(&content)?;
         }
         self.mutate(|contents| {
@@ -841,7 +767,7 @@ impl State {
     }
 
     /// Convert exactly one loose `!` fenced block into a snippet + canonical
-    /// host body. For the local JSON backend the page and snippet are committed
+    /// host body. The in-memory test backend commits the page and snippet
     /// together. On a node backend they are two real App API writes; if the
     /// snippet succeeds and the page edit fails, the snippet is kept and the
     /// error reports the partial result instead of silently rolling back a
@@ -920,8 +846,8 @@ impl State {
             body: normalize_body(&block.body),
             format: Some(block.spec.preset.clone()),
             language: Some(block.spec.language.clone()),
-            // Every kind parsed from the fence is carried. The local backend
-            // has no grant model, so it does not drop kinds; node mode rejects
+            // Every kind parsed from the fence is carried. The in-memory test
+            // backend has no grant model, so it does not drop kinds; node mode rejects
             // the whole operation before reaching here.
             kinds: requested_kinds,
             tags: Vec::new(),
@@ -957,7 +883,7 @@ impl State {
 
         let mut node_page_saved = None;
         let mut node_page_error = None;
-        if let Backend::Node(node) = &mut self.backend {
+        if let Some(node) = self.node_handle() {
             let mut node = node.lock().expect("node lock");
             if !snippet_was_existing {
                 snippet = node.create_content(&snippet)?;
@@ -1072,7 +998,7 @@ impl State {
         content.body = body;
         check_size(&content)?;
         let previous_rev = content.rev;
-        let node_saved = if let Backend::Node(node) = &mut self.backend {
+        let node_saved = if let Some(node) = self.node_handle() {
             Some(
                 node.lock()
                     .expect("node lock")
@@ -1142,7 +1068,7 @@ impl State {
             }
             return Ok(record.receipt.clone());
         }
-        let is_node = matches!(self.backend, Backend::Node(_));
+        let is_node = self.node_handle().is_some();
         if is_node {
             self.save_batch_node(key, fingerprint, request)
         } else {
@@ -1244,10 +1170,9 @@ impl State {
         fingerprint: String,
         request: BatchSaveRequest,
     ) -> RpcResult<BatchSaveReceipt> {
-        let node = match &mut self.backend {
-            Backend::Node(node) => node,
-            _ => return Err(RpcError::internal("node save reached a non-node backend")),
-        };
+        let node = self
+            .node_handle()
+            .ok_or_else(|| RpcError::internal("node save reached a non-node backend"))?;
         let saved = node
             .lock()
             .expect("node lock")
@@ -1438,7 +1363,7 @@ impl State {
             Some(attributes) => Some(normalized_attributes(attributes)?),
             None => None,
         };
-        let node_saved = if let Backend::Node(node) = &mut self.backend {
+        let node_saved = if let Some(node) = self.node_handle() {
             let mut node = node.lock().expect("node lock");
             match attributes.as_deref() {
                 Some(attributes) => {
@@ -1561,33 +1486,6 @@ impl State {
         })
     }
 
-    #[cfg(test)]
-    pub fn import_dir(&mut self, dir: &Path) -> RpcResult<crate::import::ImportReport> {
-        self.ensure_writable("import")?;
-        let mut candidate = self.contents.clone();
-        let report =
-            crate::import::import(&mut candidate, dir, &self.cas).map_err(RpcError::bad_request)?;
-        self.mutate(|contents| {
-            *contents = candidate;
-            Ok(())
-        })?;
-        Ok(report)
-    }
-
-    /// Import Markdown Content only; the caller restores CAS originals outside
-    /// the store lock.
-    pub fn import_dir_contents(&mut self, dir: &Path) -> RpcResult<crate::import::ImportReport> {
-        self.ensure_writable("import")?;
-        let mut candidate = self.contents.clone();
-        let report =
-            crate::import::import_contents(&mut candidate, dir).map_err(RpcError::bad_request)?;
-        self.mutate(|contents| {
-            *contents = candidate;
-            Ok(())
-        })?;
-        Ok(report)
-    }
-
     /// Snapshot contents and the CAS handle so an export can read originals
     /// without holding the store lock.
     pub fn export_inputs(&self) -> (BTreeMap<String, Content>, Cas) {
@@ -1597,7 +1495,7 @@ impl State {
     pub fn delete(&mut self, id: &str) -> RpcResult<Content> {
         self.ensure_writable("delete")?;
         let content = self.open(id)?;
-        if let Backend::Node(node) = &mut self.backend {
+        if let Some(node) = self.node_handle() {
             node.lock()
                 .expect("node lock")
                 .delete_content(id, &content.body)?;
@@ -1655,11 +1553,6 @@ impl State {
 
     pub fn transclude(&self, id: &str, depth: u32) -> RpcResult<transclude::TranscludeResponse> {
         transclude::transclude(&self.contents, id, depth)
-    }
-
-    #[cfg(test)]
-    pub fn export(&self, raw: bool, dir: Option<&Path>) -> RpcResult<Value> {
-        crate::export::export(&self.contents, raw, dir, &self.cas)
     }
 
     pub(crate) fn hub(&self) -> Arc<SubscriptionHub> {
@@ -1784,12 +1677,13 @@ impl State {
                 Ok(())
             }
             Backend::Node(node) => Err(node.lock().expect("node lock").write_unsupported(method)),
-            _ => Ok(()),
+            #[cfg(test)]
+            Backend::Memory => Ok(()),
         }
     }
 
-    /// Runs one mutation over cloned state and publishes it only after the
-    /// JSON file containing the contents, receipts and sequence was replaced.
+    /// Runs one mutation over cloned state and publishes it atomically to the
+    /// snapshot and subscribers.
     fn transact<T>(
         &mut self,
         operation: impl FnOnce(
@@ -1805,19 +1699,8 @@ impl State {
             *generation.lock().expect("watch lock") + 1
         };
         let value = operation(&mut candidate, &mut receipts, sequence)?;
-        if !matches!(self.backend, Backend::Node(_)) {
-            ensure_local_identities(&mut candidate);
-        }
         let mut changes = diff_changes(&self.contents, &candidate);
         let summaries = changed_summaries(&self.contents, &candidate);
-        if let Backend::Json { path } = &self.backend {
-            write_store(path, &candidate, &receipts, sequence).map_err(|error| {
-                RpcError::internal(format!(
-                    "cannot persist {}: {error}; in-memory state was left unchanged",
-                    path.display()
-                ))
-            })?;
-        }
         let links = LinkView::new(&candidate);
         for change in &mut changes {
             if let Some(content) = &change.content {
@@ -1913,6 +1796,7 @@ pub fn prepare_attachment(
 
 /// Read and verify one Content's original from the CAS. The caller must hold
 /// the Content metadata (or a snapshot of it) but need not hold the store lock.
+#[cfg(test)]
 pub fn attachment_bytes(cas: &Cas, content: &Content) -> RpcResult<Vec<u8>> {
     let hash = attachment_hash(content)?;
     let bytes = cas
@@ -1990,6 +1874,7 @@ pub fn referenced_hashes(contents: &BTreeMap<String, Content>) -> BTreeSet<Strin
 }
 
 /// Delete unreferenced CAS entries and report what was removed.
+#[cfg(test)]
 pub fn gc_cas(cas: &Cas, referenced: &BTreeSet<String>) -> RpcResult<Value> {
     let stored = cas.list().map_err(RpcError::internal)?;
     let mut removed = Vec::new();
@@ -2150,25 +2035,6 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn ensure_local_identities(contents: &mut BTreeMap<String, Content>) -> bool {
-    let mut changed = false;
-    for content in contents.values_mut() {
-        if content.update_id.is_empty() {
-            content.update_id = new_content_id();
-            changed = true;
-        }
-        if content.edit_token.is_empty() {
-            content.edit_token = new_content_id();
-            changed = true;
-        }
-        if content.body_update_id.is_none() {
-            content.body_update_id = Some(content.update_id.clone());
-            changed = true;
-        }
-    }
-    changed
-}
-
 fn init_local_identity(content: &mut Content, body_changed: bool) {
     if content.edit_token.is_empty() {
         content.edit_token = new_content_id();
@@ -2230,116 +2096,7 @@ pub(crate) fn new_content_id() -> String {
     to_hex(&bytes)
 }
 
-fn attachments_dir(path: &Path) -> PathBuf {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("attachments")
-}
-
-struct LoadedStore {
-    contents: BTreeMap<String, Content>,
-    receipts: BTreeMap<String, StoredWriteReceipt>,
-    sequence: u64,
-}
-
-fn load_store(path: &Path) -> Result<LoadedStore, String> {
-    let bytes =
-        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let store: StoreFile = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid store {}: {error}", path.display()))?;
-    if store.version != 1 && store.version != STORE_VERSION {
-        return Err(format!(
-            "unsupported store version {} in {} (expected 1 or {STORE_VERSION})",
-            store.version,
-            path.display()
-        ));
-    }
-    let mut contents = BTreeMap::new();
-    for content in store.contents {
-        if contents.insert(content.id.clone(), content).is_some() {
-            return Err(format!("duplicate Content id in {}", path.display()));
-        }
-    }
-    let mut receipts: BTreeMap<String, StoredWriteReceipt> = store.receipts.into_iter().collect();
-    prune_receipts(&mut receipts);
-    Ok(LoadedStore {
-        contents,
-        receipts,
-        sequence: store.sequence,
-    })
-}
-
-fn restrict_file(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
-
-fn write_store(
-    path: &Path,
-    contents: &BTreeMap<String, Content>,
-    receipts: &BTreeMap<String, StoredWriteReceipt>,
-    sequence: u64,
-) -> std::io::Result<()> {
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let store = StoreFile {
-        version: STORE_VERSION,
-        contents: contents.values().cloned().collect(),
-        receipts: receipts
-            .iter()
-            .map(|(key, record)| (key.clone(), record.clone()))
-            .collect(),
-        sequence,
-    };
-    let mut bytes = serde_json::to_vec_pretty(&store).map_err(std::io::Error::other)?;
-    bytes.push(b'\n');
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        fs::create_dir_all(parent)?;
-    }
-    let directory = parent.unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid data path")
-        })?;
-    let temp = directory.join(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
+#[cfg(test)]
 mod fixtures;
 /// Every Summary whose public list view changed, including Contents whose
 /// body did not change but whose link counts/title did. This is what keeps a
@@ -2377,4 +2134,5 @@ fn changed_summaries(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
 use fixtures::fixtures;

@@ -6,9 +6,19 @@ vim.g.wiki_server_cmd = { vim.fn.getcwd() .. "/target/debug/wiki-server" }
 vim.g.wiki_lsp = false
 vim.cmd("runtime! plugin/wiki.lua")
 
-vim.cmd("WikiOpen p-home")
+local function server(args, stdin)
+  local cmd = vim.list_extend({}, vim.g.wiki_server_cmd)
+  vim.list_extend(cmd, args)
+  vim.list_extend(cmd, { "--socket", vim.g.wiki_socket })
+  local out = vim.fn.system(cmd, stdin or "")
+  assert(vim.v.shell_error == 0, out)
+  return vim.json.decode(out)
+end
+
+local page = server({ "create_page", "Auto convert" }, "# Auto converted\n")
+vim.cmd("WikiOpen " .. page.id)
 local buf = vim.api.nvim_get_current_buf()
-assert(vim.b[buf].wiki_id == "p-home")
+assert(vim.b[buf].wiki_id == page.id)
 vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
   "# Auto converted",
   "",

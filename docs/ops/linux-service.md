@@ -152,7 +152,7 @@ journalctl --user -u harmion-wiki@main.service -n 100 --no-pager
 `credentials.json` はノードディレクトリに 0600 で保存され、access token は期限前に自動更新される。
 `harmion-wiki@main.service` を有効にすると `Wants=` により `harmion@main.service` も起動対象になる。
 ログアウト後に止めない場合は `loginctl enable-linger "$USER"` も必要。
-`wiki-server status` は既定のソケットに接続してバックエンドを確認できる。
+`wiki-server status` は既定のソケットに接続し、接続中のノードディレクトリと Content 件数を確認できる。
 
 ## 暗号化したオフサイトバックアップ
 

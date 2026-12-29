@@ -93,7 +93,7 @@ workspaceの主要なビルド・依存境界を示す。
 | apps/mote / mote | Mote CaptureのLinux CLI | client、mote-core |
 | apps/mote-hud / mote-hud | MoteデスクトップHUD（AntiWebUI/Wayland、常駐デーモンとIPC） | client、mote-core、protocol |
 | apps/notes-import / harmion-notes-import | Scrapbox・Obsidianの一回限りの取込CLI | client、wiki-core |
-| apps/wiki-server / harmion-wiki-server | ローカルJSON-RPC、ノード接続、スニペット・取り込み・export、providerループ | client、wiki-core、protocol |
+| apps/wiki-server / harmion-wiki-server | UnixソケットJSON-RPC、ノード接続、スニペット・export、providerループ | client、wiki-core、protocol |
 | apps/wiki-gui / harmion-wiki-gui | FolioのDesktop GUI | wiki-core |
 | apps/wiki-lsp / harmion-wiki-lsp | Folioのstdio LSPサーバー | wiki-core |
 | crates/worker / harmion-worker | 署名HTTPS Peer v2のDO host境界、SQL上のchallenge store、HTTP非依存のPeer入口、peer-onlyのnode Store（record/cursor/membership/pin）、host専用provisioning、読み取り専用のWorker管理API、wasm-bindgenのDO bridge。App/Query/OAuth面はfail closed。`hub.satler.dev` へデプロイ済みでCloudflare Accessを追加保護に使う。DO起動時の全履歴検証・管理APIのrate limit・DOのタイムトラベル復元は未実装 | domain、node、protocol |

@@ -653,7 +653,7 @@ flowchart LR
 - バックリンク、埋め込み元、スニペットの使用箇所の索引も同様に差分更新する。
 - セマンティック検索は v1 では扱わない（D-44）。Interpreter の埋め込み Provider として将来検討する。
 
-> **現状**: ノードの `search` API・SQLite FTS5 n-gram 索引・App HTTPS・Rust SDK・Android SDK は実装済み（2026-12-18、C-10）。Desktop は wiki-server のノードバックエンド（`serve --node`）で Search API を使い、JSON/メモリの開発用バックエンドでは検索しない（503）。Android Folio のページ検索とテンプレート選択も Search API を使い、購読済みページのローカル全文検索は削除した。Query 相当のフィルター編集 UI（§24）は未実装。Mote Android の検索 UI も実装済み（2026-12-19、M-3）。
+> **現状**: ノードの `search` API・SQLite FTS5 n-gram 索引・App HTTPS・Rust SDK・Android SDK は実装済み（2026-12-18、C-10）。Desktop は wiki-server（`serve --node` 必須）で Search API を使う。Android Folio のページ検索とテンプレート選択も Search API を使い、購読済みページのローカル全文検索は削除した。Query 相当のフィルター編集 UI（§24）は未実装。Mote Android の検索 UI も実装済み（2026-12-19、M-3）。
 
 ## 13. エクスポート・インポート
 
@@ -805,7 +805,7 @@ wiki-export/
 | MS3 | 編集可能な埋め込み、`!` フェンス、正規形、kinds | `!` フェンスと正規形は済。埋め込みのその場編集は Android 実装済み。Desktop は W-11 |
 | MS4 | Interpreter: ストリーミング入力、query 変換、call、表示、キャッシュ、Folio provider | 済（Android の結果表示を除く） |
 | MS5 | 検索・索引 | 済（ノードの `search` API・FTS5 n-gram 索引・Rust/Android SDK、Folio と Mote Android の接続） |
-| MS6 | オフライン・エクスポート・インポート | 一部（エクスポートとキャッシュは済。ノード import は W-1a） |
+| MS6 | オフライン・エクスポート・インポート | 一部（エクスポートとキャッシュは済。取り込みは notes-import で別途行う） |
 | MS7 | 仕上げ: スニペット一覧、使用箇所、設定、アクセシビリティ、UIの磨き込み | 一部（[status.md](status.md) の残り） |
 | MS8 | Android ノード＋Folio アプリ | 済（[android/folio](../../../android/folio)） |
 

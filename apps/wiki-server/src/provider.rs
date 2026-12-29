@@ -154,7 +154,7 @@ mod tests {
 
     #[test]
     fn outlines_a_fixture_page() {
-        let state = State::load(None).unwrap();
+        let state = State::fixture_state();
         let value = call(&state, "wiki/outline", &json!({"id": "p-home"})).unwrap();
         assert!(
             value["display"]
@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn unknown_provider_is_not_found() {
-        let state = State::load(None).unwrap();
+        let state = State::fixture_state();
         let error = call(&state, "wiki/nope", &json!({"id": "p-home"})).unwrap_err();
         assert_eq!(error.code, 404);
     }

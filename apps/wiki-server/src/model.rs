@@ -25,6 +25,7 @@ pub struct Attribute {
 }
 
 impl Attribute {
+    #[cfg(test)]
     pub fn new(namespace: &str, key: &str, value: Value) -> Self {
         Self {
             namespace: namespace.to_owned(),
@@ -70,8 +71,8 @@ pub struct Content {
     /// a backend or store version that predates the token contract.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub edit_token: String,
-    /// The identity of the change that produced this Content. A local backend
-    /// mints one per committed mutation.
+    /// The identity of the change that produced this Content. The in-memory
+    /// test backend mints one per committed mutation.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub update_id: String,
     /// The selected body version. Used to recognise this app's save echo; it
@@ -81,6 +82,7 @@ pub struct Content {
 }
 
 impl Content {
+    #[cfg(test)]
     pub fn fixture(id: &str, content_type: &str, title: &str, body: String) -> Self {
         Self {
             id: id.to_owned(),

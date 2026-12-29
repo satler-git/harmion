@@ -2,29 +2,7 @@ use super::*;
 use crate::backend::NodeSavedOperation;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use std::os::unix::fs::PermissionsExt;
-
-fn temp_dir(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "wiki-store-test-{}-{}-{name}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&path).unwrap();
-    path
-}
-
-fn read_dir_names(dir: PathBuf) -> Vec<String> {
-    fs::read_dir(dir)
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect()
-}
+use std::path::Path;
 
 fn sample_state() -> State {
     let mut page = Content::fixture(
@@ -35,75 +13,6 @@ fn sample_state() -> State {
     );
     page.updated_at = 1;
     State::from_contents([(page.id.clone(), page)].into_iter().collect())
-}
-
-#[test]
-fn persistence_round_trip_and_mode() {
-    let dir = temp_dir("roundtrip");
-    let path = dir.join("wiki.json");
-    let mut state = State::load(Some(path.clone())).unwrap();
-    let created = state
-        .create_page("Persisted", "body\n".to_owned(), vec![], vec![])
-        .unwrap();
-    drop(state);
-
-    let state = State::load(Some(path.clone())).unwrap();
-    assert_eq!(state.open(&created.id).unwrap().title, "Persisted");
-    assert_eq!(state.backend_name(), "json");
-    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn existing_store_is_tightened_to_0600() {
-    let dir = temp_dir("tighten");
-    let path = dir.join("wiki.json");
-    drop(State::load(Some(path.clone())).unwrap());
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o644
-    );
-
-    let _state = State::load(Some(path.clone())).unwrap();
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn failed_persistence_leaves_memory_and_disk_unchanged() {
-    let dir = temp_dir("failed-persist");
-    let path = dir.join("wiki.json");
-    let mut state = State::load(Some(path.clone())).unwrap();
-    let before = state.open("p-home").unwrap();
-    let count = state.list().len();
-
-    // Replace the store file with a directory. The atomic temp file can no
-    // longer be renamed over it, so the write must fail without touching
-    // the in-memory map (or leaving a temp file behind).
-    fs::remove_file(&path).unwrap();
-    fs::create_dir(&path).unwrap();
-
-    let error = state
-        .create_page("Must not land", "body\n".to_owned(), vec![], vec![])
-        .unwrap_err();
-    assert_eq!(error.code, 500);
-    assert!(error.message.contains("cannot persist"));
-    assert_eq!(state.list().len(), count);
-    assert_eq!(state.open("p-home").unwrap().body, before.body);
-    assert_eq!(state.open("p-home").unwrap().rev, before.rev);
-    let leftovers = fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
-        .count();
-    assert_eq!(leftovers, 0);
-
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -589,7 +498,6 @@ fn node_create_page_forwards_attributes_and_kinds_and_keeps_them() {
     let created = Arc::new(Mutex::new(Vec::new()));
     let mut state =
         State::with_node_for_test(BTreeMap::new(), Box::new(CreateNode::new(created.clone())));
-    assert_eq!(state.backend_name(), "node");
 
     // `create_page` still reaches the node with the default wiki kind.
     let plain = state
@@ -919,7 +827,7 @@ fn workspace_returns_all_embeds_in_order() {
 
 #[test]
 fn workspace_keeps_the_gui_contract_shape() {
-    let state = State::load(None).unwrap();
+    let state = State::fixture_state();
     let value = serde_json::to_value(state.workspace("p-home").unwrap()).unwrap();
     let keys = value
         .as_object()
@@ -982,7 +890,7 @@ fn workspace_info_carries_the_page_attributes() {
 
 #[test]
 fn search_requires_the_node_backend() {
-    let mut state = State::load(None).unwrap();
+    let mut state = State::fixture_state();
     let error = state.search("電気").unwrap_err();
     assert_eq!(error.code, 503);
 }
@@ -1039,7 +947,7 @@ fn transclude_wrapper_rejects_depth_above_three() {
 
 #[test]
 fn watch_generation_advances_on_mutation() {
-    let mut state = State::load(None).unwrap();
+    let mut state = State::fixture_state();
     let generation = state.current_generation();
     let watch = state.watch_handle();
     let waiter = std::thread::spawn(move || {
@@ -1068,24 +976,8 @@ fn watch_generation_advances_on_mutation() {
 }
 
 #[test]
-fn raw_export_import_round_trip() {
-    let source = State::load(None).unwrap();
-    let dir = temp_dir("roundtrip-import");
-    source.export(true, Some(&dir)).unwrap();
-    let mut target = State::from_contents(BTreeMap::new());
-    let report = target.import_dir(&dir).unwrap();
-    assert!(report.imported >= 20, "{report:?}");
-    assert_eq!(target.contents.len(), source.contents.len());
-    assert_eq!(
-        target.open("p-home").unwrap().title,
-        source.open("p-home").unwrap().title
-    );
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
 fn save_conflict_exposes_field_candidates() {
-    let mut state = State::load(None).unwrap();
+    let mut state = State::fixture_state();
     let current = state.open("p-home").unwrap();
     let error = state
         .save("p-home", current.rev.saturating_sub(1), "mine\n".to_owned())
@@ -1108,7 +1000,7 @@ fn save_conflict_exposes_field_candidates() {
 
 #[test]
 fn metadata_conflict_reports_title_and_tags() {
-    let mut state = State::load(None).unwrap();
+    let mut state = State::fixture_state();
     let current = state.open("p-home").unwrap();
     let error = state
         .update_meta(
@@ -1131,7 +1023,8 @@ fn metadata_conflict_reports_title_and_tags() {
 fn status_counts_all_content_types() {
     let state = sample_state();
     let status = state.status();
-    assert_eq!(status["backend"], "memory");
+    assert!(status.get("backend").is_none());
+    assert!(status.get("persistence").is_none());
     assert_eq!(status["contents"]["total"], 1);
     assert_eq!(status["contents"]["pages"], 1);
     assert_eq!(status["contents"]["snippets"], 0);
@@ -1148,99 +1041,12 @@ fn tiny_png(width: u32, height: u32) -> Vec<u8> {
 }
 
 #[test]
-fn attachment_put_get_attributes_and_dedupe() {
-    let dir = temp_dir("attachments");
-    let path = dir.join("wiki.json");
-    let mut state = State::load(Some(path.clone())).unwrap();
-    let png = tiny_png(320, 200);
-    let created = state
-        .attachment_put("receipt.png", "image/png", &png, None, None)
-        .unwrap();
-    assert_eq!(created.content_type, "attachment");
-    assert!(created.kinds.iter().any(|kind| kind == "attachment"));
-    assert_eq!(created.body, "");
-    assert_eq!(created.title, "receipt.png");
-    let attr = |key: &str| {
-        created
-            .attributes
-            .iter()
-            .find(|attribute| attribute.namespace == "attachment" && attribute.key == key)
-            .map(|attribute| attribute.value.clone())
-            .unwrap_or_panic(key)
-    };
-    let hash = crate::attachments::sha256_hex(&png);
-    assert_eq!(attr("hash"), json!(hash));
-    assert_eq!(attr("name"), json!("receipt.png"));
-    assert_eq!(attr("media_type"), json!("image/png"));
-    assert_eq!(attr("size"), json!(png.len()));
-    assert_eq!(attr("width"), json!(320));
-    assert_eq!(attr("height"), json!(200));
-    assert!(
-        attr("binding")
-            .as_str()
-            .is_some_and(|value| value.len() == 64)
+fn node_attachment_put_with_same_hash_creates_separate_contents_and_derives_dimensions() {
+    let node = Arc::new(Mutex::new(FakeAttachmentNodeState::default()));
+    let mut state = State::with_node_for_test(
+        BTreeMap::new(),
+        Box::new(AttachmentNode::new(Arc::clone(&node))),
     );
-
-    // The bytes are in CAS and come back verified.
-    assert_eq!(state.attachment_get(&created.id).unwrap(), png);
-    let cas_path = dir.join("attachments").join(&hash);
-    assert!(cas_path.exists(), "CAS file is written beside the store");
-    assert_eq!(fs::read(&cas_path).unwrap(), png);
-
-    // The same bytes create a separate attachment Content while sharing one
-    // CAS original: the original is deduplicated, the reference is not.
-    let again = state
-        .attachment_put("renamed.png", "image/png", &png, None, None)
-        .unwrap();
-    assert_ne!(again.id, created.id);
-    assert_eq!(again.title, "renamed.png");
-    assert_eq!(again.rev, 1);
-    assert_eq!(
-        again
-            .attributes
-            .iter()
-            .find(|attribute| attribute.namespace == "attachment" && attribute.key == "name")
-            .and_then(|attribute| attribute.value.as_str()),
-        Some("renamed.png")
-    );
-    assert_eq!(state.attachment_get(&created.id).unwrap(), png);
-    assert_eq!(state.attachment_get(&again.id).unwrap(), png);
-    let files = read_dir_names(dir.join("attachments"));
-    assert_eq!(files.len(), 1, "the CAS keeps one original per hash");
-    assert_eq!(
-        fs::metadata(dir.join("attachments"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
-
-    // Attributes and the CAS survive a restart against the same data file.
-    drop(state);
-    let state = State::load(Some(path)).unwrap();
-    let reopened = state.open(&created.id).unwrap();
-    assert_eq!(reopened.attributes.len(), created.attributes.len());
-    assert_eq!(state.attachment_get(&created.id).unwrap(), png);
-    let summary = state
-        .list()
-        .into_iter()
-        .find(|summary| summary.id == created.id)
-        .unwrap();
-    assert!(
-        summary
-            .attributes
-            .iter()
-            .any(|attribute| attribute.key == "hash")
-    );
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn attachment_put_with_same_hash_creates_separate_contents_and_derives_dimensions() {
-    let dir = temp_dir("attachment-metadata");
-    let path = dir.join("wiki.json");
-    let mut state = State::load(Some(path)).unwrap();
     let png = tiny_png(10, 20);
     // Client-supplied dimensions disagree with the actual PNG header and must
     // be ignored.
@@ -1280,101 +1086,7 @@ fn attachment_put_with_same_hash_creates_separate_contents_and_derives_dimension
     assert_ne!(attr(&created, "binding"), attr(&second, "binding"));
     assert_eq!(state.attachment_get(&created.id).unwrap(), png);
     assert_eq!(state.attachment_get(&second.id).unwrap(), png);
-    // One CAS file backs both Contents.
-    assert_eq!(read_dir_names(dir.join("attachments")).len(), 1);
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn attachment_gc_removes_only_unreferenced_originals() {
-    let dir = temp_dir("attachment-gc");
-    let path = dir.join("wiki.json");
-    let mut state = State::load(Some(path.clone())).unwrap();
-    let kept = tiny_png(3, 3);
-    let orphan = tiny_png(4, 4);
-    let kept_content = state
-        .attachment_put("kept.png", "image/png", &kept, None, None)
-        .unwrap();
-    let orphan_content = state
-        .attachment_put("orphan.png", "image/png", &orphan, None, None)
-        .unwrap();
-    let kept_hash = crate::attachments::sha256_hex(&kept);
-    let orphan_hash = crate::attachments::sha256_hex(&orphan);
-    state.delete(&orphan_content.id).unwrap();
-    // Deleting a Content never removes its original by itself.
-    assert!(dir.join("attachments").join(&orphan_hash).exists());
-
-    let report = state.attachment_gc().unwrap();
-    assert_eq!(report["removed"], json!([orphan_hash]));
-    assert_eq!(report["kept"], json!(1));
-    assert!(dir.join("attachments").join(&kept_hash).exists());
-    assert!(!dir.join("attachments").join(&orphan_hash).exists());
-    assert_eq!(state.attachment_get(&kept_content.id).unwrap(), kept);
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn export_import_round_trips_attachments_attributes_and_originals() {
-    let dir = temp_dir("attachment-roundtrip");
-    let path = dir.join("wiki.json");
-    let mut state = State::load(Some(path)).unwrap();
-    let png = tiny_png(12, 7);
-    let attachment = state
-        .attachment_put("photo.png", "image/png", &png, None, None)
-        .unwrap();
-    let hash = crate::attachments::sha256_hex(&png);
-    let mut page = Content::fixture(
-        "p-attrs",
-        "page",
-        "Attrs",
-        format!("# Attrs\n\n![[{}]]\n", attachment.id),
-    );
-    page.attributes = vec![Attribute::new("future", "flag", json!({"nested": [1, 2]}))];
-    page.rev = 5;
-    page.created = "2020-01-02".to_owned();
-    state
-        .mutate(|contents| {
-            contents.insert(page.id.clone(), page.clone());
-            Ok(())
-        })
-        .unwrap();
-
-    let export_dir = dir.join("export");
-    state.export(true, Some(&export_dir)).unwrap();
-    let original = export_dir.join("originals").join(&hash);
-    assert_eq!(fs::read(&original).unwrap(), png);
-    let attachment_file = fs::read_dir(export_dir.join("attachments"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let attachment_md = fs::read_to_string(attachment_file).unwrap();
-    assert!(attachment_md.contains("attachment"));
-    assert!(attachment_md.contains(&hash));
-
-    let mut target = State::from_contents(BTreeMap::new());
-    let report = target.import_dir(&export_dir).unwrap();
-    assert_eq!(report.originals, 1);
-    let restored = target.open(&attachment.id).unwrap();
-    assert_eq!(restored.attributes, attachment.attributes);
-    assert_eq!(target.attachment_get(&attachment.id).unwrap(), png);
-    let restored_page = target.open("p-attrs").unwrap();
-    assert_eq!(restored_page.attributes, page.attributes);
-    assert_eq!(restored_page.rev, 5);
-    assert_eq!(restored_page.created, "2020-01-02");
-
-    // Re-importing over an existing Content keeps its rev and created date.
-    let mut existing = Content::fixture("p-attrs", "page", "Old", "old\n".to_owned());
-    existing.rev = 9;
-    existing.created = "2001-02-03".to_owned();
-    let mut target = State::from_contents([(existing.id.clone(), existing)].into_iter().collect());
-    target.import_dir(&export_dir).unwrap();
-    let kept = target.open("p-attrs").unwrap();
-    assert_eq!(kept.rev, 9);
-    assert_eq!(kept.created, "2001-02-03");
-    assert_eq!(kept.attributes, page.attributes);
-    let _ = fs::remove_dir_all(dir);
+    assert_eq!(node.lock().unwrap().originals.len(), 2);
 }
 
 #[test]
@@ -1768,22 +1480,16 @@ fn list_orders_by_updated_at_newest_first_and_carries_the_timestamp() {
     assert_eq!(list[0].updated_at, saved.updated_at);
 }
 
-trait UnwrapOrPanic<T> {
-    fn unwrap_or_panic(self, key: &str) -> T;
-}
-
-impl<T> UnwrapOrPanic<T> for Option<T> {
-    fn unwrap_or_panic(self, key: &str) -> T {
-        self.unwrap_or_else(|| panic!("missing attachment attribute {key}"))
-    }
-}
-
 #[test]
 fn attachment_put_enforces_the_10_mib_limit() {
-    let mut state = State::load(None).unwrap();
+    let node = Arc::new(Mutex::new(FakeAttachmentNodeState::default()));
+    let mut state = State::with_node_for_test(
+        BTreeMap::new(),
+        Box::new(AttachmentNode::new(Arc::clone(&node))),
+    );
     let exact = vec![7u8; MAX_ATTACHMENT_BYTES];
     let accepted = state
-        .attachment_put("exact.bin", "application/octet-stream", &exact, None, None)
+        .attachment_put("exact.png", "image/png", &exact, None, None)
         .unwrap();
     assert_eq!(
         state.attachment_get(&accepted.id).unwrap().len(),
@@ -1791,7 +1497,7 @@ fn attachment_put_enforces_the_10_mib_limit() {
     );
     let over = vec![7u8; MAX_ATTACHMENT_BYTES + 1];
     let error = state
-        .attachment_put("over.bin", "application/octet-stream", &over, None, None)
+        .attachment_put("over.png", "image/png", &over, None, None)
         .unwrap_err();
     assert_eq!(error.code, 413);
     assert!(error.message.contains("10 MiB"), "{}", error.message);
@@ -1799,11 +1505,17 @@ fn attachment_put_enforces_the_10_mib_limit() {
 
 #[test]
 fn attachment_get_rejects_missing_non_attachment_and_corrupt_bytes() {
-    let dir = temp_dir("attachment-errors");
-    let path = dir.join("wiki.json");
-    let mut state = State::load(Some(path)).unwrap();
+    let node = Arc::new(Mutex::new(FakeAttachmentNodeState::default()));
+    let page = Content::fixture("p-home", "page", "Home", "body\n".to_owned());
+    let mut state = State::with_node_for_test(
+        [(page.id.clone(), page.clone())].into_iter().collect(),
+        Box::new(AttachmentNode::new(Arc::clone(&node))),
+    );
     assert_eq!(state.attachment_get("missing").unwrap_err().code, 404);
-    let page = state.open("p-home").unwrap();
+    node.lock()
+        .unwrap()
+        .originals
+        .insert(page.id.clone(), b"not an attachment".to_vec());
     let error = state.attachment_get(&page.id).unwrap_err();
     assert_eq!(error.code, 400);
     assert!(error.message.contains("attachment.hash"));
@@ -1812,12 +1524,14 @@ fn attachment_get_rejects_missing_non_attachment_and_corrupt_bytes() {
     let created = state
         .attachment_put("a.png", "image/png", &png, None, None)
         .unwrap();
-    let hash = crate::attachments::sha256_hex(&png);
-    fs::write(dir.join("attachments").join(&hash), b"corrupt").unwrap();
+    node.lock()
+        .unwrap()
+        .originals
+        .insert(created.id.clone(), b"corrupt".to_vec());
     let error = state.attachment_get(&created.id).unwrap_err();
     assert_eq!(error.code, 500);
     assert!(error.message.contains("hash verification"));
-    fs::remove_file(dir.join("attachments").join(&hash)).unwrap();
+    node.lock().unwrap().originals.remove(&created.id);
     let error = state.attachment_get(&created.id).unwrap_err();
     assert_eq!(error.code, 404);
     assert!(error.message.contains("not available"));
@@ -1826,6 +1540,10 @@ fn attachment_get_rejects_missing_non_attachment_and_corrupt_bytes() {
     let mut broken = created.clone();
     broken.id = "broken".to_owned();
     broken.attributes.clear();
+    node.lock()
+        .unwrap()
+        .originals
+        .insert(broken.id.clone(), png.clone());
     state
         .mutate(|contents| {
             contents.insert(broken.id.clone(), broken.clone());
@@ -1835,14 +1553,15 @@ fn attachment_get_rejects_missing_non_attachment_and_corrupt_bytes() {
     let error = state.attachment_get("broken").unwrap_err();
     assert_eq!(error.code, 400);
     assert!(error.message.contains("attachment.hash"));
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn attachment_get_requires_a_matching_binding_and_a_valid_hash() {
-    let dir = temp_dir("attachment-binding");
-    let path = dir.join("wiki.json");
-    let mut state = State::load(Some(path)).unwrap();
+    let node = Arc::new(Mutex::new(FakeAttachmentNodeState::default()));
+    let mut state = State::with_node_for_test(
+        BTreeMap::new(),
+        Box::new(AttachmentNode::new(Arc::clone(&node))),
+    );
     let png = tiny_png(3, 4);
     let created = state
         .attachment_put("a.png", "image/png", &png, None, None)
@@ -1893,29 +1612,15 @@ fn attachment_get_requires_a_matching_binding_and_a_valid_hash() {
     let error = state.attachment_get(&created.id).unwrap_err();
     assert_eq!(error.code, 500);
     assert!(error.message.contains("invalid hash"));
-
-    // A valid hash whose bytes are absent is not found.
-    let mut missing = page.clone();
-    for attribute in &mut missing.attributes {
-        if attribute.key == "hash" {
-            attribute.value = json!("11".repeat(32));
-        }
-    }
-    state
-        .mutate(|contents| {
-            contents.insert(missing.id.clone(), missing.clone());
-            Ok(())
-        })
-        .unwrap();
-    let error = state.attachment_get(&created.id).unwrap_err();
-    assert_eq!(error.code, 404);
-    assert!(error.message.contains("not available"));
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn attachment_put_rpc_round_trip_via_dispatch() {
-    let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+    let node = Arc::new(Mutex::new(FakeAttachmentNodeState::default()));
+    let state = Arc::new(Mutex::new(State::with_node_for_test(
+        BTreeMap::new(),
+        Box::new(AttachmentNode::new(Arc::clone(&node))),
+    )));
     let png = tiny_png(16, 9);
     let data = BASE64.encode(&png);
     let put = crate::serve::Request {
@@ -1958,8 +1663,13 @@ fn attachment_put_rpc_round_trip_via_dispatch() {
 
 #[test]
 fn attachment_gc_rpc_via_dispatch() {
-    let state = Arc::new(Mutex::new(State::load(None).unwrap()));
+    let node = Arc::new(Mutex::new(FakeAttachmentNodeState::default()));
+    let state = Arc::new(Mutex::new(State::with_node_for_test(
+        BTreeMap::new(),
+        Box::new(AttachmentNode::new(Arc::clone(&node))),
+    )));
     let png = tiny_png(5, 5);
+    let hash = crate::attachments::sha256_hex(&png);
     let put = crate::serve::Request {
         id: 1,
         method: "attachment_put".to_owned(),
@@ -1976,14 +1686,28 @@ fn attachment_gc_rpc_via_dispatch() {
         .cloned()
         .expect("attachment_put result");
     let id = result["id"].as_str().unwrap().to_owned();
-    let delete = crate::serve::Request {
+    let live_gc = crate::serve::Request {
         id: 2,
+        method: "attachment_gc".to_owned(),
+        params: json!({}),
+    };
+    let response = crate::serve::dispatch(&state, live_gc, &stop);
+    let result = response
+        .get("result")
+        .cloned()
+        .expect("attachment_gc result");
+    assert_eq!(result["removed"], json!([]));
+    assert_eq!(result["referenced"], json!([hash]));
+
+    let delete = crate::serve::Request {
+        id: 3,
         method: "delete".to_owned(),
         params: json!({"id": id}),
     };
-    crate::serve::dispatch(&state, delete, &stop);
+    let response = crate::serve::dispatch(&state, delete, &stop);
+    assert!(response.get("error").is_none(), "{response}");
     let gc = crate::serve::Request {
-        id: 3,
+        id: 4,
         method: "attachment_gc".to_owned(),
         params: json!({}),
     };
@@ -1992,9 +1716,11 @@ fn attachment_gc_rpc_via_dispatch() {
         .get("result")
         .cloned()
         .expect("attachment_gc result");
-    assert_eq!(
-        result["removed"],
-        json!([crate::attachments::sha256_hex(&png)])
+    assert_eq!(result["removed"], json!([]));
+    assert_eq!(result["referenced"], json!([]));
+    assert!(
+        node.lock().unwrap().originals.contains_key(&id),
+        "the node owns the original after the Content is deleted"
     );
 }
 
@@ -2048,8 +1774,13 @@ impl crate::backend::NodeBackend for AttachmentNode {
         Err(RpcError::unsupported("attachment-node"))
     }
 
-    fn delete_content(&mut self, _id: &str, _expected_body: &str) -> RpcResult<()> {
-        Err(RpcError::unsupported("attachment-node"))
+    fn delete_content(&mut self, id: &str, _expected_body: &str) -> RpcResult<()> {
+        self.state
+            .lock()
+            .expect("fake node lock")
+            .contents
+            .remove(id);
+        Ok(())
     }
 
     fn update_meta(
@@ -2343,25 +2074,6 @@ fn a_stale_token_in_a_batch_rejects_every_operation() {
 }
 
 #[test]
-fn batch_receipts_survive_a_json_reload() {
-    let dir = temp_dir("receipts-reload");
-    let path = dir.join("wiki.json");
-    let mut state = State::load(Some(path.clone())).unwrap();
-    let request = body_batch(&state, request_hex(3), &[("p-home", "persisted\n")]);
-    let first = state.save_batch(request.clone()).unwrap();
-    let rev = state.open("p-home").unwrap().rev;
-    drop(state);
-
-    let mut state = State::load(Some(path)).unwrap();
-    assert_eq!(state.current_generation(), first.sequence);
-    let replay = state.save_batch(request).unwrap();
-    assert_eq!(replay, first);
-    assert_eq!(state.open("p-home").unwrap().rev, rev);
-    assert_eq!(state.open("p-home").unwrap().body, "persisted\n");
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
 fn legacy_rev_save_still_works_and_rotates_the_token() {
     let mut state = sample_state();
     let before = state.open("p-test").unwrap();
@@ -2525,29 +2237,4 @@ fn node_view_omitted_success_keeps_the_next_token_and_falls_back_to_update_id() 
     let content = state.open("p-test").unwrap();
     assert_eq!(content.body, "mine\n");
     assert_eq!(content.edit_token, token);
-}
-
-#[test]
-fn a_version_one_store_gets_basis_identities_and_batch_saving_works() {
-    let dir = temp_dir("v1-identities");
-    let path = dir.join("wiki.json");
-    let mut page = Content::fixture("p-old", "page", "Old", "body\n".to_owned());
-    page.edit_token.clear();
-    page.update_id.clear();
-    page.body_update_id = None;
-    let file = json!({"version": 1, "contents": [page]});
-    fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-
-    let mut state = State::load(Some(path.clone())).unwrap();
-    let loaded = state.open("p-old").unwrap();
-    assert!(!loaded.edit_token.is_empty());
-    assert!(!loaded.update_id.is_empty());
-    assert!(loaded.body_update_id.is_some());
-    let request = body_batch(&state, request_hex(7), &[("p-old", "new\n")]);
-    let receipt = state.save_batch(request).unwrap();
-    assert_eq!(receipt.operations[0].status, SaveStatus::Saved);
-    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(stored["version"], 2);
-    assert!(!stored["receipts"].as_array().unwrap().is_empty());
-    let _ = fs::remove_dir_all(dir);
 }
