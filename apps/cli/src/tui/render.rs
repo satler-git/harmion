@@ -36,6 +36,12 @@ fn detail_text(state: &UiState) -> String {
     let mut text = String::new();
     if let Some(row) = state.rows.get(state.selected) {
         text.push_str(&row.subtitle);
+        if !row.detail.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&row.detail);
+        }
     }
     if !state.detail.is_empty() {
         if !text.is_empty() {
@@ -353,21 +359,27 @@ mod tests {
             crate::tui::state::Row {
                 title: "未承認の接続".into(),
                 subtitle: "アプリ A".into(),
+                detail: String::new(),
                 action: RowAction::Connection {
                     connection_id: "c1".into(),
                     name: "app-a".into(),
                     status: "pending".into(),
                     replace: false,
+                    offer_display: String::new(),
+                    expected_manifest_digests: Default::default(),
                 },
             },
             crate::tui::state::Row {
                 title: "未承認のProvider".into(),
                 subtitle: "Provider B".into(),
+                detail: String::new(),
                 action: RowAction::Provider {
                     provider_id: "p1".into(),
                     name: "prov-b".into(),
                     status: "pending".into(),
                     replace: false,
+                    manifest_digest: "ab".repeat(32),
+                    tombstoned: false,
                 },
             },
         ];
@@ -406,6 +418,16 @@ mod tests {
         assert!(popup.contains("とても長いエラー"), "{popup}");
         assert!(popup.contains("確認するため"), "{popup}");
         assert!(popup.contains("文字列です"), "{popup}");
+    }
+
+    #[test]
+    fn selected_row_detail_is_rendered_in_the_detail_pane() {
+        let mut state = state_with_rows();
+        state.rows[0].detail =
+            "grants:\n  call_patterns: wiki/*（ワイルドカード wiki/* は委譲: test）".into();
+        let screen = render(&mut state, 100, 24);
+        assert!(screen.contains("call_patterns: wiki/*"), "{screen}");
+        assert!(screen.contains("ワイルドカード"), "{screen}");
     }
 
     #[test]
@@ -485,6 +507,7 @@ mod tests {
             .map(|index| crate::tui::state::Row {
                 title: format!("content-{index}"),
                 subtitle: format!("subtitle-{index}"),
+                detail: String::new(),
                 action: RowAction::Content {
                     content: ContentId([index as u8; 32]),
                 },

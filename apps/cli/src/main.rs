@@ -1,4 +1,5 @@
 mod cli;
+mod display;
 mod tui;
 mod wiki;
 
@@ -11,8 +12,12 @@ use domain::{Change, ContentId, Field, UpdateId, Value};
 use harmion_client::{
     Client, ManagementClient, OwnerSigner, ProtectedDir, SshSigner,
     protocol::{
-        connect::ConnectionApproval, interpreter, interpreter::InvocationId,
-        interpreter::ProviderId, *,
+        connect::ConnectionApproval,
+        interpreter::{
+            self, DescribeRequest, InterpreterApproveRequest, InterpreterRevokeRequest,
+            InvocationId, ProviderId,
+        },
+        *,
     },
     random_id,
 };
@@ -171,11 +176,11 @@ fn file_approval_summary(command: &str, path: &str, body: &[u8]) -> String {
             .ok()
             .map(|request| {
                 format!(
-                    "app_id={} revoked={} expires_at={} grants={}",
+                    "app_id={} revoked={} expires_at={}\n{}",
                     one_line(&request.app_id),
                     request.revoked,
                     one_line(request.expires_at.as_deref().unwrap_or("keep")),
-                    one_line(&serde_json::to_string(&request.grants).unwrap_or_default())
+                    display::format_grant_spec(&request.grants)
                 )
             }),
         "approve" | "join" | "join-recovery" | "trust-recovery-peer" | "provision-manifest" => {
@@ -430,6 +435,101 @@ fn confirm(summary: &str) -> Result<()> {
     }
 }
 
+/// Build the management-plane `interpreter-describe` request. A 64-hex
+/// argument is treated as `provider_id`; anything else must be a valid
+/// hierarchical Interpreter name.
+fn describe_request(target: &str) -> Result<DescribeRequest> {
+    if target.len() == 64 && target.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(DescribeRequest {
+            provider_id: Some(ProviderId(unhex(target)?)),
+            name: None,
+        })
+    } else {
+        interpreter::validate_provider_name(target)?;
+        Ok(DescribeRequest {
+            provider_id: None,
+            name: Some(target.to_owned()),
+        })
+    }
+}
+
+/// Parse repeatable `--expected-manifest-digest NAME=DIGEST` options.
+fn parse_expected_manifest_digests(values: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut expected = BTreeMap::new();
+    for value in values {
+        let (name, digest) = value
+            .split_once('=')
+            .ok_or("--expected-manifest-digest requires NAME=DIGEST")?;
+        interpreter::validate_provider_name(name)?;
+        interpreter::validate_manifest_digest(digest)?;
+        if expected
+            .insert(name.to_owned(), digest.to_owned())
+            .is_some()
+        {
+            return Err(format!("duplicate --expected-manifest-digest for {name}").into());
+        }
+    }
+    Ok(expected)
+}
+
+fn insert_result_field(result: &mut serde_json::Value, key: &str, value: serde_json::Value) {
+    if let Some(object) = result.as_object_mut() {
+        object.insert(key.to_owned(), value);
+    }
+}
+
+fn interpreter_approve_body(
+    provider_id: &str,
+    expected_manifest_digest: &str,
+    replace: bool,
+) -> Result<(ProviderId, Vec<u8>)> {
+    let provider = ProviderId(unhex(provider_id)?);
+    let request = InterpreterApproveRequest {
+        provider_id: provider,
+        expected_manifest_digest: expected_manifest_digest.to_owned(),
+        replace,
+    };
+    interpreter::validate_interpreter_approve_request(&request)?;
+    Ok((provider, serde_json::to_vec(&request)?))
+}
+
+fn interpreter_revoke_body(provider_id: &str) -> Result<(ProviderId, Vec<u8>)> {
+    let provider = ProviderId(unhex(provider_id)?);
+    let request = InterpreterRevokeRequest {
+        provider_id: provider,
+    };
+    Ok((provider, serde_json::to_vec(&request)?))
+}
+
+fn connection_approval_body(
+    connection_id: &str,
+    allow: bool,
+    replace: bool,
+    expected_manifest_digests: Option<BTreeMap<String, String>>,
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&ConnectionApproval {
+        connection_id: connection_id.to_owned(),
+        allow,
+        replace,
+        expires_at: None,
+        expected_manifest_digests,
+    })?)
+}
+
+/// Context used to display tombstone and name information for an approval or
+/// revocation before executing the owner operation.
+fn provider_context(list: &serde_json::Value, provider_id: &str) -> (Option<String>, bool) {
+    let Some(provider) = display::find_provider(list, provider_id) else {
+        return (None, false);
+    };
+    let name = provider["name"].as_str().map(str::to_owned);
+    let tombstoned = provider["tombstone"] == true
+        || name
+            .as_deref()
+            .is_some_and(|name| display::tombstones(list).contains(name));
+    (name, tombstoned)
+}
+
 async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Value> {
     if cli.ssh.is_some() && cli.app_token_file.is_some() {
         return Err("--app-token-file is local only and cannot be combined with --ssh".into());
@@ -597,26 +697,65 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
             }
         }
         CliCommand::Connect { command } => match command {
-            ConnectCommand::List => Ok(management.call(operation, &[]).await?),
-            ConnectCommand::Approve { id, deny, replace } => {
-                let body = serde_json::to_vec(&ConnectionApproval {
-                    connection_id: id.to_string(),
-                    allow: !deny,
-                    replace: *replace,
-                    expires_at: None,
-                })?;
+            ConnectCommand::List => Ok(display::enrich_connect_list(
+                management.call(operation, &[]).await?,
+            )),
+            ConnectCommand::Approve {
+                id,
+                deny,
+                replace,
+                expected_manifest_digests,
+            } => {
+                let explicit = parse_expected_manifest_digests(expected_manifest_digests)?;
+                let mut expected = explicit.clone();
+                let mut offer_display = None;
+                if let Ok(connections) = management.call("connect-list", &[]).await
+                    && let Some(connection) = display::find_connection(&connections, id)
+                {
+                    offer_display = Some(display::format_connection_offer(connection));
+                    if *replace && expected.is_empty() {
+                        let names = display::connection_provider_names(connection);
+                        if let Ok(list) = management.call("interpreter-list", &[]).await {
+                            expected = display::expected_manifest_digests(&names, &list);
+                        }
+                    }
+                }
+                let expected_manifest_digests = if *replace || !explicit.is_empty() {
+                    Some(expected)
+                } else {
+                    None
+                };
+                let body = connection_approval_body(
+                    id,
+                    !deny,
+                    *replace,
+                    expected_manifest_digests.clone(),
+                )?;
+                let mut summary = format!(
+                    "接続要求 {} を{}",
+                    one_line(id),
+                    if *deny { "拒否" } else { "承認" }
+                );
+                if let Some(offer) = &offer_display {
+                    summary.push('\n');
+                    summary.push_str(offer);
+                }
+                if *replace {
+                    summary.push_str("\n既存の承認済み Provider を置き換えます");
+                }
+                if let Some(expected) = &expected_manifest_digests {
+                    let pairs = expected
+                        .iter()
+                        .map(|(name, digest)| format!("{name}={digest}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    summary.push_str(&format!("\nexpected_manifest_digests: {pairs}"));
+                }
+                if !owner.enforce {
+                    eprintln!("{summary}");
+                }
                 owner
-                    .call(
-                        &management,
-                        operation,
-                        &body,
-                        None,
-                        &format!(
-                            "接続要求 {} を{}",
-                            one_line(id),
-                            if *deny { "拒否" } else { "承認" }
-                        ),
-                    )
+                    .call(&management, operation, &body, None, &summary)
                     .await
             }
         },
@@ -624,57 +763,102 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
             AppCommand::Grants { path } => {
                 let body = read(path, MAX_RECORD_BYTES)?;
                 let summary = file_approval_summary(operation, path, &body);
+                if !owner.enforce {
+                    eprintln!("{summary}");
+                }
                 owner
                     .call(&management, operation, &body, None, &summary)
                     .await
             }
         },
         CliCommand::Interpreter { command } => match command {
-            InterpreterCommand::List => Ok(management.call(operation, &[]).await?),
-            InterpreterCommand::Describe { id } => {
-                Ok(management.call(operation, &unhex::<32>(id)?).await?)
+            InterpreterCommand::List => Ok(display::enrich_interpreter_list(
+                management.interpreter_list().await?,
+            )),
+            InterpreterCommand::Describe { target } => {
+                let request = describe_request(target)?;
+                let value = management.interpreter_describe(&request).await?;
+                Ok(display::enrich_provider(value))
             }
             InterpreterCommand::Register { path } => {
-                let registration = interpreter::decode_registration(&read(
-                    path,
-                    interpreter::MAX_REGISTRATION_BYTES,
-                )?)?;
+                let bytes = read(path, interpreter::MAX_MANIFEST_BYTES)?;
+                let (manifest, _digest) = interpreter::decode_manifest(&bytes)?;
                 let app = app
                     .as_ref()
                     .ok_or("interpreter app command is missing its app client")?;
-                Ok(app.interpreter_register(&registration).await?)
+                Ok(serde_json::to_value(
+                    app.interpreter_register(&manifest).await?,
+                )?)
             }
-            InterpreterCommand::Approve { id, replace } => {
+            InterpreterCommand::Unregister { id } => {
                 let provider = ProviderId(unhex(id)?);
-                let body = serde_json::to_vec(&serde_json::json!({
-                    "provider_id": provider,
-                    "replace": *replace,
-                }))?;
-                owner
-                    .call(
-                        &management,
-                        operation,
-                        &body,
-                        Some(provider.0),
-                        &format!("Interpreter Provider {id} を承認"),
-                    )
-                    .await
+                let app = app
+                    .as_ref()
+                    .ok_or("interpreter app command is missing its app client")?;
+                Ok(serde_json::to_value(
+                    app.interpreter_unregister(provider).await?,
+                )?)
+            }
+            InterpreterCommand::Approve {
+                id,
+                expected_manifest_digest,
+                replace,
+            } => {
+                let (provider, body) =
+                    interpreter_approve_body(id, expected_manifest_digest, *replace)?;
+                let (name, tombstoned) = match management.interpreter_list().await {
+                    Ok(list) => provider_context(&list, id),
+                    Err(_) => (None, false),
+                };
+                let summary = display::interpreter_approve_summary(
+                    id,
+                    name.as_deref(),
+                    expected_manifest_digest,
+                    *replace,
+                    tombstoned,
+                );
+                if !owner.enforce {
+                    eprintln!("{summary}");
+                }
+                let mut result = owner
+                    .call(&management, operation, &body, Some(provider.0), &summary)
+                    .await?;
+                if tombstoned {
+                    insert_result_field(&mut result, "tombstone_cleared", serde_json::json!(true));
+                }
+                Ok(result)
+            }
+            InterpreterCommand::Revoke { id } => {
+                let (provider, body) = interpreter_revoke_body(id)?;
+                let name = match management.interpreter_list().await {
+                    Ok(list) => provider_context(&list, id).0,
+                    Err(_) => None,
+                };
+                let summary = display::interpreter_revoke_summary(id, name.as_deref());
+                if !owner.enforce {
+                    eprintln!("{summary}");
+                }
+                let mut result = owner
+                    .call(&management, operation, &body, Some(provider.0), &summary)
+                    .await?;
+                insert_result_field(&mut result, "tombstone", serde_json::json!(true));
+                Ok(result)
             }
             InterpreterCommand::Call { request } => {
-                let request = interpreter::decode_call_request(&read(
-                    request,
-                    interpreter::MAX_CALL_REQUEST_BYTES,
-                )?)?;
+                let bytes = read(request, interpreter::MAX_CALL_BODY_BYTES)?;
+                let request = interpreter::decode_call_request(&bytes)?;
                 let app = app
                     .as_ref()
                     .ok_or("interpreter app command is missing its app client")?;
-                Ok(app.interpreter_call(&request).await?)
+                Ok(serde_json::to_value(app.interpreter_call(&request).await?)?)
             }
             InterpreterCommand::Cancel { id } => {
                 let app = app
                     .as_ref()
                     .ok_or("interpreter app command is missing its app client")?;
-                Ok(app.interpreter_cancel(InvocationId(unhex(id)?)).await?)
+                Ok(serde_json::to_value(
+                    app.interpreter_cancel(InvocationId(unhex(id)?)).await?,
+                )?)
             }
         },
         CliCommand::Content { command } => match command {
@@ -866,7 +1050,7 @@ async fn main() {
     };
     if matches!(cli.command, CliCommand::Tui { .. }) {
         if let Err(error) = tui::run(&cli, directory.as_deref()).await {
-            eprintln!("harmion: {error}");
+            eprintln!("harmion: {}", display::format_error(error.as_ref()));
             std::process::exit(1);
         }
         return;
@@ -881,7 +1065,7 @@ async fn main() {
     match execute(&cli, directory.as_deref()).await {
         Ok(result) => println!("{result}"),
         Err(error) => {
-            eprintln!("harmion: {error}");
+            eprintln!("harmion: {}", display::format_error(error.as_ref()));
             std::process::exit(1);
         }
     }
@@ -1053,6 +1237,109 @@ mod tests {
         .unwrap();
         let error = app_client(&cli, None).err().unwrap().to_string();
         assert!(error.contains("--ssh"), "{error}");
+    }
+
+    #[test]
+    fn interpreter_describe_accepts_provider_id_or_name() {
+        let id = "ab".repeat(32);
+        let request = describe_request(&id).unwrap();
+        assert_eq!(
+            request.provider_id,
+            Some(ProviderId(unhex::<32>(&id).unwrap()))
+        );
+        assert!(request.name.is_none());
+
+        let request = describe_request("wiki/2hop").unwrap();
+        assert!(request.provider_id.is_none());
+        assert_eq!(request.name.as_deref(), Some("wiki/2hop"));
+
+        assert!(describe_request("wiki").is_err());
+        assert!(describe_request("wiki/../bad").is_err());
+    }
+
+    #[test]
+    fn connect_approve_parses_expected_manifest_digests() {
+        let digest = "cd".repeat(32);
+        let map = parse_expected_manifest_digests(&[
+            format!("wiki/outline={digest}"),
+            format!("ledger/balance={digest}"),
+        ])
+        .unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.get("wiki/outline").map(String::as_str),
+            Some(digest.as_str())
+        );
+        assert!(parse_expected_manifest_digests(&["wiki/outline".into()]).is_err());
+        assert!(parse_expected_manifest_digests(&["wiki={digest}".into()]).is_err());
+        assert!(parse_expected_manifest_digests(&["wiki/outline=short".into()]).is_err());
+        assert!(
+            parse_expected_manifest_digests(&[
+                format!("wiki/outline={digest}"),
+                format!("wiki/outline={digest}"),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn change_grants_summary_shows_patterns_and_delegation() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "app_id": "aa",
+            "revoked": false,
+            "grants": {
+                "read": {"type": "all"},
+                "provide_patterns": ["wiki/*"],
+                "call_patterns": []
+            }
+        }))
+        .unwrap();
+        let summary = file_approval_summary("change-grants", "/tmp/grants.json", &body);
+        assert!(summary.contains("provide_patterns: wiki/*"), "{summary}");
+        assert!(
+            summary.contains(display::PROVIDE_WILDCARD_DELEGATION),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("call_patterns: 権限なし（不可）"),
+            "{summary}"
+        );
+        assert!(summary.contains("write: 権限なし（不可）"), "{summary}");
+    }
+
+    #[test]
+    fn interpreter_approve_body_requires_and_sends_expected_digest() {
+        let id = "ab".repeat(32);
+        let digest = "cd".repeat(32);
+        let (provider, body) = interpreter_approve_body(&id, &digest, true).unwrap();
+        assert_eq!(provider.0, unhex::<32>(&id).unwrap());
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["provider_id"], id);
+        assert_eq!(value["expected_manifest_digest"], digest);
+        assert_eq!(value["replace"], true);
+        assert!(interpreter_approve_body(&id, "not-a-digest", false).is_err());
+    }
+
+    #[test]
+    fn interpreter_revoke_body_targets_provider_id() {
+        let id = "ab".repeat(32);
+        let (provider, body) = interpreter_revoke_body(&id).unwrap();
+        assert_eq!(provider.0, unhex::<32>(&id).unwrap());
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["provider_id"], id);
+    }
+
+    #[test]
+    fn connection_approval_body_carries_expected_manifest_digests() {
+        let connection_id = "ab".repeat(32);
+        let digest = "cd".repeat(32);
+        let expected = BTreeMap::from([("wiki/outline".to_owned(), digest.clone())]);
+        let body = connection_approval_body(&connection_id, true, true, Some(expected)).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["connection_id"], connection_id);
+        assert_eq!(value["allow"], true);
+        assert_eq!(value["replace"], true);
+        assert_eq!(value["expected_manifest_digests"]["wiki/outline"], digest);
     }
 
     #[cfg(unix)]

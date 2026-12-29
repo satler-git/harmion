@@ -1,3 +1,4 @@
+use crate::display;
 use crate::tui::state::{
     Key, Mode, Outcome, Pending, Row, RowAction, Screen, TextPurpose, UiState,
 };
@@ -110,7 +111,7 @@ impl App {
                 }
             }
             Err(error) => {
-                self.state.set_error(error);
+                self.state.set_error(display::format_error(error.as_ref()));
                 self.state.selected = 0;
             }
         }
@@ -122,6 +123,7 @@ impl App {
                 let connections = self.management.call("connect-list", &[]).await?;
                 let providers = self.management.call("interpreter-list", &[]).await?;
                 let approved_names = approved_provider_names(&providers);
+                let tombstoned_names = display::tombstones(&providers);
                 let mut rows = Vec::new();
                 if let Some(list) = connections["connections"].as_array() {
                     for connection in list {
@@ -134,19 +136,14 @@ impl App {
                             .unwrap_or("")
                             .to_owned();
                         let name = connection["name"].as_str().unwrap_or("?").to_owned();
-                        let provider_names = connection["provider_names"]
-                            .as_array()
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .filter_map(Json::as_str)
-                                    .map(str::to_owned)
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
+                        let provider_names = display::connection_provider_names(connection);
+                        let expected_manifest_digests =
+                            display::expected_manifest_digests(&provider_names, &providers);
                         let replace = provider_names
                             .iter()
-                            .any(|name| approved_names.contains(name));
+                            .any(|name| approved_names.contains(name))
+                            || !expected_manifest_digests.is_empty();
+                        let offer_display = display::format_connection_offer(connection);
                         rows.push(Row {
                             title: format!("[接続] {}  {status}", name),
                             subtitle: format!(
@@ -158,11 +155,14 @@ impl App {
                                     provider_names.join(", ")
                                 }
                             ),
+                            detail: offer_display.clone(),
                             action: RowAction::Connection {
                                 connection_id: id,
                                 name,
                                 status,
                                 replace,
+                                offer_display,
+                                expected_manifest_digests,
                             },
                         });
                     }
@@ -176,22 +176,42 @@ impl App {
                         let id = provider["provider_id"].as_str().unwrap_or("").to_owned();
                         let name = provider["name"].as_str().unwrap_or("?").to_owned();
                         let replace = approved_names.contains(&name);
+                        let manifest_digest = provider["manifest_digest"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        let tombstoned =
+                            provider["tombstone"] == true || tombstoned_names.contains(&name);
+                        let mut detail = display::format_provider_summary(provider);
+                        if tombstoned {
+                            detail.push('\n');
+                            detail.push_str(display::APPROVE_TOMBSTONE_NOTICE);
+                        }
                         rows.push(Row {
                             title: format!("[Provider] {}  {status}", name),
                             subtitle: format!(
-                                "{}…  承認待ち",
-                                id.chars().take(16).collect::<String>()
+                                "{}…  owner={} digest={}…{}",
+                                id.chars().take(16).collect::<String>(),
+                                display::owner_display(provider),
+                                display::short_id(&manifest_digest),
+                                if tombstoned { "  [tombstone]" } else { "" }
                             ),
+                            detail,
                             action: RowAction::Provider {
                                 provider_id: id,
                                 name,
                                 status,
                                 replace,
+                                manifest_digest,
+                                tombstoned,
                             },
                         });
                     }
                 }
-                Ok((rows, "承認待ちの接続とProvider。Enter で操作。".into()))
+                Ok((
+                    rows,
+                    "承認待ちの接続とProvider。Enter で承認/拒否、v で revoke、i で詳細。".into(),
+                ))
             }
             Screen::Nodes => {
                 let members = self.management.call("members", &[]).await?;
@@ -206,6 +226,7 @@ impl App {
                                 node.chars().take(16).collect::<String>()
                             ),
                             subtitle: node.clone(),
+                            detail: String::new(),
                             action: RowAction::Member {
                                 node_id: node,
                                 state,
@@ -228,6 +249,7 @@ impl App {
                                 id.chars().take(12).collect::<String>(),
                                 issuer.chars().take(12).collect::<String>()
                             ),
+                            detail: String::new(),
                             action: RowAction::PendingRetirement {
                                 certificate_id: id,
                                 target,
@@ -244,6 +266,8 @@ impl App {
             Screen::Apps => {
                 let apps = self.management.call("apps", &[]).await?;
                 let providers = self.management.call("interpreter-list", &[]).await?;
+                let tombstoned_names = display::tombstones(&providers);
+                let approved_names = approved_provider_names(&providers);
                 let mut rows = Vec::new();
                 if let Some(list) = apps["apps"].as_array() {
                     for app in list {
@@ -253,6 +277,8 @@ impl App {
                         let id = app["app_id"].as_str().unwrap_or("").to_owned();
                         let name = app["name"].as_str().unwrap_or("-");
                         let revoked = app["revoked"] == true;
+                        let grants_display = display::format_grant_json(&app["grants"]);
+                        let grants_brief = display::format_grant_brief(&app["grants"]);
                         rows.push(Row {
                             title: format!(
                                 "アプリ {}  {}  {}",
@@ -260,7 +286,8 @@ impl App {
                                 name,
                                 if revoked { "失効" } else { "有効" }
                             ),
-                            subtitle: format!("grants: {}", app["grants"]),
+                            subtitle: format!("grants: {grants_brief}"),
+                            detail: format!("grants:\n{grants_display}"),
                             action: RowAction::App {
                                 app_id: id,
                                 app: app.clone(),
@@ -269,27 +296,59 @@ impl App {
                     }
                 }
                 if let Some(list) = providers["providers"].as_array() {
-                    let approved_names = approved_provider_names(&providers);
                     for provider in list {
                         let id = provider["provider_id"].as_str().unwrap_or("").to_owned();
                         let name = provider["name"].as_str().unwrap_or("?");
                         let status = provider["status"].as_str().unwrap_or("");
                         let replace = status == "pending" && approved_names.contains(name);
+                        let manifest_digest = provider["manifest_digest"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        let tombstoned =
+                            provider["tombstone"] == true || tombstoned_names.contains(name);
+                        let reads = provider["reads"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Json::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .filter(|reads| !reads.is_empty())
+                            .unwrap_or_else(|| "なし".into());
+                        let mut detail = display::format_provider_summary(provider);
+                        if tombstoned {
+                            detail.push('\n');
+                            detail.push_str(display::APPROVE_TOMBSTONE_NOTICE);
+                        }
                         rows.push(Row {
                             title: format!("[Provider] {}  {status}", name),
-                            subtitle: format!("{}…", id.chars().take(16).collect::<String>()),
+                            subtitle: format!(
+                                "owner={} digest={}… reads={} max_concurrency={} connected={}{}",
+                                display::owner_display(provider),
+                                display::short_id(&manifest_digest),
+                                reads,
+                                provider["max_concurrency"].as_u64().unwrap_or(0),
+                                provider["connected"] == true,
+                                if tombstoned { "  [tombstone]" } else { "" }
+                            ),
+                            detail,
                             action: RowAction::Provider {
                                 provider_id: id,
                                 name: name.to_owned(),
                                 status: status.to_owned(),
                                 replace,
+                                manifest_digest,
+                                tombstoned,
                             },
                         });
                     }
                 }
                 Ok((
                     rows,
-                    "アプリを選んで Enter すると grants JSON を $EDITOR で編集できます。".into(),
+                    "アプリを選んで Enter すると grants JSON を $EDITOR で編集できます。Provider は Enter で承認、v で revoke、i で詳細。".into(),
                 ))
             }
             Screen::Owner => {
@@ -312,6 +371,7 @@ impl App {
                                 if revoked { "失効" } else { "有効" }
                             ),
                             subtitle: format!("最終使用: {last}"),
+                            detail: String::new(),
                             action: RowAction::Credential {
                                 credential_id: id,
                                 label,
@@ -339,6 +399,7 @@ impl App {
                         rows.push(Row {
                             title: format!("[監査] #{seq} {operation} -> {result}"),
                             subtitle: format!("{at} {actor} 対象 {target}"),
+                            detail: String::new(),
                             action: RowAction::Audit { details },
                         });
                     }
@@ -420,6 +481,7 @@ impl App {
                                     "競合あり"
                                 }
                             ),
+                            detail: String::new(),
                             action: RowAction::Content { content: id },
                         }
                     })
@@ -455,6 +517,7 @@ impl App {
                     preview
                 ),
                 subtitle: "続き".into(),
+                detail: String::new(),
                 action: RowAction::Content { content: id },
             });
         }
@@ -484,12 +547,15 @@ impl App {
                 connection_id,
                 allow,
                 replace,
+                expected_manifest_digests,
             } => {
+                let expected_manifest_digests = replace.then_some(expected_manifest_digests);
                 let body = serde_json::to_vec(&ConnectionApproval {
                     connection_id,
                     allow,
                     replace,
                     expires_at: None,
+                    expected_manifest_digests,
                 })?;
                 let _ = self.owner_call("connect-approve", &body, None).await?;
                 Ok(if allow {
@@ -500,15 +566,40 @@ impl App {
             }
             Pending::ApproveProvider {
                 provider_id,
+                name,
+                expected_manifest_digest,
                 replace,
+                tombstoned,
             } => {
-                let body =
-                    serde_json::to_vec(&json!({"provider_id": provider_id, "replace": replace}))?;
-                let target = protocol::unhex::<32>(&provider_id)?;
+                let provider = protocol::unhex::<32>(&provider_id)?;
+                let request = protocol::interpreter::InterpreterApproveRequest {
+                    provider_id: protocol::interpreter::ProviderId(provider),
+                    expected_manifest_digest,
+                    replace,
+                };
+                protocol::interpreter::validate_interpreter_approve_request(&request)
+                    .map_err(|_| "Provider 承認要求が不正です")?;
+                let body = serde_json::to_vec(&request)?;
                 let _ = self
-                    .owner_call("interpreter-approve", &body, Some(target))
+                    .owner_call("interpreter-approve", &body, Some(provider))
                     .await?;
-                Ok("Providerを承認しました".into())
+                Ok(if tombstoned {
+                    format!("Provider「{name}」を承認し、名前の tombstone を解除しました")
+                } else {
+                    format!("Provider「{name}」を承認しました")
+                })
+            }
+            Pending::RevokeProvider { provider_id, name } => {
+                let provider = protocol::unhex::<32>(&provider_id)?;
+                let body = serde_json::to_vec(&protocol::interpreter::InterpreterRevokeRequest {
+                    provider_id: protocol::interpreter::ProviderId(provider),
+                })?;
+                let _ = self
+                    .owner_call("interpreter-revoke", &body, Some(provider))
+                    .await?;
+                Ok(format!(
+                    "Provider「{name}」を revoke しました。名前「{name}」に tombstone が立ち、同名の再登録は承認待ち (pending) になります"
+                ))
             }
             Pending::RetireNode { node_id } => {
                 let id: [u8; 32] = protocol::unhex(&node_id)?;
@@ -627,7 +718,7 @@ impl App {
                 self.load().await;
             }
             Err(error) => {
-                self.state.set_error(error);
+                self.state.set_error(display::format_error(error.as_ref()));
             }
         }
     }
@@ -712,7 +803,7 @@ impl App {
         let conflict = match self.management.inspect(content).await {
             Ok(view) => view,
             Err(error) => {
-                self.state.set_error(error);
+                self.state.set_error(display::format_client_error(&error));
                 return Ok(());
             }
         };
@@ -776,6 +867,28 @@ impl App {
         }
 
         match key {
+            Key::Char('i') if matches!(self.state.screen, Screen::Approvals | Screen::Apps) => {
+                let Some(RowAction::Provider { provider_id, .. }) = self.state.selected_action()
+                else {
+                    self.state.message = "詳細を表示する Provider を選択してください".into();
+                    return Ok(true);
+                };
+                let provider = protocol::unhex::<32>(&provider_id)?;
+                let request = protocol::interpreter::DescribeRequest {
+                    provider_id: Some(protocol::interpreter::ProviderId(provider)),
+                    name: None,
+                };
+                match self.management.interpreter_describe(&request).await {
+                    Ok(value) => {
+                        self.state.detail = display::format_provider_description(&value);
+                        self.state.detail_scroll = 0;
+                        self.state.message.clear();
+                    }
+                    Err(error) => {
+                        self.state.set_error(display::format_client_error(&error));
+                    }
+                }
+            }
             Key::Char('n') if self.state.screen == Screen::Content => {
                 let result = if self.state.content_search.is_some() {
                     self.load_content_search_next().await
@@ -783,7 +896,7 @@ impl App {
                     self.load_content_next().await
                 };
                 if let Err(error) = result {
-                    self.state.set_error(error);
+                    self.state.set_error(display::format_error(error.as_ref()));
                 }
             }
             Key::Char('e') | Key::Enter if self.state.screen == Screen::Content => {
@@ -807,14 +920,14 @@ impl App {
                             self.state.detail_scroll = 0;
                             self.state.message.clear();
                         }
-                        Err(error) => self.state.set_error(error),
+                        Err(error) => self.state.set_error(display::format_error(error.as_ref())),
                     }
                     return Ok(true);
                 }
                 let view = match self.fetch_view(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -822,7 +935,7 @@ impl App {
                     Ok(Some(text)) => text,
                     Ok(None) => return Ok(true),
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -854,7 +967,7 @@ impl App {
                 let view = match self.fetch_view(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -869,7 +982,7 @@ impl App {
                     Ok(Some(text)) => text,
                     Ok(None) => return Ok(true),
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -910,7 +1023,7 @@ impl App {
                 let conflict: ConflictView = match self.management.inspect(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_client_error(&error));
                         return Ok(true);
                     }
                 };
@@ -950,7 +1063,7 @@ impl App {
                     Ok(Some(text)) => text,
                     Ok(None) => return Ok(true),
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -994,7 +1107,7 @@ impl App {
                 let conflict = match self.management.inspect(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_client_error(&error));
                         return Ok(true);
                     }
                 };
@@ -1032,7 +1145,7 @@ impl App {
                         return Ok(true);
                     }
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -1041,7 +1154,7 @@ impl App {
                     Ok(Some(text)) => text,
                     Ok(None) => return Ok(true),
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -1080,7 +1193,7 @@ impl App {
                 let conflict = match self.management.inspect(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_client_error(&error));
                         return Ok(true);
                     }
                 };
@@ -1111,7 +1224,7 @@ impl App {
                 let conflict = match self.management.inspect(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_client_error(&error));
                         return Ok(true);
                     }
                 };
@@ -1159,7 +1272,7 @@ impl App {
                     Ok(Some(edited)) => edited,
                     Ok(None) => return Ok(true),
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -1169,11 +1282,11 @@ impl App {
                         self.state.set_confirm(
                             "グラント変更",
                             format!(
-                                "app_id={} revoked={} expires_at={} grants={}",
+                                "app_id={} revoked={} expires_at={}\n{}",
                                 request.app_id,
                                 request.revoked,
                                 request.expires_at.as_deref().unwrap_or("keep"),
-                                serde_json::to_string(&request.grants)?
+                                display::format_grant_spec(&request.grants)
                             ),
                             "変更",
                             None,
@@ -1219,7 +1332,7 @@ impl App {
                         };
                     }
                 }
-                Err(error) => self.state.set_error(error),
+                Err(error) => self.state.set_error(display::format_error(error.as_ref())),
             },
             TextPurpose::RecoverKey { code_path } => {
                 self.state.set_confirm(
@@ -1259,7 +1372,7 @@ impl App {
                     }
                 };
                 if let Err(error) = self.prepare_restore(id).await {
-                    self.state.set_error(error);
+                    self.state.set_error(display::format_error(error.as_ref()));
                 }
             }
         }

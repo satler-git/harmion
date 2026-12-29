@@ -462,6 +462,7 @@ pub(crate) fn search_row(item: &protocol::search::SearchItem) -> Row {
         } else {
             snippets
         },
+        detail: String::new(),
         action: RowAction::Content { content: item.id },
     }
 }
