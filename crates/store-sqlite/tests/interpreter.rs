@@ -3,19 +3,19 @@ use harmion_node::{
     Error,
     access::{Actor, Credential, Filter, Grants},
     application::{self as app, Host},
-    interpreter::{invocation, registry},
+    interpreter::{InterpreterAudit, Registration, invocation, registry},
+    oauth,
     storage::{Identity, Store},
 };
 use harmion_protocol::AppId;
+use harmion_protocol::LogEpoch;
 use harmion_protocol::interpreter::{
-    CONTRACT_VERSION, CallRequest, ContentSelection, DefaultQuery, ProviderRegistration,
-    ProviderStatus,
+    CONTRACT_VERSION, CallRequest, InvocationId, ProviderId, ProviderManifest, ProviderStatus,
 };
-use harmion_protocol::{Command, LogEpoch, RequestId, SaveRequest};
 use harmion_store_sqlite::SqliteStore;
+use rusqlite::params;
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -57,7 +57,7 @@ impl Test {
             next: n * 100_000,
             now: 100,
         };
-        let (_, admin) = app::seed_test_app(&mut store, &mut host, 10_000).unwrap();
+        let (_, admin) = app::seed_test_app(&mut store, &mut host, 10_000_000).unwrap();
         Self {
             path,
             store,
@@ -66,27 +66,26 @@ impl Test {
         }
     }
     fn issue(&mut self, grants: Grants) -> Credential {
-        app::issue_app(&mut self.store, &mut self.host, Actor::Owner, grants, 1000)
+        self.issue_app(grants).1
+    }
+    fn issue_app(&mut self, grants: Grants) -> (AppId, Credential) {
+        app::issue_app(
+            &mut self.store,
+            &mut self.host,
+            Actor::Owner,
+            grants,
+            10_000_000,
+        )
+        .unwrap()
+    }
+    fn app_id(&mut self, credential: &Credential) -> AppId {
+        self.store
+            .transaction(|tx| Ok(tx.app_by_verifier(credential.verifier())?.map(|app| app.id)))
             .unwrap()
-            .1
+            .unwrap()
     }
     fn restart(&mut self) {
         self.store = SqliteStore::open(self.path.join("node.db"), identity()).unwrap();
-    }
-    fn create(&mut self) -> ContentId {
-        let id = ContentId([1; 32]);
-        let request = SaveRequest {
-            request_id: RequestId([1; 32]),
-            content_id: id,
-            command: Command::Create {
-                fields: BTreeMap::from([
-                    (Field::Body, Value::Body("one".into())),
-                    (Field::Kind("ledger".into()), Value::Kind(true)),
-                ]),
-            },
-        };
-        app::save(&mut self.store, &mut self.host, &self.admin, &request).unwrap();
-        id
     }
 }
 impl Drop for Test {
@@ -101,73 +100,60 @@ fn identity() -> Identity {
         epoch: LogEpoch([1; 32]),
     }
 }
-fn provide_only() -> Grants {
-    Grants {
-        provide: true,
-        ..Grants::default()
-    }
-}
-fn read_and_call() -> Grants {
+fn provider_grants(patterns: &[&str]) -> Grants {
     Grants {
         read: Some(Filter::All),
-        call: true,
+        provide_patterns: patterns
+            .iter()
+            .map(|pattern| (*pattern).to_owned())
+            .collect(),
         ..Grants::default()
     }
 }
-fn manifest(name: &str) -> ProviderRegistration {
-    ProviderRegistration {
-        name: name.into(),
+fn caller_grants(patterns: &[&str]) -> Grants {
+    Grants {
+        call_patterns: patterns
+            .iter()
+            .map(|pattern| (*pattern).to_owned())
+            .collect(),
+        ..Grants::default()
+    }
+}
+fn manifest(name: &str) -> ProviderManifest {
+    ProviderManifest {
         contract_version: CONTRACT_VERSION,
+        name: name.into(),
+        title: "Ledger balance".into(),
+        description: "Returns the balance for a ledger.".into(),
+        reads: vec!["ledger".into()],
         input_schema: json!({"type": "object"}),
         output_schema: json!({"type": "object"}),
-        default_query: Some(DefaultQuery {
-            kinds: vec!["ledger".into()],
-        }),
+        examples: None,
+        max_concurrency: None,
+        runtime: None,
     }
 }
 
 #[test]
-fn registration_needs_provide_and_owner_approval_and_names_are_unique() {
+fn registration_unregister_reregister_and_revoke_survive_restart() {
     let mut t = Test::new();
-    let provider = t.issue(provide_only());
-    let other = t.issue(provide_only());
-    let caller = t.issue(read_and_call());
-    let registration = registry::register(
+    let provider = t.issue(provider_grants(&["ledger/*"]));
+    let caller = t.issue(caller_grants(&["ledger/*"]));
+
+    let first = registry::register(
         &mut t.store,
         &mut t.host,
         &provider,
         manifest("ledger/balance"),
     )
-    .unwrap();
-    assert_eq!(registration.status, ProviderStatus::Pending);
-    assert!(matches!(
-        registry::authorize_attach(&mut t.store, &provider, t.host.now, registration.provider),
-        Err(Error::InterpreterNotApproved)
-    ));
-    let own_pending = registry::list(&mut t.store, &provider, t.host.now).unwrap();
-    assert_eq!(own_pending.len(), 1);
-    assert!(
-        registry::list(&mut t.store, &caller, t.host.now)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        registry::list(&mut t.store, Actor::Owner, t.host.now)
-            .unwrap()
-            .len(),
-        1
-    );
-
-    let (approved, _) = registry::approve(
-        &mut t.store,
-        &mut t.host,
-        Actor::Owner,
-        registration.provider,
-        false,
-    )
-    .unwrap();
-    assert_eq!(approved.status, ProviderStatus::Approved);
-    registry::authorize_attach(&mut t.store, &provider, t.host.now, registration.provider).unwrap();
+    .unwrap()
+    .registration;
+    assert_eq!(first.status, ProviderStatus::Approved);
+    assert!(first.approved_at.is_some());
+    let described =
+        registry::describe(&mut t.store, Actor::Owner, t.host.now, first.provider).unwrap();
+    assert_eq!(described.registration.status, ProviderStatus::Approved);
+    assert_eq!(described.owner_app_name, None);
     assert_eq!(
         registry::list(&mut t.store, &caller, t.host.now)
             .unwrap()
@@ -175,169 +161,354 @@ fn registration_needs_provide_and_owner_approval_and_names_are_unique() {
         1
     );
 
-    let replacement = registry::register(
-        &mut t.store,
-        &mut t.host,
-        &other,
-        manifest("ledger/balance"),
-    )
-    .unwrap();
-    assert!(matches!(
-        registry::approve(
-            &mut t.store,
-            &mut t.host,
-            Actor::Owner,
-            replacement.provider,
-            false
-        ),
-        Err(Error::InterpreterNameConflict)
-    ));
-    let (replaced, superseded) = registry::approve(
-        &mut t.store,
-        &mut t.host,
-        Actor::Owner,
-        replacement.provider,
-        true,
-    )
-    .unwrap();
-    assert_eq!(superseded, Some(registration.provider));
-    assert_eq!(replaced.status, ProviderStatus::Approved);
-    assert_eq!(
-        registry::describe(
-            &mut t.store,
-            Actor::Owner,
-            t.host.now,
-            registration.provider
-        )
-        .unwrap()
-        .status,
-        ProviderStatus::Superseded
-    );
-    assert!(matches!(
-        registry::authorize_attach(&mut t.store, &provider, t.host.now, registration.provider),
-        Err(Error::InterpreterNotApproved)
-    ));
-    let visible = registry::list(&mut t.store, &caller, t.host.now).unwrap();
-    assert_eq!(visible.len(), 1);
-    assert_eq!(visible[0].provider, replacement.provider);
-}
-
-#[test]
-fn approved_manifest_change_requires_reapproval() {
-    let mut t = Test::new();
-    let provider = t.issue(provide_only());
-    let registration = registry::register(
-        &mut t.store,
-        &mut t.host,
-        &provider,
-        manifest("ledger/balance"),
-    )
-    .unwrap();
-    registry::approve(
-        &mut t.store,
-        &mut t.host,
-        Actor::Owner,
-        registration.provider,
-        false,
-    )
-    .unwrap();
-
-    // Re-registering the exact same definition stays approved and keeps the id.
-    let same = registry::register(
-        &mut t.store,
-        &mut t.host,
-        &provider,
-        manifest("ledger/balance"),
-    )
-    .unwrap();
-    assert_eq!(same.provider, registration.provider);
-    assert_eq!(same.status, ProviderStatus::Approved);
-
-    // A changed default query widens what callers are told to send; the owner
-    // approved the previous contract, so this must go back to pending.
-    let mut changed = manifest("ledger/balance");
-    changed.default_query = Some(DefaultQuery {
-        kinds: vec!["wiki".into()],
-    });
-    let updated = registry::register(&mut t.store, &mut t.host, &provider, changed).unwrap();
-    assert_eq!(updated.provider, registration.provider);
-    assert_eq!(updated.status, ProviderStatus::Pending);
-
-    // The status must persist, not only be reflected in the returned value.
     t.restart();
-    let stored = registry::list(&mut t.store, Actor::Owner, t.host.now).unwrap();
-    assert!(stored.iter().any(|registration| {
-        registration.provider == updated.provider && registration.status == ProviderStatus::Pending
-    }));
-    assert!(matches!(
-        registry::authorize_attach(&mut t.store, &provider, t.host.now, updated.provider),
-        Err(Error::InterpreterNotApproved)
-    ));
+    assert_eq!(
+        registry::describe(&mut t.store, Actor::Owner, t.host.now, first.provider)
+            .unwrap()
+            .registration
+            .status,
+        ProviderStatus::Approved
+    );
+
+    registry::unregister(&mut t.store, &provider, t.host.now, first.provider).unwrap();
+    assert!(
+        t.store
+            .transaction(|tx| tx.interpreter_registration_by_app_name(first.app, &first.name))
+            .unwrap()
+            .is_none()
+    );
+    // Re-registration after unregister allocates a fresh provider_id and is
+    // immediately approved because unregistered history is not a tombstone.
+    let second = registry::register(
+        &mut t.store,
+        &mut t.host,
+        &provider,
+        manifest("ledger/balance"),
+    )
+    .unwrap()
+    .registration;
+    assert_ne!(second.provider, first.provider);
+    assert_eq!(second.status, ProviderStatus::Approved);
+
+    registry::revoke(&mut t.store, &mut t.host, Actor::Owner, second.provider).unwrap();
+    let third = registry::register(
+        &mut t.store,
+        &mut t.host,
+        &provider,
+        manifest("ledger/balance"),
+    )
+    .unwrap()
+    .registration;
+    assert_eq!(third.status, ProviderStatus::Pending);
+
+    t.restart();
+    let all = registry::list(&mut t.store, Actor::Owner, t.host.now).unwrap();
+    assert_eq!(all.len(), 3);
+    let statuses: Vec<ProviderStatus> = all
+        .iter()
+        .filter(|record| record.registration.app == first.app)
+        .map(|record| record.registration.status)
+        .collect();
+    assert_eq!(statuses.len(), 3);
+    assert!(statuses.contains(&ProviderStatus::Pending));
+    assert!(statuses.contains(&ProviderStatus::Unregistered));
+    assert!(statuses.contains(&ProviderStatus::Revoked));
 }
 
 #[test]
-fn call_materializes_the_caller_selected_snapshot_and_checks_read() {
+fn five_states_keep_history_and_enforce_active_uniqueness() {
     let mut t = Test::new();
-    let provider = t.issue(provide_only());
-    let caller = t.issue(read_and_call());
+    let (app_a, _) = t.issue_app(Grants::default());
+    let (app_b, _) = t.issue_app(Grants::default());
+    let name = "ledger/history";
+    let manifest_bytes = serde_json::to_vec(&manifest(name)).unwrap();
+    let registration = |app: AppId, provider: u8, status: ProviderStatus| Registration {
+        provider: ProviderId([provider; 32]),
+        app,
+        name: name.to_owned(),
+        contract_version: CONTRACT_VERSION,
+        manifest: manifest_bytes.clone(),
+        status,
+        created_at: i64::from(provider),
+        approved_at: (status == ProviderStatus::Approved).then_some(100),
+    };
+
+    // Historical rows are retained under the same (app_id, name) even though
+    // v1 had a global UNIQUE(app_id, name).
+    for (provider, status) in [
+        (1, ProviderStatus::Unregistered),
+        (2, ProviderStatus::Superseded),
+        (3, ProviderStatus::Revoked),
+    ] {
+        t.store
+            .transaction(|tx| {
+                tx.insert_interpreter_registration(&registration(app_a, provider, status))
+            })
+            .unwrap();
+    }
+
+    // A fresh Pending row with a new provider_id is allowed.
+    t.store
+        .transaction(|tx| {
+            tx.insert_interpreter_registration(&registration(app_a, 4, ProviderStatus::Pending))
+        })
+        .unwrap();
+    let active = t
+        .store
+        .transaction(|tx| tx.interpreter_registration_by_app_name(app_a, name))
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.provider, ProviderId([4; 32]));
+    assert_eq!(active.status, ProviderStatus::Pending);
+
+    // A second active row for the same (app_id, name) is rejected by the
+    // partial unique index, even when the statuses differ.
+    assert!(
+        t.store
+            .transaction(|tx| {
+                tx.insert_interpreter_registration(&registration(
+                    app_a,
+                    5,
+                    ProviderStatus::Approved,
+                ))
+            })
+            .is_err()
+    );
+
+    // Once the pending row leaves the active set, a new Approved row with
+    // another provider_id is accepted.
+    t.store
+        .transaction(|tx| {
+            tx.set_interpreter_status(ProviderId([4; 32]), ProviderStatus::Unregistered, None)
+        })
+        .unwrap();
+    t.store
+        .transaction(|tx| {
+            tx.insert_interpreter_registration(&registration(app_a, 5, ProviderStatus::Approved))
+        })
+        .unwrap();
+    let active = t
+        .store
+        .transaction(|tx| tx.interpreter_registration_by_app_name(app_a, name))
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.provider, ProviderId([5; 32]));
+    assert_eq!(active.status, ProviderStatus::Approved);
+
+    // Only one approved row per name exists node-wide, so another app's
+    // Approved row with the same name is rejected.
+    assert!(
+        t.store
+            .transaction(|tx| {
+                tx.insert_interpreter_registration(&registration(
+                    app_b,
+                    6,
+                    ProviderStatus::Approved,
+                ))
+            })
+            .is_err()
+    );
+    // Another app may still hold a Pending row for the same name.
+    t.store
+        .transaction(|tx| {
+            tx.insert_interpreter_registration(&registration(app_b, 7, ProviderStatus::Pending))
+        })
+        .unwrap();
+
+    let all = t
+        .store
+        .transaction(|tx| tx.interpreter_registrations())
+        .unwrap();
+    let statuses: Vec<ProviderStatus> = all
+        .iter()
+        .filter(|registration| registration.app == app_a)
+        .map(|registration| registration.status)
+        .collect();
+    assert!(statuses.contains(&ProviderStatus::Unregistered));
+    assert!(statuses.contains(&ProviderStatus::Superseded));
+    assert!(statuses.contains(&ProviderStatus::Revoked));
+    assert!(statuses.contains(&ProviderStatus::Approved));
+    assert_eq!(
+        all.iter()
+            .filter(|registration| registration.app == app_a)
+            .count(),
+        5
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|registration| {
+                registration.app == app_b && registration.status == ProviderStatus::Pending
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        t.store
+            .transaction(|tx| tx.interpreter_registration_by_app_name(app_b, name))
+            .unwrap()
+            .unwrap()
+            .provider,
+        ProviderId([7; 32])
+    );
+}
+
+#[test]
+fn interpreter_audit_roundtrips_newest_first_and_field_identical() {
+    let mut t = Test::new();
+    let entries: Vec<InterpreterAudit> = (0i64..4)
+        .map(|index| InterpreterAudit {
+            at: 1_000 + index,
+            caller_app_id: AppId([index as u8 + 1; 32]),
+            provider_id: ProviderId([index as u8 + 11; 32]),
+            name: format!("ledger/entry{index}"),
+            owner_app_id: AppId([index as u8 + 21; 32]),
+            manifest_digest: format!("{:064x}", index + 1),
+            invocation_id: InvocationId([index as u8 + 31; 32]),
+            status: format!("status-{index}"),
+            duration_ms: 10 * index as u64 + 1,
+        })
+        .collect();
+    for entry in &entries {
+        t.store
+            .transaction(|tx| tx.append_interpreter_audit(entry))
+            .unwrap();
+    }
+    t.restart();
+
+    let two = t
+        .store
+        .transaction(|tx| tx.interpreter_audit_entries(2))
+        .unwrap();
+    assert_eq!(two.len(), 2);
+    assert_eq!(two[0], entries[3]);
+    assert_eq!(two[1], entries[2]);
+
+    let all = t
+        .store
+        .transaction(|tx| tx.interpreter_audit_entries(10))
+        .unwrap();
+    assert_eq!(all.len(), 4);
+    for (index, entry) in all.iter().enumerate() {
+        assert_eq!(*entry, entries[entries.len() - 1 - index]);
+    }
+    let empty = t
+        .store
+        .transaction(|tx| tx.interpreter_audit_entries(0))
+        .unwrap();
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn interpreter_grants_roundtrip_through_new_columns_not_legacy_columns() {
+    let mut t = Test::new();
+    let credential = t.issue(Grants {
+        read: Some(Filter::All),
+        write: Some(Filter::Kinds(["wiki".into()].into())),
+        provide_patterns: vec!["wiki/*".into(), "ledger/balance".into()],
+        call_patterns: vec!["*".into()],
+    });
+    let id = t.app_id(&credential);
+    let app = t.store.transaction(|tx| tx.app_by_id(id)).unwrap().unwrap();
+    assert_eq!(app.grants.provide_patterns, ["wiki/*", "ledger/balance"]);
+    assert_eq!(app.grants.call_patterns, ["*"]);
+    assert_eq!(
+        app.grants.write,
+        Some(Filter::Kinds(["wiki".into()].into()))
+    );
+
+    // v26 removes the legacy grant columns and provide-name table; all reads
+    // and writes use the persisted pattern arrays.
+    {
+        let raw = rusqlite::Connection::open(t.path.join("node.db")).unwrap();
+        for column in ["call", "provide", "manage_apps", "manage_nodes"] {
+            let count: i64 = raw
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('apps') WHERE name=?1",
+                    [column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "{column} must be removed in v26");
+        }
+        let provide_names_table: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='app_provide_names'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(provide_names_table, 0);
+    }
+    t.restart();
+    let app = t.store.transaction(|tx| tx.app_by_id(id)).unwrap().unwrap();
+    assert_eq!(app.grants.provide_patterns, ["wiki/*", "ledger/balance"]);
+    assert_eq!(app.grants.call_patterns, ["*"]);
+
+    let mut updated = app.clone();
+    updated.grants.provide_patterns = vec!["wiki/*".into()];
+    updated.grants.call_patterns = Vec::new();
+    t.store.transaction(|tx| tx.update_app(&updated)).unwrap();
+    let stored = t.store.transaction(|tx| tx.app_by_id(id)).unwrap().unwrap();
+    assert_eq!(stored.grants.provide_patterns, ["wiki/*"]);
+    assert!(stored.grants.call_patterns.is_empty());
+}
+
+#[test]
+fn call_preparation_uses_call_patterns_and_owner_app_name_comes_from_oauth_clients() {
+    let mut t = Test::new();
+    let (provider_id, provider) = t.issue_app(Grants {
+        read: Some(Filter::Kinds(["ledger".into()].into())),
+        provide_patterns: vec!["ledger/*".into()],
+        ..Grants::default()
+    });
+    t.store
+        .transaction(|tx| {
+            tx.put_oauth_client(&oauth::Client {
+                id: provider_id,
+                name: "ledger-server".into(),
+                redirect: String::new(),
+            })
+        })
+        .unwrap();
     let registration = registry::register(
         &mut t.store,
         &mut t.host,
         &provider,
         manifest("ledger/balance"),
     )
-    .unwrap();
-    registry::approve(
+    .unwrap()
+    .registration;
+    assert_eq!(registration.status, ProviderStatus::Approved);
+
+    let described = registry::describe(
         &mut t.store,
-        &mut t.host,
         Actor::Owner,
+        t.host.now,
         registration.provider,
-        false,
     )
     .unwrap();
-    let content = t.create();
-    let view = app::get(&mut t.store, &mut t.host, &caller, content).unwrap();
-    let pinned = view.edit_token.clone();
-    // Move the latest value forward after the caller fixed its snapshot.
-    let edited = app::save(
-        &mut t.store,
-        &mut t.host,
-        t.admin.clone(),
-        &SaveRequest {
-            request_id: RequestId([2; 32]),
-            content_id: content,
-            command: Command::Edit {
-                token: view.edit_token.clone(),
-                fields: BTreeMap::from([(Field::Body, Value::Body("two".into()))]),
-            },
-        },
-    );
-    assert!(edited.is_ok(), "{edited:?}");
+    assert_eq!(described.owner_app_name.as_deref(), Some("ledger-server"));
+
+    let caller = t.issue(caller_grants(&["ledger/*"]));
     let request = CallRequest {
+        invocation_id: None,
         provider: "ledger/balance".into(),
-        input: json!({"currency": "JPY"}),
-        contents: vec![ContentSelection {
-            content,
-            token: pinned.clone(),
-        }],
+        provider_id: None,
+        manifest_digest: None,
+        input: json!({"account": "a"}),
         timeout_ms: 5_000,
+        no_cache: false,
     };
     let prepared = invocation::prepare_call(&mut t.store, &mut t.host, &caller, &request).unwrap();
     assert_eq!(prepared.provider, registration.provider);
     assert_eq!(prepared.provider_name, "ledger/balance");
-    assert_eq!(prepared.contents.len(), 1);
-    assert_eq!(prepared.contents[0].content["body"], "one");
-    assert_eq!(prepared.contents[0].content["id"], "01".repeat(32));
-    assert!(!prepared.contents[0].conflict);
-    assert_eq!(prepared.input, json!({"currency": "JPY"}));
+    assert_eq!(prepared.owner_app_id, provider_id);
+    assert_eq!(prepared.input, json!({"account": "a"}));
 
-    let unreadable = t.issue(Grants {
-        call: true,
-        ..Grants::default()
-    });
+    let unauthorized = t.issue(caller_grants(&["other/*"]));
     assert!(matches!(
-        invocation::prepare_call(&mut t.store, &mut t.host, &unreadable, &request),
-        Err(Error::NotFound)
+        invocation::prepare_call(&mut t.store, &mut t.host, &unauthorized, &request),
+        Err(Error::Forbidden)
     ));
     let no_call = t.issue(Grants {
         read: Some(Filter::All),
@@ -347,63 +518,15 @@ fn call_materializes_the_caller_selected_snapshot_and_checks_read() {
         invocation::prepare_call(&mut t.store, &mut t.host, &no_call, &request),
         Err(Error::Forbidden)
     ));
-    let other = ContentId([9; 32]);
-    let wrong = CallRequest {
-        contents: vec![ContentSelection {
-            content: other,
-            token: pinned,
-        }],
-        ..request.clone()
-    };
-    assert!(matches!(
-        invocation::prepare_call(&mut t.store, &mut t.host, &caller, &wrong),
-        Err(Error::InvalidToken)
-    ));
-}
 
-#[test]
-fn approval_and_grants_survive_restart_and_revoked_provider_is_unavailable() {
-    let mut t = Test::new();
-    let provider = t.issue(provide_only());
-    let caller = t.issue(read_and_call());
-    let registration = registry::register(
-        &mut t.store,
-        &mut t.host,
-        &provider,
-        manifest("ledger/balance"),
-    )
-    .unwrap();
-    registry::approve(
-        &mut t.store,
-        &mut t.host,
-        Actor::Owner,
-        registration.provider,
-        false,
-    )
-    .unwrap();
-    let content = t.create();
-    let token = app::get(&mut t.store, &mut t.host, &caller, content)
-        .unwrap()
-        .edit_token;
-    t.restart();
-    assert_eq!(
-        registry::describe(&mut t.store, &caller, t.host.now, registration.provider)
-            .unwrap()
-            .status,
-        ProviderStatus::Approved
-    );
-    let request = CallRequest {
-        provider: "ledger/balance".into(),
-        input: json!(null),
-        contents: vec![ContentSelection { content, token }],
-        timeout_ms: 5_000,
-    };
-    assert!(invocation::prepare_call(&mut t.store, &mut t.host, &caller, &request).is_ok());
-    let provider_id = t
-        .store
-        .transaction(|tx| Ok(tx.app_by_verifier(provider.verifier())?.map(|app| app.id)))
-        .unwrap()
-        .unwrap();
+    // Widening the manifest's reads beyond the provider's Read filter and
+    // narrowing provide_patterns both supersede the registration.
+    let mut changed = manifest("ledger/balance");
+    changed.reads = vec!["secret".into()];
+    assert!(matches!(
+        registry::register(&mut t.store, &mut t.host, &provider, changed),
+        Err(Error::Forbidden)
+    ));
     app::change_grants(
         &mut t.store,
         t.host.now,
@@ -416,32 +539,291 @@ fn approval_and_grants_survive_restart_and_revoked_provider_is_unavailable() {
     .unwrap();
     assert!(matches!(
         invocation::prepare_call(&mut t.store, &mut t.host, &caller, &request),
-        Err(Error::InterpreterUnavailable)
+        Err(Error::NotFound)
     ));
 }
 
 #[test]
-fn interpreter_grants_roundtrip_through_the_store() {
+fn v25_database_migrates_grants_interpreters_audit_and_connection_requests() {
     let mut t = Test::new();
-    let credential = t.issue(Grants {
-        read: Some(Filter::All),
-        call: true,
-        provide: true,
-        ..Grants::default()
-    });
-    let id: AppId = t
-        .store
-        .transaction(|tx| Ok(tx.app_by_verifier(credential.verifier())?.map(|app| app.id)))
+    let path = t.path.join("node.db");
+    // Release the v26 connection before rewriting the file as a v25 shape.
+    t.store = SqliteStore::open(":memory:", identity()).unwrap();
+
+    let admin_id = {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.query_row("SELECT app_id FROM apps LIMIT 1", [], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .unwrap()
+    };
+    let caller_id = [101u8; 32];
+    let all_provide_id = [102u8; 32];
+    let named_provide_id = [103u8; 32];
+    let no_grants_id = [104u8; 32];
+
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    raw.execute_batch(
+        "CREATE TABLE apps_v25 (
+             app_id BLOB PRIMARY KEY CHECK(length(app_id)=32),
+             verifier BLOB UNIQUE NOT NULL CHECK(length(verifier)=32),
+             expires_at INTEGER NOT NULL,
+             revoked INTEGER NOT NULL CHECK(revoked IN (0,1)),
+             read_all INTEGER CHECK(read_all IN (0,1)),
+             write_all INTEGER CHECK(write_all IN (0,1)),
+             manage_apps INTEGER NOT NULL CHECK(manage_apps IN (0,1)),
+             manage_nodes INTEGER NOT NULL CHECK(manage_nodes IN (0,1)),
+             call INTEGER NOT NULL DEFAULT 0,
+             provide INTEGER NOT NULL DEFAULT 0);
+         INSERT INTO apps_v25
+             (app_id,verifier,expires_at,revoked,read_all,write_all,
+              manage_apps,manage_nodes,call,provide)
+             SELECT app_id,verifier,expires_at,revoked,read_all,write_all,1,1,0,0 FROM apps;",
+    )
+    .unwrap();
+    for (id, call, provide) in [
+        (caller_id, 1, 0),
+        (all_provide_id, 0, 1),
+        (named_provide_id, 0, 1),
+        (no_grants_id, 0, 0),
+    ] {
+        raw.execute(
+            "INSERT INTO apps_v25
+                 (app_id,verifier,expires_at,revoked,read_all,write_all,
+                  manage_apps,manage_nodes,call,provide)
+                 VALUES(?1,?2,?3,0,1,0,0,0,?4,?5)",
+            params![
+                id,
+                id.map(|byte| byte.wrapping_add(1)),
+                10_000_000,
+                call,
+                provide
+            ],
+        )
+        .unwrap();
+    }
+    raw.execute_batch(
+        "DROP TABLE apps;
+         ALTER TABLE apps_v25 RENAME TO apps;
+         DROP TABLE IF EXISTS app_provide_names;
+         CREATE TABLE app_provide_names (
+             app_id BLOB NOT NULL REFERENCES apps(app_id) ON DELETE CASCADE,
+             name TEXT NOT NULL,
+             PRIMARY KEY(app_id, name));
+         DELETE FROM interpreters;",
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO app_provide_names(app_id,name) VALUES(?1,?2),(?1,?3)",
+        params![named_provide_id, "ledger/balance", "wiki/2hop"],
+    )
+    .unwrap();
+    raw.execute_batch(
+        "DROP TABLE interpreters;
+         CREATE TABLE interpreters (
+             provider_id BLOB PRIMARY KEY CHECK(length(provider_id)=32),
+             app_id BLOB NOT NULL REFERENCES apps(app_id),
+             name TEXT NOT NULL,
+             contract_version INTEGER NOT NULL,
+             manifest BLOB NOT NULL,
+             status INTEGER NOT NULL CHECK(status IN (0,1,2)),
+             created_at INTEGER NOT NULL,
+             approved_at INTEGER,
+             CHECK(status != 1 OR approved_at IS NOT NULL),
+             UNIQUE(app_id, name));
+         CREATE UNIQUE INDEX interpreters_approved_name
+             ON interpreters(name) WHERE status=1;",
+    )
+    .unwrap();
+    let legacy_manifest = b"{\"legacy\":true}";
+    for (provider, app, name, status, approved_at) in [
+        (1u8, named_provide_id, "ledger/balance", 1i64, Some(10i64)),
+        (2u8, all_provide_id, "wiki/pending", 0i64, None),
+        (3u8, no_grants_id, "legacy/superseded", 2i64, Some(5i64)),
+    ] {
+        raw.execute(
+            "INSERT INTO interpreters
+                 (provider_id,app_id,name,contract_version,manifest,status,created_at,approved_at)
+                 VALUES(?1,?2,?3,1,?4,?5,?6,?7)",
+            params![
+                [provider; 32],
+                app,
+                name,
+                legacy_manifest.as_slice(),
+                status,
+                100 + i64::from(provider),
+                approved_at
+            ],
+        )
+        .unwrap();
+    }
+    let valid_manifest = manifest("wiki/legacy");
+    let valid_manifest_array = serde_json::to_vec(&vec![valid_manifest.clone()]).unwrap();
+    let legacy_grants = serde_json::to_string(&json!({
+        "read": {"type": "all"},
+        "write": null,
+        "call": true,
+        "provide": true,
+        "provide_names": ["wiki/legacy", "ledger/balance"]
+    }))
+    .unwrap();
+    let insert_connection = |id: [u8; 32], grants: &str, provider_manifest: Option<Vec<u8>>| {
+        raw.execute(
+            "INSERT INTO connection_requests
+                 (id,secret_verifier,name,redirect,web_origin,client,challenge,state,grants,
+                  provider_manifest,provider_replace,status,created_at,expires_at,approved_at,
+                  completed_at,app,provider,providers)
+                 VALUES(?1,?2,'Legacy','',NULL,NULL,?3,'',?4,?5,0,0,1,9000000000000,NULL,NULL,
+                        NULL,NULL,'[]')",
+            params![
+                id,
+                [9u8; 32],
+                [8u8; 32],
+                grants,
+                provider_manifest.as_deref()
+            ],
+        )
+        .unwrap();
+    };
+    let convert_id = [201u8; 32];
+    insert_connection(
+        convert_id,
+        &legacy_grants,
+        Some(valid_manifest_array.clone()),
+    );
+    let legacy_manifest_id = [202u8; 32];
+    insert_connection(
+        legacy_manifest_id,
+        &legacy_grants,
+        Some(serde_json::to_vec(&valid_manifest).unwrap()),
+    );
+    raw.execute_batch("PRAGMA user_version=25;").unwrap();
+    drop(raw);
+
+    let mut store = SqliteStore::open(&path, identity()).unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 26);
+
+    // Old admin rows become full v2 administrators without referencing the
+    // retired management columns.
+    let admin = store
+        .transaction(|tx| tx.app_by_id(AppId(admin_id.clone().try_into().unwrap())))
         .unwrap()
         .unwrap();
-    let app = t.store.transaction(|tx| tx.app_by_id(id)).unwrap().unwrap();
-    assert!(app.grants.call);
-    assert!(app.grants.provide);
-    assert!(!app.grants.manage_apps);
+    assert!(admin.grants.is_administrator());
+    assert_eq!(admin.grants.provide_patterns, ["*"]);
+    assert_eq!(admin.grants.call_patterns, ["*"]);
+
+    let caller = store
+        .transaction(|tx| tx.app_by_id(AppId(caller_id)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(caller.grants.call_patterns, ["*"]);
+    assert!(caller.grants.provide_patterns.is_empty());
+
+    let all_provide = store
+        .transaction(|tx| tx.app_by_id(AppId(all_provide_id)))
+        .unwrap()
+        .unwrap();
+    assert!(all_provide.grants.call_patterns.is_empty());
+    assert_eq!(all_provide.grants.provide_patterns, ["*"]);
+
+    let named_provide = store
+        .transaction(|tx| tx.app_by_id(AppId(named_provide_id)))
+        .unwrap()
+        .unwrap();
+    assert!(named_provide.grants.call_patterns.is_empty());
+    assert_eq!(
+        named_provide.grants.provide_patterns,
+        ["ledger/balance", "wiki/2hop"]
+    );
+
+    let no_grants = store
+        .transaction(|tx| tx.app_by_id(AppId(no_grants_id)))
+        .unwrap()
+        .unwrap();
+    assert!(no_grants.grants.call_patterns.is_empty());
+    assert!(no_grants.grants.provide_patterns.is_empty());
+
+    // Every legacy approved/pending row becomes superseded, with no revoked
+    // tombstone created.
+    let registrations = store
+        .transaction(|tx| tx.interpreter_registrations())
+        .unwrap();
+    assert_eq!(registrations.len(), 3);
+    for registration in &registrations {
+        assert_eq!(registration.status, ProviderStatus::Superseded);
+        assert_ne!(registration.status, ProviderStatus::Revoked);
+    }
+    assert!(
+        store
+            .transaction(|tx| tx
+                .interpreter_registration_by_app_name(AppId(named_provide_id), "ledger/balance",))
+            .unwrap()
+            .is_none()
+    );
+
+    // Legacy connection requests are converted or pruned and load without
+    // CorruptLog.
+    let requests = store.transaction(|tx| tx.connection_requests()).unwrap();
+    let converted = requests
+        .iter()
+        .find(|request| request.id.0 == convert_id)
+        .expect("legacy grants row converted");
+    assert_eq!(converted.grants.call_patterns, ["*"]);
+    assert_eq!(
+        converted.grants.provide_patterns,
+        ["ledger/balance", "wiki/legacy"]
+    );
+    assert_eq!(
+        converted.provider_registrations().unwrap(),
+        vec![valid_manifest]
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.id.0 != legacy_manifest_id)
+    );
+
+    // The new audit table is usable immediately after migration.
+    let entry = InterpreterAudit {
+        at: 1,
+        caller_app_id: AppId(caller_id),
+        provider_id: ProviderId([1; 32]),
+        name: "ledger/balance".into(),
+        owner_app_id: AppId(named_provide_id),
+        manifest_digest: "ab".repeat(32),
+        invocation_id: InvocationId([7; 32]),
+        status: "ok".into(),
+        duration_ms: 3,
+    };
+    store
+        .transaction(|tx| tx.append_interpreter_audit(&entry))
+        .unwrap();
+    assert_eq!(
+        store
+            .transaction(|tx| tx.interpreter_audit_entries(5))
+            .unwrap(),
+        vec![entry]
+    );
+    // Reopening a v26 database is a no-op and keeps its data.
+    drop(store);
+    let mut store = SqliteStore::open(&path, identity()).unwrap();
+    assert_eq!(
+        store
+            .transaction(|tx| tx.interpreter_audit_entries(5))
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
-fn v13_database_gains_interpreter_columns_and_registry_without_losing_admin() {
+fn v13_database_gains_v26_grants_and_registry_without_losing_admin() {
     let mut t = Test::new();
     let admin = t.admin.clone();
     // Recreate the deployed v13 app table without the interpreter columns.
@@ -457,7 +839,7 @@ fn v13_database_gains_interpreter_columns_and_registry_without_losing_admin() {
                  write_all INTEGER CHECK(write_all IN (0,1)),
                  manage_apps INTEGER NOT NULL CHECK(manage_apps IN (0,1)),
                  manage_nodes INTEGER NOT NULL CHECK(manage_nodes IN (0,1)));
-             INSERT INTO apps_v13 SELECT app_id,verifier,expires_at,revoked,read_all,write_all,manage_apps,manage_nodes FROM apps;
+             INSERT INTO apps_v13 SELECT app_id,verifier,expires_at,revoked,read_all,write_all,1,1 FROM apps;
              DROP TABLE apps;
              ALTER TABLE apps_v13 RENAME TO apps;
              DROP TABLE interpreters;
@@ -469,28 +851,22 @@ fn v13_database_gains_interpreter_columns_and_registry_without_losing_admin() {
     let grants = harmion_node::access::permissions(&mut t.store, &admin, t.host.now).unwrap();
     assert_eq!(grants.read, Some(Filter::All));
     assert_eq!(grants.write, Some(Filter::All));
-    assert!(grants.manage_apps && grants.manage_nodes);
     assert!(grants.is_administrator());
-    assert!(!grants.call && !grants.provide);
+    assert_eq!(grants.provide_patterns, ["*"]);
+    assert_eq!(grants.call_patterns, ["*"]);
 
     // The migrated database can still issue an interpreter-capable app and
     // persist a new registry.
-    let provider = t.issue(provide_only());
+    let provider = t.issue(provider_grants(&["ledger/*"]));
     let registration = registry::register(
         &mut t.store,
         &mut t.host,
         &provider,
         manifest("ledger/balance"),
     )
-    .unwrap();
-    registry::approve(
-        &mut t.store,
-        &mut t.host,
-        Actor::Owner,
-        registration.provider,
-        false,
-    )
-    .unwrap();
+    .unwrap()
+    .registration;
+    assert_eq!(registration.status, ProviderStatus::Approved);
     t.restart();
     assert_eq!(
         registry::describe(
@@ -500,242 +876,8 @@ fn v13_database_gains_interpreter_columns_and_registry_without_losing_admin() {
             registration.provider
         )
         .unwrap()
+        .registration
         .status,
         ProviderStatus::Approved
     );
-}
-
-#[test]
-fn oauth_preapproved_provider_name_is_auto_approved_but_conflicts_are_not() {
-    let mut t = Test::new();
-    let provider = t.issue(Grants {
-        provide: true,
-        provide_names: ["ledger/balance".into()].into(),
-        ..Grants::default()
-    });
-    let registration = registry::register(
-        &mut t.store,
-        &mut t.host,
-        &provider,
-        manifest("ledger/balance"),
-    )
-    .unwrap();
-    assert_eq!(registration.status, ProviderStatus::Approved);
-    assert!(registration.approved_at.is_some());
-
-    let other = t.issue(Grants {
-        provide: true,
-        provide_names: ["ledger/balance".into()].into(),
-        ..Grants::default()
-    });
-    assert!(matches!(
-        registry::register(
-            &mut t.store,
-            &mut t.host,
-            &other,
-            manifest("ledger/balance")
-        ),
-        Err(Error::InterpreterNameConflict)
-    ));
-}
-
-#[test]
-fn manual_registration_and_approval_respect_provide_names() {
-    let mut t = Test::new();
-    let (allowed_app, allowed) = app::issue_app(
-        &mut t.store,
-        &mut t.host,
-        Actor::Owner,
-        Grants {
-            provide: true,
-            provide_names: ["allowed/name".into()].into(),
-            ..Grants::default()
-        },
-        1000,
-    )
-    .unwrap();
-    assert!(matches!(
-        registry::register(&mut t.store, &mut t.host, &allowed, manifest("other/name")),
-        Err(Error::Forbidden)
-    ));
-    let approved = registry::register(
-        &mut t.store,
-        &mut t.host,
-        &allowed,
-        manifest("allowed/name"),
-    )
-    .unwrap();
-    assert_eq!(approved.status, ProviderStatus::Approved);
-
-    // A pending registration created before a grant narrowing becomes
-    // superseded and cannot be approved manually while the name is disallowed.
-    let (broad_app, broad) = app::issue_app(
-        &mut t.store,
-        &mut t.host,
-        Actor::Owner,
-        provide_only(),
-        1000,
-    )
-    .unwrap();
-    let pending =
-        registry::register(&mut t.store, &mut t.host, &broad, manifest("allowed/name")).unwrap();
-    assert_eq!(pending.status, ProviderStatus::Pending);
-    app::change_grants(
-        &mut t.store,
-        t.host.now,
-        Actor::Owner,
-        broad_app,
-        Grants {
-            provide: true,
-            provide_names: ["other/name".into()].into(),
-            ..Grants::default()
-        },
-        false,
-        None,
-    )
-    .unwrap();
-    assert!(matches!(
-        registry::approve(
-            &mut t.store,
-            &mut t.host,
-            Actor::Owner,
-            pending.provider,
-            false
-        ),
-        Err(Error::InterpreterNotApproved)
-    ));
-    assert_eq!(
-        registry::describe(&mut t.store, Actor::Owner, t.host.now, approved.provider)
-            .unwrap()
-            .app,
-        allowed_app
-    );
-}
-
-#[test]
-fn stream_prepare_accounts_exact_content_bytes_and_reports_limits() {
-    let mut t = Test::new();
-    let provider = t.issue(provide_only());
-    let caller = t.issue(read_and_call());
-    let registration = registry::register(
-        &mut t.store,
-        &mut t.host,
-        &provider,
-        manifest("ledger/balance"),
-    )
-    .unwrap();
-    registry::approve(
-        &mut t.store,
-        &mut t.host,
-        Actor::Owner,
-        registration.provider,
-        false,
-    )
-    .unwrap();
-    let content = t.create();
-    let token = app::get(&mut t.store, &mut t.host, &caller, content)
-        .unwrap()
-        .edit_token;
-    let request = CallRequest {
-        provider: "ledger/balance".into(),
-        input: json!(null),
-        contents: vec![ContentSelection { content, token }],
-        timeout_ms: 5_000,
-    };
-    let prepared =
-        invocation::prepare_stream_call(&mut t.store, &mut t.host, &caller, &request).unwrap();
-    assert_eq!(prepared.contents.len(), 1);
-    assert!(prepared.content_bytes > 0);
-    let actual = prepared.content_bytes;
-    match invocation::prepare_call_with_content_limit(
-        &mut t.store,
-        &mut t.host,
-        &caller,
-        &request,
-        (actual - 1) as usize,
-    ) {
-        Err(invocation::PrepareCallError::InputTooLarge {
-            actual_bytes,
-            limit_bytes,
-        }) => {
-            assert_eq!(actual_bytes, actual);
-            assert_eq!(limit_bytes, actual - 1);
-        }
-        Ok(_) => panic!("expected explicit limit error, got a prepared call"),
-        Err(other) => panic!("expected explicit limit error, got {other:?}"),
-    }
-    // The streaming path is not constrained by the legacy single-frame cap when
-    // its logical limit is larger, and zero contents remains valid.
-    let empty = CallRequest {
-        contents: Vec::new(),
-        ..request
-    };
-    let prepared =
-        invocation::prepare_stream_call(&mut t.store, &mut t.host, &caller, &empty).unwrap();
-    assert!(prepared.contents.is_empty());
-    assert_eq!(prepared.content_bytes, 0);
-}
-
-#[test]
-fn call_rejects_content_that_lost_its_current_read_visibility() {
-    let mut t = Test::new();
-    let provider = t.issue(provide_only());
-    let caller = t.issue(Grants {
-        read: Some(Filter::Kinds(std::collections::BTreeSet::from([
-            "ledger".to_owned()
-        ]))),
-        call: true,
-        ..Grants::default()
-    });
-    let registration = registry::register(
-        &mut t.store,
-        &mut t.host,
-        &provider,
-        manifest("ledger/balance"),
-    )
-    .unwrap();
-    registry::approve(
-        &mut t.store,
-        &mut t.host,
-        Actor::Owner,
-        registration.provider,
-        false,
-    )
-    .unwrap();
-    let content = t.create();
-    let view = app::get(&mut t.store, &mut t.host, &caller, content).unwrap();
-    let pinned = view.edit_token.clone();
-    // The owner moves the Content out of the caller's Read filter after the
-    // token was minted. The fixed basis is still readable, but the current
-    // Content is not, so the call must be refused (ND-2).
-    app::save(
-        &mut t.store,
-        &mut t.host,
-        t.admin.clone(),
-        &SaveRequest {
-            request_id: RequestId([3; 32]),
-            content_id: content,
-            command: Command::Edit {
-                token: pinned.clone(),
-                fields: BTreeMap::from([
-                    (Field::Kind("ledger".into()), Value::Kind(false)),
-                    (Field::Kind("secret".into()), Value::Kind(true)),
-                ]),
-            },
-        },
-    )
-    .unwrap();
-    let request = CallRequest {
-        provider: "ledger/balance".into(),
-        input: json!({}),
-        contents: vec![ContentSelection {
-            content,
-            token: pinned,
-        }],
-        timeout_ms: 5_000,
-    };
-    assert!(matches!(
-        invocation::prepare_call(&mut t.store, &mut t.host, &caller, &request),
-        Err(Error::NotFound)
-    ));
 }

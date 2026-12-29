@@ -124,6 +124,10 @@ fn fixed(bytes: Vec<u8>) -> Result<[u8; 32], Error> {
     bytes.try_into().map_err(|_| Error::CorruptLog)
 }
 
+fn stored_patterns(text: &str) -> Result<Vec<String>, Error> {
+    serde_json::from_str(text).map_err(|_| Error::CorruptLog)
+}
+
 type OwnerCredentialRow = (Vec<u8>, i64, String, String, String, i64, Option<i64>, bool);
 type OwnerChallengeRow = (
     Vec<u8>,
@@ -310,6 +314,292 @@ fn has_column(tx: &rusqlite::Transaction<'_>, table: &str, column: &str) -> Resu
     Ok(false)
 }
 
+/// Normalize one v25 `Grants` JSON blob in `connection_requests` to the v26
+/// pattern representation. Returns `None` when the row cannot be understood
+/// and is safe to prune.
+fn normalize_connection_grants(text: &str) -> Option<String> {
+    if let Ok(spec) = serde_json::from_str::<harmion_protocol::GrantSpec>(text) {
+        return serde_json::to_string(&spec).ok();
+    }
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let object = value.as_object()?;
+    let read = object
+        .get("read")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let write = object
+        .get("write")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let call = object
+        .get("call")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let provide = object
+        .get("provide")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let mut names: Vec<String> = object
+        .get("provide_names")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let provide_patterns = if provide {
+        if names.is_empty() {
+            vec!["*".to_owned()]
+        } else {
+            names
+        }
+    } else {
+        Vec::new()
+    };
+    let call_patterns = if call {
+        vec!["*".to_owned()]
+    } else {
+        Vec::new()
+    };
+    let value = serde_json::json!({
+        "read": read,
+        "write": write,
+        "provide_patterns": provide_patterns,
+        "call_patterns": call_patterns,
+    });
+    let spec: harmion_protocol::GrantSpec = serde_json::from_value(value).ok()?;
+    serde_json::to_string(&spec).ok()
+}
+
+/// v26 migrations (contract `interpreter-v2.md` §9):
+/// 1. Persist `provide_patterns` / `call_patterns` on `apps` as JSON arrays,
+///    converting the legacy boolean/name columns once.
+/// 2. Rebuild `interpreters` with the five states, replacing the old
+///    `UNIQUE(app_id, name)` with a partial unique index over active rows.
+///    Existing v1 `approved` / `pending` rows become `superseded` without
+///    creating `revoked` tombstones.
+/// 3. Create the minimal `interpreter_audit` table.
+/// 4. Normalize or prune legacy `connection_requests` rows so reads never
+///    fail with `CorruptLog`.
+fn migrate_v26(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
+    let add_provide = !has_column(tx, "apps", "provide_patterns")?;
+    let add_call = !has_column(tx, "apps", "call_patterns")?;
+    if add_provide {
+        tx.execute_batch(
+            "ALTER TABLE apps ADD COLUMN provide_patterns TEXT NOT NULL DEFAULT '[]';",
+        )
+        .map_err(db)?;
+    }
+    if add_call {
+        tx.execute_batch("ALTER TABLE apps ADD COLUMN call_patterns TEXT NOT NULL DEFAULT '[]';")
+            .map_err(db)?;
+    }
+    let has_legacy_flags = has_column(tx, "apps", "call")?
+        && has_column(tx, "apps", "provide")?
+        && has_column(tx, "apps", "manage_apps")?
+        && has_column(tx, "apps", "manage_nodes")?;
+    if (add_provide || add_call) && has_legacy_flags {
+        let rows: Vec<(Vec<u8>, bool, bool, bool, bool)> = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT app_id,call,provide,manage_apps,manage_nodes FROM apps ORDER BY app_id",
+                )
+                .map_err(db)?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                })
+                .map_err(db)?
+                .collect::<Result<_, _>>()
+                .map_err(db)?
+        };
+        for (app_id, call, provide, manage_apps, manage_nodes) in rows {
+            // Historical administrator rows were defined by both management
+            // flags plus full read/write. Under the v2 predicate they must
+            // carry the full wildcard patterns instead of referencing the
+            // retired management columns.
+            let administrator = manage_apps && manage_nodes;
+            let provide_patterns = if administrator {
+                vec!["*".to_owned()]
+            } else if provide {
+                let names: Vec<String> = {
+                    let mut statement = tx
+                        .prepare("SELECT name FROM app_provide_names WHERE app_id=?1 ORDER BY name")
+                        .map_err(db)?;
+                    statement
+                        .query_map([&app_id], |row| row.get::<_, String>(0))
+                        .map_err(db)?
+                        .collect::<Result<_, _>>()
+                        .map_err(db)?
+                };
+                if names.is_empty() {
+                    vec!["*".to_owned()]
+                } else {
+                    names
+                }
+            } else {
+                Vec::new()
+            };
+            let call_patterns = if administrator || call {
+                vec!["*".to_owned()]
+            } else {
+                Vec::new()
+            };
+            if add_provide {
+                let text =
+                    serde_json::to_string(&provide_patterns).map_err(|_| Error::CorruptLog)?;
+                tx.execute(
+                    "UPDATE apps SET provide_patterns=?2 WHERE app_id=?1",
+                    params![app_id, text],
+                )
+                .map_err(db)?;
+            }
+            if add_call {
+                let text = serde_json::to_string(&call_patterns).map_err(|_| Error::CorruptLog)?;
+                tx.execute(
+                    "UPDATE apps SET call_patterns=?2 WHERE app_id=?1",
+                    params![app_id, text],
+                )
+                .map_err(db)?;
+            }
+        }
+    }
+    // The v2 grant representation replaces the legacy boolean flags and the
+    // provide-name table. Drop them so every read and write uses only
+    // provide_patterns / call_patterns.
+    for column in ["call", "provide", "manage_apps", "manage_nodes"] {
+        if has_column(tx, "apps", column)? {
+            tx.execute_batch(&format!("ALTER TABLE apps DROP COLUMN {column};"))
+                .map_err(db)?;
+        }
+    }
+    tx.execute_batch("DROP TABLE IF EXISTS app_provide_names;")
+        .map_err(db)?;
+
+    let interpreter_sql: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='interpreters'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db)?;
+    let rebuild_interpreters = interpreter_sql
+        .as_deref()
+        .is_none_or(|sql| !sql.contains("status IN (0,1,2,3,4)"));
+    if rebuild_interpreters {
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS interpreters_v26;
+             CREATE TABLE interpreters_v26 (
+                 provider_id BLOB PRIMARY KEY CHECK(length(provider_id)=32),
+                 app_id BLOB NOT NULL REFERENCES apps(app_id),
+                 name TEXT NOT NULL,
+                 contract_version INTEGER NOT NULL,
+                 manifest BLOB NOT NULL,
+                 status INTEGER NOT NULL CHECK(status IN (0,1,2,3,4)),
+                 created_at INTEGER NOT NULL,
+                 approved_at INTEGER,
+                 CHECK(status != 1 OR approved_at IS NOT NULL));",
+        )
+        .map_err(db)?;
+        if interpreter_sql.is_some() {
+            tx.execute_batch(
+                "INSERT INTO interpreters_v26
+                     (provider_id,app_id,name,contract_version,manifest,status,created_at,approved_at)
+                 SELECT provider_id,app_id,name,contract_version,manifest,
+                     CASE WHEN status IN (0,1) THEN 2 ELSE status END,
+                     created_at,approved_at
+                 FROM interpreters;
+                 DROP TABLE interpreters;",
+            )
+            .map_err(db)?;
+        }
+        tx.execute_batch("ALTER TABLE interpreters_v26 RENAME TO interpreters;")
+            .map_err(db)?;
+    }
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS interpreters_approved_name;
+         CREATE UNIQUE INDEX IF NOT EXISTS interpreters_active_app_name
+             ON interpreters(app_id,name) WHERE status IN (0,1);
+         CREATE UNIQUE INDEX IF NOT EXISTS interpreters_approved_name
+             ON interpreters(name) WHERE status=1;",
+    )
+    .map_err(db)?;
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS interpreter_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at INTEGER NOT NULL,
+            caller_app_id BLOB NOT NULL CHECK(length(caller_app_id)=32),
+            provider_id BLOB NOT NULL CHECK(length(provider_id)=32),
+            name TEXT NOT NULL,
+            owner_app_id BLOB NOT NULL CHECK(length(owner_app_id)=32),
+            manifest_digest TEXT NOT NULL,
+            invocation_id BLOB NOT NULL CHECK(length(invocation_id)=32),
+            status TEXT NOT NULL,
+            duration_ms INTEGER NOT NULL CHECK(duration_ms>=0));",
+    )
+    .map_err(db)?;
+
+    let connection_rows: Vec<(Vec<u8>, String, Option<Vec<u8>>)> = {
+        let mut statement = tx
+            .prepare("SELECT id,grants,provider_manifest FROM connection_requests")
+            .map_err(db)?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })
+            .map_err(db)?
+            .collect::<Result<_, _>>()
+            .map_err(db)?
+    };
+    let mut prune = Vec::new();
+    let mut updates = Vec::new();
+    for (id, grants, manifest) in connection_rows {
+        let Some(normalized) = normalize_connection_grants(&grants) else {
+            prune.push(id);
+            continue;
+        };
+        if let Some(bytes) = manifest
+            && serde_json::from_slice::<Vec<harmion_protocol::interpreter::ProviderManifest>>(
+                &bytes,
+            )
+            .is_err()
+        {
+            prune.push(id);
+            continue;
+        }
+        if normalized != grants {
+            updates.push((id, normalized));
+        }
+    }
+    for id in prune {
+        tx.execute("DELETE FROM connection_requests WHERE id=?1", params![id])
+            .map_err(db)?;
+    }
+    for (id, grants) in updates {
+        tx.execute(
+            "UPDATE connection_requests SET grants=?2 WHERE id=?1",
+            params![id, grants],
+        )
+        .map_err(db)?;
+    }
+    Ok(())
+}
+
 /// Allow `key_kind` 2 (signed HTTPS) in the routing projection. SQLite cannot
 /// change a CHECK in place, and the sync-status tables carry a foreign key to
 /// `peers`, so the documented 12-step rebuild must run with foreign-key
@@ -370,7 +660,7 @@ impl SqliteStore {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(db)?;
-        if !(0..=25).contains(&version) {
+        if !(0..=26).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
@@ -766,6 +1056,10 @@ impl SqliteStore {
         if version < 25 {
             tx.pragma_update(None, "user_version", 25).map_err(db)?;
         }
+        if version < 26 {
+            migrate_v26(&tx)?;
+            tx.pragma_update(None, "user_version", 26).map_err(db)?;
+        }
         ensure_edit_token_key(&tx)?;
         tx.commit().map_err(db)?;
         Ok(Self {
@@ -796,7 +1090,7 @@ impl SqliteStore {
         let version: i64 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db)?;
-        if !(1..=25).contains(&version) {
+        if !(1..=26).contains(&version) {
             return Err(Error::Storage(format!(
                 "unsupported schema version {version}"
             )));
@@ -912,31 +1206,6 @@ impl SqlTransaction<'_> {
             }
             _ => Err(Error::CorruptLog),
         }
-    }
-    fn provide_names(&self, app: AppId) -> Result<BTreeSet<String>, Error> {
-        let mut statement = self
-            .sql
-            .prepare("SELECT name FROM app_provide_names WHERE app_id=?1 ORDER BY name")
-            .map_err(db)?;
-        statement
-            .query_map([app.0], |row| row.get::<_, String>(0))
-            .map_err(db)?
-            .collect::<Result<BTreeSet<_>, _>>()
-            .map_err(db)
-    }
-    fn write_provide_names(&self, app: &App) -> Result<(), Error> {
-        self.sql
-            .execute("DELETE FROM app_provide_names WHERE app_id=?1", [app.id.0])
-            .map_err(db)?;
-        for name in &app.grants.provide_names {
-            self.sql
-                .execute(
-                    "INSERT INTO app_provide_names(app_id,name) VALUES(?1,?2)",
-                    params![app.id.0, name],
-                )
-                .map_err(db)?;
-        }
-        Ok(())
     }
     fn write_kinds(&self, app: &App) -> Result<(), Error> {
         self.sql
