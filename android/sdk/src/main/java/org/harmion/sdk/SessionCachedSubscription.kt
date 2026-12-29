@@ -205,16 +205,23 @@ internal fun HarmionSession.observeCachedEvents(
                         "changes" -> {
                             val updated =
                                 index ?: throw HarmionException("invalid_response", "change before snapshot")
-                            jsonStrings(event, "removed").forEach(updated::remove)
-                            updated.putAll(jsonContents(event.optJSONObject("contents")))
+                            val removedIds = jsonStrings(event, "removed")
+                            val changedIds = jsonStrings(event, "upserted")
+                            val contents = jsonContents(event.optJSONObject("contents"))
+                            removedIds.forEach(updated::remove)
+                            updated.putAll(contents)
                             index = updated
-                            emit(
-                                CachedSubscriptionEvent.Snapshot(
-                                    updated.toMap(),
-                                    event.optLong("saved_at_micros", 0L),
-                                    live = true,
-                                ),
-                            )
+                            if (changedIds.isNotEmpty() || removedIds.isNotEmpty()) {
+                                emit(
+                                    CachedSubscriptionEvent.Changes(
+                                        changedIds = changedIds,
+                                        removedIds = removedIds,
+                                        items = contents,
+                                        savedAtMicros = event.optLong("saved_at_micros", 0L),
+                                        live = true,
+                                    ),
+                                )
+                            }
                         }
                         "idle" -> Unit
                         // The native cache keeps the previous file visible while it

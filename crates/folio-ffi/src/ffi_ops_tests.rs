@@ -225,6 +225,80 @@ fn many_live_link_graphs_stay_usable() {
 }
 
 #[test]
+fn link_graph_apply_delta_returns_a_new_snapshot_without_breaking_the_old_one() {
+    let page = |id: &str, title: &str, content_type: &str| PageRef {
+        id: id.into(),
+        title: title.into(),
+        updated_at: 0,
+        aliases: Vec::new(),
+        content_type: content_type.into(),
+        created_at: 0,
+    };
+    let old = LinkGraphHandle::new(
+        vec![page("a", "A", "page"), page("b", "B", "page")],
+        HashMap::from([
+            ("a".to_owned(), "[[B]]".to_owned()),
+            ("b".to_owned(), "".to_owned()),
+        ]),
+    );
+    let updated = old.apply_delta(
+        vec![
+            PageUpdate {
+                id: "b".into(),
+                title: "Renamed".into(),
+                updated_at: 2,
+                aliases: vec!["別名".into()],
+                content_type: "page".into(),
+                created_at: 0,
+                body: "[[c]]".to_owned(),
+            },
+            PageUpdate {
+                id: "c".into(),
+                title: "C".into(),
+                updated_at: 1,
+                aliases: Vec::new(),
+                content_type: "page".into(),
+                created_at: 0,
+                body: String::new(),
+            },
+        ],
+        vec!["a".into()],
+    );
+
+    assert_eq!(old.resolve("B".into()), Some("b".into()));
+    assert_eq!(old.backlinks("b".into()), vec!["a"]);
+    assert_eq!(updated.resolve("Renamed".into()), Some("b".into()));
+    assert_eq!(updated.resolve("別名".into()), Some("b".into()));
+    assert_eq!(updated.resolve("A".into()), None);
+    assert_eq!(updated.backlinks("c".into()), vec!["b"]);
+    assert_eq!(updated.links_of("a".into()), Vec::<String>::new());
+
+    let rebuilt = LinkGraphHandle::new(
+        vec![page("b", "Renamed", "page"), page("c", "C", "page")],
+        HashMap::from([
+            ("b".to_owned(), "[[c]]".to_owned()),
+            ("c".to_owned(), String::new()),
+        ]),
+    );
+    assert_eq!(
+        updated.resolve("Renamed".into()),
+        rebuilt.resolve("Renamed".into())
+    );
+    assert_eq!(updated.backlinks("c".into()), rebuilt.backlinks("c".into()));
+    let left: Vec<_> = updated
+        .related("b".into(), 10)
+        .into_iter()
+        .map(|entry| (entry.page, entry.via, entry.weight))
+        .collect();
+    let right: Vec<_> = rebuilt
+        .related("b".into(), 10)
+        .into_iter()
+        .map(|entry| (entry.page, entry.via, entry.weight))
+        .collect();
+    assert_eq!(left, right);
+}
+
+#[test]
 fn rewrite_title_links_keeps_ids_and_code() {
     let rewritten = rewrite_title_links(
         "[[Old]] [[Old|alias]] ![[Old]] [[id:abc|Old]] `[[Old]]`".into(),

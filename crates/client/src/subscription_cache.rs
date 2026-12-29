@@ -48,6 +48,10 @@ pub const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const VERSION: u64 = 1;
 const DIRECTORY: &str = "subscription-cache";
 const MAX_IDENTIFIER_BYTES: usize = 4096;
+/// The server returns at most one query page (32 items) per `changes` batch.
+/// Four consecutive full batches cover the largest page a single sync round
+/// delivers; bound the drain so a continuous writer cannot starve the caller.
+const MAX_COALESCED_CHANGE_BATCHES: usize = 4;
 
 /// Non-secret authorization principal the cache belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +142,8 @@ pub struct SubscriptionCache {
     /// The newest subscribed handle for this path may commit; older handles
     /// cannot replace it with a stale complete snapshot.
     generation: u64,
+    #[cfg(test)]
+    commit_calls: usize,
 }
 
 impl SubscriptionCache {
@@ -165,6 +171,8 @@ impl SubscriptionCache {
             resubscribe: false,
             needs_publish: false,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            #[cfg(test)]
+            commit_calls: 0,
         })
     }
 
@@ -237,6 +245,7 @@ impl SubscriptionCache {
         } else {
             client.subscription_next(&mut subscription).await
         };
+        let resuming = self.needs_publish;
         match result {
             Ok(SubscriptionNotification::ResetRequired) => {
                 self.needs_publish = false;
@@ -275,21 +284,95 @@ impl SubscriptionCache {
                     stored,
                 })
             }
-            Ok(SubscriptionNotification::Changes { upserted, removed }) => {
+            Ok(SubscriptionNotification::Changes { .. }) => {
                 self.needs_publish = false;
+                let mut previous = subscription.take_last_change_previous();
+                let mut batches = 1_usize;
+                let mut saturated = previous.len() >= MAX_QUERY_PAGE_ITEMS as usize;
+                let mut reset = false;
+                let mut drain_error = None;
+                while saturated && batches < MAX_COALESCED_CHANGE_BATCHES {
+                    match client.subscription_next_drain(&mut subscription).await {
+                        Ok(SubscriptionNotification::Changes { .. }) => {
+                            let touched = subscription.take_last_change_previous();
+                            saturated = touched.len() >= MAX_QUERY_PAGE_ITEMS as usize;
+                            for (id, value) in touched {
+                                previous.entry(id).or_insert(value);
+                            }
+                            batches += 1;
+                        }
+                        Ok(SubscriptionNotification::Idle) => {
+                            saturated = false;
+                        }
+                        Ok(SubscriptionNotification::ResetRequired) => {
+                            reset = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            drain_error = Some(Error::InvalidResponse);
+                            break;
+                        }
+                        Err(error) => {
+                            drain_error = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if reset {
+                    return match client.subscribe(self.condition.clone()).await {
+                        Ok(subscription) => {
+                            self.resubscribe = false;
+                            self.subscription = Some(subscription);
+                            Ok(CacheNotification::ResetRequired)
+                        }
+                        Err(error) => {
+                            self.resubscribe = true;
+                            Err(error)
+                        }
+                    };
+                }
+                let mut upserted = Vec::new();
+                let mut removed = Vec::new();
+                let mut contents = BTreeMap::new();
+                if let Some(current) = subscription.contents() {
+                    for (id, old) in previous {
+                        let new = current.get(&id);
+                        if new == old.as_ref() {
+                            continue;
+                        }
+                        if let Some(value) = new {
+                            upserted.push(id);
+                            contents.insert(id, value.clone());
+                        } else {
+                            removed.push(id);
+                        }
+                    }
+                } else {
+                    drain_error.get_or_insert(Error::InvalidResponse);
+                }
+                if upserted.is_empty() && removed.is_empty() {
+                    if let Some(error) = drain_error {
+                        self.subscription = Some(subscription);
+                        return Err(error);
+                    }
+                    if resuming {
+                        let saved = self.saved.as_ref().ok_or(Error::InvalidResponse)?;
+                        let contents = saved.checkpoint.contents.clone();
+                        let saved_at_micros = saved.saved_at_micros;
+                        self.subscription = Some(subscription);
+                        return Ok(CacheNotification::SnapshotEnd {
+                            contents,
+                            saved_at_micros,
+                            stored: true,
+                        });
+                    }
+                    self.subscription = Some(subscription);
+                    return Ok(CacheNotification::Idle);
+                }
                 let Some(checkpoint) = subscription.checkpoint() else {
                     self.subscription = Some(subscription);
                     return Err(Error::InvalidResponse);
                 };
-                let contents = upserted
-                    .iter()
-                    .filter_map(|id| {
-                        checkpoint
-                            .contents
-                            .get(id)
-                            .map(|value| (*id, value.clone()))
-                    })
-                    .collect();
                 let (saved_at_micros, stored) = self.commit(checkpoint);
                 self.subscription = Some(subscription);
                 Ok(CacheNotification::Changes {
@@ -377,6 +460,10 @@ impl SubscriptionCache {
                     .unwrap_or(0),
                 false,
             );
+        }
+        #[cfg(test)]
+        {
+            self.commit_calls += 1;
         }
         match write_snapshot(
             &self.directory,
@@ -1062,6 +1149,362 @@ mod tests {
             }
         });
         (requests, task)
+    }
+
+    async fn scripted_app_server(
+        path: PathBuf,
+        responses: Vec<String>,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let request = read_http_request(&mut stream).await;
+                let index = {
+                    let mut recorded = recorded.lock().unwrap();
+                    recorded.push(request);
+                    recorded.len() - 1
+                };
+                let body = responses
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| r#"{"type":"idle"}"#.to_owned());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                use tokio::io::AsyncWriteExt;
+                if stream.write_all(response.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (requests, task)
+    }
+
+    fn value_for(id: ContentId, body: &str) -> Value {
+        json!({"content": {"id": protocol::hex(&id.0), "body": body}})
+    }
+
+    fn changes_response(
+        sequence: u64,
+        cursor: [u8; 32],
+        upserts: Vec<Value>,
+        removes: Vec<ContentId>,
+    ) -> String {
+        json!({
+            "type": "changes",
+            "sequence": sequence.to_string(),
+            "cursor": protocol::hex(&cursor),
+            "upserts": upserts,
+            "removes": removes.iter().map(|id| protocol::hex(&id.0)).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    fn content_id(number: u64) -> ContentId {
+        let mut bytes = [0_u8; 32];
+        bytes[..8].copy_from_slice(&number.to_le_bytes());
+        ContentId(bytes)
+    }
+
+    #[tokio::test]
+    async fn consecutive_full_change_batches_commit_once_and_keep_the_final_state() {
+        let directory = temp_dir();
+        let socket = directory.join("app.sock");
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: SubscriptionCheckpoint {
+                id: SubscriptionId([1; 32]),
+                cursor: ResumeCursor([2; 32]),
+                sequence: 0,
+                contents: BTreeMap::new(),
+            },
+        };
+        let seed = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        write_snapshot(
+            &seed.directory,
+            &seed.path,
+            &seed.principal,
+            seed.condition_key,
+            &saved,
+        )
+        .unwrap();
+        let mut responses = Vec::new();
+        for batch in 0..4_u64 {
+            let upserts = (0..32_u64)
+                .map(|offset| {
+                    let id = content_id(batch * 32 + offset);
+                    value_for(id, &format!("body-{}", batch * 32 + offset))
+                })
+                .collect();
+            responses.push(changes_response(
+                batch + 1,
+                [10 + batch as u8; 32],
+                upserts,
+                Vec::new(),
+            ));
+        }
+        let (requests, server) = scripted_app_server(socket.clone(), responses).await;
+        let client = Client {
+            transport: crate::Transport::Unix(socket),
+            credential: [1; 32],
+            token_format: protocol::TokenFormat::V1,
+        };
+        let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        assert!(cache.subscribe(&client).await.unwrap());
+        let notification = cache.next(&client).await.unwrap();
+        let CacheNotification::Changes {
+            upserted,
+            removed,
+            contents,
+            stored,
+            ..
+        } = notification
+        else {
+            panic!("expected one coalesced changes notification");
+        };
+        assert_eq!(upserted.len(), 128);
+        assert_eq!(contents.len(), 128);
+        assert!(removed.is_empty());
+        assert!(stored);
+        assert_eq!(cache.commit_calls, 1, "one atomic commit for four batches");
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.state, SubscriptionCacheState::Ready);
+        assert_eq!(snapshot.contents.len(), 128);
+        for index in 0..128_u64 {
+            let id = content_id(index);
+            assert_eq!(
+                snapshot.contents[&id],
+                value_for(id, &format!("body-{index}"))
+            );
+        }
+        let checkpoint = cache.subscription.as_ref().unwrap().checkpoint().unwrap();
+        assert_eq!(checkpoint.sequence, 4);
+        assert_eq!(checkpoint.cursor, ResumeCursor([13; 32]));
+        assert_eq!(checkpoint.contents, snapshot.contents);
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+        drop(recorded);
+        server.abort();
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn a_single_change_is_committed_and_published_immediately() {
+        let directory = temp_dir();
+        let socket = directory.join("app.sock");
+        let id = content_id(1);
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: SubscriptionCheckpoint {
+                id: SubscriptionId([1; 32]),
+                cursor: ResumeCursor([2; 32]),
+                sequence: 0,
+                contents: BTreeMap::new(),
+            },
+        };
+        let seed = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        write_snapshot(
+            &seed.directory,
+            &seed.path,
+            &seed.principal,
+            seed.condition_key,
+            &saved,
+        )
+        .unwrap();
+        let responses = vec![changes_response(
+            1,
+            [3; 32],
+            vec![value_for(id, "one")],
+            Vec::new(),
+        )];
+        let (requests, server) = scripted_app_server(socket.clone(), responses).await;
+        let client = Client {
+            transport: crate::Transport::Unix(socket),
+            credential: [1; 32],
+            token_format: protocol::TokenFormat::V1,
+        };
+        let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        cache.subscription = Some(Subscription::from_checkpoint(saved.checkpoint).unwrap());
+        cache.needs_publish = false;
+        cache.activate_for_test();
+        let notification = cache.next(&client).await.unwrap();
+        let CacheNotification::Changes { upserted, .. } = notification else {
+            panic!("a single change must be published immediately");
+        };
+        assert_eq!(upserted, vec![id]);
+        assert_eq!(cache.commit_calls, 1);
+        assert_eq!(cache.snapshot().contents[&id], value_for(id, "one"));
+        let recorded = requests.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "no extra drain request for a short batch"
+        );
+        assert!(
+            !recorded[0]
+                .to_ascii_lowercase()
+                .contains("x-harmion-resume-wait"),
+            "a live single batch uses the normal long poll"
+        );
+        drop(recorded);
+        server.abort();
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn reset_during_a_coalesced_drain_keeps_the_previous_snapshot_until_the_refetch() {
+        let directory = temp_dir();
+        let socket = directory.join("app.sock");
+        let old_id = content_id(999);
+        let new_id = content_id(1000);
+        let old_contents = BTreeMap::from([(old_id, value_for(old_id, "old"))]);
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: SubscriptionCheckpoint {
+                id: SubscriptionId([1; 32]),
+                cursor: ResumeCursor([2; 32]),
+                sequence: 0,
+                contents: old_contents.clone(),
+            },
+        };
+        let seed = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        write_snapshot(
+            &seed.directory,
+            &seed.path,
+            &seed.principal,
+            seed.condition_key,
+            &saved,
+        )
+        .unwrap();
+        let upserts = (0..32_u64)
+            .map(|index| {
+                let id = content_id(index);
+                value_for(id, "intermediate")
+            })
+            .collect();
+        let responses = vec![
+            changes_response(1, [3; 32], upserts, Vec::new()),
+            r#"{"type":"reset_required"}"#.to_owned(),
+            json!({
+                "type": "snapshot_begin",
+                "subscription": protocol::hex(&[5; 32]),
+                "cursor": protocol::hex(&[6; 32]),
+            })
+            .to_string(),
+            json!({
+                "type": "snapshot_chunk",
+                "items": [value_for(new_id, "new")],
+                "cursor": protocol::hex(&[7; 32]),
+            })
+            .to_string(),
+            json!({
+                "type": "snapshot_end",
+                "cursor": protocol::hex(&[8; 32]),
+            })
+            .to_string(),
+        ];
+        let (requests, server) = scripted_app_server(socket.clone(), responses).await;
+        let client = Client {
+            transport: crate::Transport::Unix(socket),
+            credential: [1; 32],
+            token_format: protocol::TokenFormat::V1,
+        };
+        let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        assert!(cache.subscribe(&client).await.unwrap());
+        assert!(matches!(
+            cache.next(&client).await.unwrap(),
+            CacheNotification::ResetRequired
+        ));
+        assert_eq!(cache.commit_calls, 0, "a reset discards the partial drain");
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.contents, old_contents);
+        assert_eq!(snapshot.saved_at_micros, Some(10));
+        assert!(matches!(
+            cache.next(&client).await.unwrap(),
+            CacheNotification::SnapshotChunk
+        ));
+        let CacheNotification::SnapshotEnd {
+            contents, stored, ..
+        } = cache.next(&client).await.unwrap()
+        else {
+            panic!("expected the replacement snapshot to complete");
+        };
+        assert!(stored);
+        assert_eq!(
+            contents,
+            BTreeMap::from([(new_id, value_for(new_id, "new"))])
+        );
+        assert_eq!(cache.commit_calls, 1);
+        assert_eq!(cache.snapshot().contents, contents);
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 5);
+        drop(recorded);
+        server.abort();
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn a_change_that_does_not_alter_contents_skips_the_commit_and_publication() {
+        let directory = temp_dir();
+        let socket = directory.join("app.sock");
+        let id = content_id(1);
+        let contents = BTreeMap::from([(id, value_for(id, "same"))]);
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: SubscriptionCheckpoint {
+                id: SubscriptionId([1; 32]),
+                cursor: ResumeCursor([2; 32]),
+                sequence: 0,
+                contents: contents.clone(),
+            },
+        };
+        let seed = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        write_snapshot(
+            &seed.directory,
+            &seed.path,
+            &seed.principal,
+            seed.condition_key,
+            &saved,
+        )
+        .unwrap();
+        let responses = vec![changes_response(
+            1,
+            [3; 32],
+            vec![value_for(id, "same")],
+            Vec::new(),
+        )];
+        let (requests, server) = scripted_app_server(socket.clone(), responses).await;
+        let client = Client {
+            transport: crate::Transport::Unix(socket),
+            credential: [1; 32],
+            token_format: protocol::TokenFormat::V1,
+        };
+        let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        cache.subscription = Some(Subscription::from_checkpoint(saved.checkpoint).unwrap());
+        cache.needs_publish = false;
+        cache.activate_for_test();
+        assert!(matches!(
+            cache.next(&client).await.unwrap(),
+            CacheNotification::Idle
+        ));
+        assert_eq!(cache.commit_calls, 0);
+        assert_eq!(cache.snapshot().contents, contents);
+        assert_eq!(cache.snapshot().saved_at_micros, Some(10));
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        drop(recorded);
+        server.abort();
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[tokio::test]

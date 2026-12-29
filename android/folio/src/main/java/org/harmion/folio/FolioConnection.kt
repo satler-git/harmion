@@ -357,6 +357,16 @@ internal suspend fun FolioViewModel.observeCached(initial: HarmionSession) {
                     // The flow keeps the stored snapshot visible while it refetches;
                     // there is nothing to publish until the new snapshot arrives.
                     CachedSubscriptionEvent.Refetching -> Unit
+                    is CachedSubscriptionEvent.Changes -> {
+                        retries = 0
+                        preloadedCache = false
+                        val changed =
+                            withContext(Dispatchers.Default) {
+                                changedPages(event.changedIds, event.items)
+                            }
+                        cachedIdentity = identity
+                        publishDelta(changed, event.removedIds, live = event.live)
+                    }
                     is CachedSubscriptionEvent.Snapshot -> {
                         if (event.live) {
                             retries = 0
@@ -407,6 +417,60 @@ internal suspend fun FolioViewModel.rebind(identity: AuthorizationIdentity): Har
 
 internal suspend fun FolioViewModel.paged(items: Map<String, JSONObject>): List<Page> =
     withContext(Dispatchers.Default) { items.values.mapNotNull(::pageFrom) }
+
+/** Convert only the IDs a differential event changed. */
+internal fun changedPages(
+    changedIds: List<String>,
+    items: Map<String, JSONObject>,
+    convert: (JSONObject) -> Page? = ::pageFrom,
+): List<Page> =
+    changedIds.mapNotNull { id ->
+        items[id]?.let(convert)?.takeIf { it.id == id }
+    }
+
+/**
+ * Apply a differential subscription event. Only [changedPages] are converted
+ * by the caller; existing unchanged [Page] instances stay in the page set.
+ */
+internal suspend fun FolioViewModel.publishDelta(
+    changedPages: List<Page>,
+    removedIds: List<String>,
+    live: Boolean = true,
+) {
+    pageSetMutex.withLock {
+        val state = _state.value
+        val removed = removedIds.toSet()
+        val pendingIds = pendingCreates.keys.toSet()
+        val effective =
+            changedPages.filter { page ->
+                page.id !in removed &&
+                    (page.id in pendingIds || state.index.page(page.id) != page)
+            }
+        val effectiveRemoved =
+            removedIds.any { id -> id in pendingIds || state.index.page(id) != null }
+        if (effective.isEmpty() && !effectiveRemoved) {
+            if (live && !state.live) publishLocked(state.pages, live, confirmCreates = false)
+            return@publishDelta
+        }
+        for (id in removed) pendingCreates.remove(id)
+        val changedById = effective.associateBy(Page::id)
+        // Pending local creates are re-added by publishLocked unless the node
+        // explicitly changed or removed that ID in this event.
+        val base = state.pages.filterNot { it.id in pendingIds }
+        val baseIds = HashSet<String>(base.size)
+        val incoming = ArrayList<Page>(base.size + effective.size)
+        for (page in base) {
+            baseIds += page.id
+            if (page.id in removed) continue
+            incoming += changedById[page.id] ?: page
+        }
+        for (page in effective) {
+            if (page.id in removed || page.id in baseIds) continue
+            incoming += page
+        }
+        publishLocked(incoming, live, confirmCreates = true)
+    }
+}
 
 /**
  * Replaces the page set. [live] is false only for a snapshot restored from the
@@ -488,8 +552,8 @@ internal suspend fun FolioViewModel.publishLocked(
             sorted,
             live,
             writeLog = localWrites,
-        ) { merged ->
-            withContext(Dispatchers.Default) { LinkIndex(merged) }
+        ) { merged, previousIndex ->
+            withContext(Dispatchers.Default) { previousIndex.reconcile(merged) }
         }
     if (!live && previous.live) return
     if ((watchedRemote(previous) && !previous.externalChange) ||

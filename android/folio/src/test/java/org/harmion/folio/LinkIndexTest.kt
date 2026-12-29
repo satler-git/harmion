@@ -4,8 +4,10 @@ import androidx.compose.ui.text.AnnotatedString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONObject
 
 class LinkIndexTest {
 
@@ -228,5 +230,151 @@ class LinkIndexTest {
     fun `a malformed view is dropped instead of failing the batch`() {
         val broken = org.json.JSONObject().put("content", org.json.JSONObject().put("id", "x"))
         assertEquals("x", pageFrom(broken)?.id)
+    }
+
+    @Test
+    fun `incremental reconcile matches a full rebuild and reuses unchanged pages`() {
+        val hex = "a".repeat(64)
+        val attachmentId = "b".repeat(64)
+        val source =
+            page(
+                "source",
+                "Source",
+                "[[別名]] [[$hex]] [[Missing]] [[id:$hex]] ![[id:$attachmentId]]",
+                updated = 5,
+            )
+        val target =
+            page(
+                hex,
+                "Target",
+                "",
+                updated = 2,
+                aliases = listOf("別名", "Shared"),
+                createdAt = 20,
+            )
+        val other =
+            page("other", "Other", "[[Shared]]", updated = 1, aliases = listOf("Shared"), createdAt = 10)
+        val oldDuplicate = page("dup-old", "Same", "", createdAt = 1)
+        val attachment =
+            page(attachmentId, "Image", "", contentType = "attachment")
+        val settings = page("settings", "Settings", "", kinds = setOf("wiki", "folio-settings"))
+        val keep = page("keep", "Keep", "[[Source]]", updated = 3)
+        val initial = LinkIndex(listOf(source, target, other, oldDuplicate, attachment, settings, keep))
+
+        val renamedSource =
+            page(
+                "source",
+                "Source",
+                "[[Renamed]] [[別名]] [[Shared]] [[$hex]] ![[id:$attachmentId]] [[Missing Two]]",
+                updated = 6,
+            )
+        val renamedTarget =
+            target.copy(title = "Renamed", aliases = listOf("別名"), updatedAt = 7)
+        val snippet = attachment.copy(contentType = "snippet")
+        val newDuplicate = page("new-dup", "Renamed", "[[Shared]]", updated = 9, createdAt = 1)
+        val newSource = page("new-source", "New Source", "[[id:$hex]] [[Missing Two]]", updated = 8)
+        val missA = page("miss-a", "Miss A", "[[Only Missing]]", updated = 4)
+        val missB = page("miss-b", "Miss B", "[[Only Missing]]", updated = 3)
+        val updated =
+            listOf(
+                renamedSource,
+                renamedTarget,
+                other,
+                snippet,
+                settings,
+                keep,
+                newDuplicate,
+                newSource,
+                missA,
+                missB,
+            )
+        val incremental = initial.reconcile(updated)
+        val full = LinkIndex(updated)
+
+        assertSame(other, incremental.page("other"))
+        assertSame(settings, incremental.page("settings"))
+        assertSame(keep, incremental.page("keep"))
+        assertNull(incremental.page("dup-old"))
+        assertEquals(full.pageCount, incremental.pageCount)
+        assertEquals(listOf("new-dup", hex), incremental.pagesWithTitle("Renamed").map { it.id })
+        assertEquals(hex, incremental.resolve("別名"))
+        assertEquals(hex, incremental.resolve("id:$hex"))
+        assertEquals(hex, incremental.resolve(hex))
+        assertTrue(
+            incremental.related("miss-a").any {
+                it.page == "miss-b" && it.via == "missing:Only Missing"
+            },
+        )
+        val targets =
+            listOf(
+                "別名",
+                "Shared",
+                "Renamed",
+                "Target",
+                "Missing",
+                "Missing Two",
+                "id:$hex",
+                hex,
+                "id:$attachmentId",
+                "Image",
+                "Settings",
+                "Keep",
+                "id:settings",
+            )
+        for (targetId in targets) {
+            assertEquals(full.resolve(targetId), incremental.resolve(targetId))
+            assertEquals(
+                full.candidates(targetId).map { it.id },
+                incremental.candidates(targetId).map { it.id },
+            )
+            assertEquals(full.titleCount(targetId), incremental.titleCount(targetId))
+            assertEquals(
+                full.pagesWithTitle(targetId).map { it.id },
+                incremental.pagesWithTitle(targetId).map { it.id },
+            )
+        }
+        for (id in updated.map { it.id } + "missing:Missing Two") {
+            assertEquals(full.linksOf(id), incremental.linksOf(id))
+            assertEquals(full.backlinks(id).map { it.id }, incremental.backlinks(id).map { it.id })
+            assertEquals(full.related(id), incremental.related(id))
+        }
+    }
+
+    @Test
+    fun `settings-only metadata change is flushed before a later link delta`() {
+        val source = page("source", "Source", "[[Target]]", updated = 1)
+        val target = page("target", "Target", "", updated = 1)
+        val settings = page("settings", "Settings", "", kinds = setOf("wiki", "folio-settings"))
+        val initial = LinkIndex(listOf(source, target, settings))
+        val settingsChanged =
+            settings.copy(
+                updatedAt = 99,
+                attributes = listOf(PageAttribute("user", "daily-template", "daily")),
+            )
+        val afterSettings = initial.reconcile(listOf(source, target, settingsChanged))
+        assertEquals("Settings", afterSettings.page("settings")?.title)
+
+        val newSource = page("new-source", "New Source", "[[id:settings]] [[id:target]]", updated = 2)
+        val updatedPages = listOf(source, target, settingsChanged, newSource)
+        val incremental = afterSettings.reconcile(updatedPages)
+        val full = LinkIndex(updatedPages)
+        assertEquals(full.backlinks("settings").map { it.id }, incremental.backlinks("settings").map { it.id })
+        assertEquals(full.backlinks("target").map { it.id }, incremental.backlinks("target").map { it.id })
+        assertEquals(full.related("new-source"), incremental.related("new-source"))
+        assertEquals(full.resolve("Settings"), incremental.resolve("Settings"))
+    }
+
+    @Test
+    fun `changedPages converts only the changed ids`() {
+        val a = JSONObject().put("content", JSONObject().put("id", "a").put("body", "one"))
+        val b = JSONObject().put("content", JSONObject().put("id", "b").put("body", "two"))
+        var conversions = 0
+        val pages =
+            changedPages(listOf("a"), mapOf("a" to a, "b" to b)) { view ->
+                conversions++
+                pageFrom(view)
+            }
+        assertEquals(listOf("a"), pages.map { it.id })
+        assertEquals(1, conversions)
     }
 }

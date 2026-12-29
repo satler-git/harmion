@@ -225,6 +225,43 @@ class SessionRecoveryTest {
         assertTrue(node.connectionInfoCalls >= 2)
     }
 
+    @Test
+    fun cacheChangesPublishOnlyChangedAndRemovedIdsAndResetRestoresTheSnapshot() = runBlocking {
+        val store = FakeStore(credentials())
+        val node = FakeNode(firstConnection)
+        val bridge = FakeBridge()
+        val a = """{"content":{"id":"a","body":"one","kinds":[],"attributes":[]},"edit_token":"t","conflicts":[],"deletion_conflict":false}"""
+        val b = """{"content":{"id":"b","body":"two","kinds":[],"attributes":[]},"edit_token":"t","conflicts":[],"deletion_conflict":false}"""
+        val c = """{"content":{"id":"c","body":"three","kinds":[],"attributes":[]},"edit_token":"t","conflicts":[],"deletion_conflict":false}"""
+        val a2 = """{"content":{"id":"a","body":"one!","kinds":[],"attributes":[]},"edit_token":"t2","conflicts":[],"deletion_conflict":false}"""
+        bridge.cacheReplies += ok(""""kind":"snapshot_end","contents":{"a":$a,"b":$b},"saved_at_micros":5""")
+        bridge.cacheReplies += ok(
+            """"kind":"changes","upserted":["a"],"removed":["b"],"contents":{"a":$a2},"saved_at_micros":6""",
+        )
+        bridge.cacheReplies += ok(""""kind":"reset_required"""")
+        bridge.cacheReplies += ok(""""kind":"snapshot_end","contents":{"c":$c},"saved_at_micros":7""")
+        val session = HarmionSession("/tmp/cache", node, store, bridge)
+        val events =
+            withTimeout(2_000L) {
+                session.observeCached(captureCondition(), identity).take(5).toList()
+            }
+        val cached = events[0] as CachedSubscriptionEvent.Snapshot
+        assertTrue(!cached.live)
+        val live = events[1] as CachedSubscriptionEvent.Snapshot
+        assertEquals(setOf("a", "b"), live.items.keys)
+        assertTrue(live.live)
+        val changes = events[2] as CachedSubscriptionEvent.Changes
+        assertEquals(listOf("a"), changes.changedIds)
+        assertEquals(listOf("b"), changes.removedIds)
+        assertEquals(setOf("a"), changes.items.keys)
+        assertEquals("one!", changes.items.getValue("a").getJSONObject("content").getString("body"))
+        assertEquals(6L, changes.savedAtMicros)
+        assertEquals(CachedSubscriptionEvent.Refetching, events[3])
+        val reset = events[4] as CachedSubscriptionEvent.Snapshot
+        assertEquals(setOf("c"), reset.items.keys)
+        assertTrue(reset.live)
+    }
+
     private fun captureCondition(): JSONObject =
         JSONObject().put("type", "kind").put("kind", "capture")
 

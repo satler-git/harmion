@@ -2,6 +2,7 @@ package org.harmion.folio
 
 import java.text.BreakIterator
 import org.harmion.folio.core.PageRef as CorePageRef
+import org.harmion.folio.core.PageUpdate as CorePageUpdate
 import org.harmion.folio.core.plainExcerpt
 import org.harmion.folio.core.isVisibleProperty as coreIsVisibleProperty
 import org.harmion.folio.core.LinkGraphHandle as CoreLinkGraph
@@ -81,28 +82,31 @@ data class Related(val page: String, val via: String, val weight: Int)
  * make `[[Title]]` unresolvable instead of silently picking one; the canonical
  * `id:` form is always resolvable.
  */
-class LinkIndex(pages: List<Page>) {
+class LinkIndex private constructor(
+    private val byId: Map<String, Page>,
+    private val graph: CoreLinkGraph,
+    /**
+     * Pages whose only link-graph-visible change was `updatedAt` while they
+     * had no graph edges. Their body and metadata are sent with the next
+     * delta before it can create an edge involving them.
+     */
+    private val pending: Map<String, Page>,
+) {
+    constructor(pages: List<Page>) : this(
+        byId = pages.associateBy { it.id },
+        graph =
+            CoreLinkGraph(
+                pages.map(::coreRef),
+                pages.associate { it.id to it.body },
+            ),
+        pending = emptyMap(),
+    )
+
     /** Changes whenever a new index is built; diagnostic correlation id. */
     val generation: Long = NEXT_GENERATION.getAndIncrement()
 
     /** Number of pages this index was built from. */
-    val pageCount: Int = pages.size
-
-    private val byId = pages.associateBy { it.id }
-    private val graph =
-        CoreLinkGraph(
-            pages.map { page ->
-                CorePageRef(
-                    id = page.id,
-                    title = page.title,
-                    updatedAt = page.updatedAt,
-                    aliases = page.aliases,
-                    contentType = if (page.isSettings) "folio-settings" else page.contentType,
-                    createdAt = page.createdAt,
-                )
-            },
-            pages.associate { it.id to it.body },
-        )
+    val pageCount: Int get() = byId.size
 
     fun page(id: String): Page? = byId[id]
 
@@ -140,6 +144,92 @@ class LinkIndex(pages: List<Page>) {
     fun related(id: String, limit: Int = 40): List<Related> =
         graph.related(id, limit).map { Related(it.page, it.via, it.weight) }
 
+    /**
+     * Build the next index from only the pages that differ from this one.
+     * Unchanged [Page] instances are reused and only the changed/removed IDs
+     * cross the UniFFI boundary.
+     */
+    internal fun reconcile(pages: List<Page>): LinkIndex {
+        val nextById = HashMap<String, Page>(maxOf(byId.size, pages.size))
+        nextById.putAll(byId)
+        val targetIds = HashSet<String>(pages.size)
+        val upsertCandidates = ArrayList<Page>()
+        val removed = ArrayList<String>()
+        var mapChanged = false
+        var hasHardGraphChange = false
+        for (page in pages) {
+            targetIds += page.id
+            val old = byId[page.id]
+            if (old === page) continue
+            mapChanged = true
+            nextById[page.id] = page
+            if (old == null) {
+                upsertCandidates += page
+                hasHardGraphChange = true
+                continue
+            }
+            val fieldsChanged =
+                old.title != page.title ||
+                    old.body != page.body ||
+                    old.aliases != page.aliases ||
+                    old.contentType != page.contentType ||
+                    old.isSettings != page.isSettings ||
+                    old.createdAt != page.createdAt
+            val updatedAtChanged = old.updatedAt != page.updatedAt
+            val linked =
+                graph.linksOf(page.id).isNotEmpty() ||
+                    graph.backlinks(page.id).isNotEmpty()
+            if (fieldsChanged || updatedAtChanged) {
+                upsertCandidates += page
+            }
+            if (fieldsChanged || (updatedAtChanged && linked)) {
+                hasHardGraphChange = true
+            }
+        }
+        for (id in byId.keys) {
+            if (id !in targetIds) {
+                mapChanged = true
+                nextById.remove(id)
+                removed += id
+                hasHardGraphChange = true
+            }
+        }
+        if (!hasHardGraphChange) {
+            // No edge can be created or removed by this update. Keep the FFI
+            // snapshot untouched and remember metadata-only changes for the
+            // next real delta.
+            val nextPending = HashMap<String, Page>(pending)
+            for (id in removed) nextPending.remove(id)
+            for (page in upsertCandidates) nextPending[page.id] = page
+            if (mapChanged) {
+                return LinkIndex(nextById, graph, nextPending)
+            }
+            return this
+        }
+        val upserted = ArrayList<CorePageUpdate>(upsertCandidates.size + pending.size)
+        val included = HashSet<String>(upsertCandidates.size + pending.size)
+        for (page in upsertCandidates) {
+            upserted += coreUpdate(page)
+            included += page.id
+        }
+        for ((id, page) in pending) {
+            if (id in removed || id !in targetIds || id in included) continue
+            upserted += coreUpdate(page)
+            included += id
+        }
+        val removedIds = removed.toMutableList()
+        for (id in pending.keys) {
+            if (id !in targetIds && id !in removedIds && id !in included) removedIds += id
+        }
+        val nextGraph =
+            if (upserted.isEmpty() && removedIds.isEmpty()) graph
+            else graph.applyDelta(upserted, removedIds)
+        if (!mapChanged && upserted.isEmpty() && removedIds.isEmpty() && pending.isEmpty()) {
+            return this
+        }
+        return LinkIndex(nextById, nextGraph, emptyMap())
+    }
+
     private companion object {
         val NEXT_GENERATION = AtomicLong(0)
 
@@ -156,6 +246,27 @@ class LinkIndex(pages: List<Page>) {
         }
     }
 }
+
+private fun coreRef(page: Page): CorePageRef =
+    CorePageRef(
+        id = page.id,
+        title = page.title,
+        updatedAt = page.updatedAt,
+        aliases = page.aliases,
+        contentType = if (page.isSettings) "folio-settings" else page.contentType,
+        createdAt = page.createdAt,
+    )
+
+private fun coreUpdate(page: Page): CorePageUpdate =
+    CorePageUpdate(
+        id = page.id,
+        title = page.title,
+        updatedAt = page.updatedAt,
+        aliases = page.aliases,
+        contentType = if (page.isSettings) "folio-settings" else page.contentType,
+        createdAt = page.createdAt,
+        body = page.body,
+    )
 
 fun parseLinks(body: String): List<Link> = FolioDocuments.parseLinks(body)
 

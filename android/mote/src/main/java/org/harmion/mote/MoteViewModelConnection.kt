@@ -267,6 +267,41 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                             resumeWikiCopy()
                         }
                     }
+                    is CaptureSnapshot.Changed -> {
+                        val updated =
+                            applyCaptureChanges(
+                                _state.value.captures,
+                                snapshot.upserted,
+                                snapshot.removedIds,
+                            )
+                        if (updated === _state.value.captures &&
+                            _state.value.connection == MoteConnection.Ready
+                        ) {
+                            return@collect
+                        }
+                        watchdog?.cancel()
+                        watchdog = null
+                        change {
+                            val captures =
+                                applyCaptureChanges(this.captures, snapshot.upserted, snapshot.removedIds)
+                            copy(
+                                connection = MoteConnection.Ready,
+                                captures = captures,
+                                snapshotLoaded = true,
+                                cacheLoaded = false,
+                                cacheSavedAtMicros = snapshot.savedAtMicros,
+                                previews = previews.reconcile(snapshot.upserted, snapshot.removedIds),
+                                message = message.takeUnless { it == lastConnectionMessage },
+                            )
+                        }
+                        lastConnectionMessage = null
+                        refreshSearch()
+                        drainQueue()
+                        if (resumeWikiCopyOnSnapshot && wikiCopyGranted && !_state.value.busy) {
+                            resumeWikiCopyOnSnapshot = false
+                            resumeWikiCopy()
+                        }
+                    }
                 }
             }
             if (generation == connectionGeneration) {

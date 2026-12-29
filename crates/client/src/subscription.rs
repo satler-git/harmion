@@ -17,6 +17,9 @@ pub struct Subscription {
     sequence: u64,
     contents: Contents,
     state: State,
+    /// Values of the IDs touched by the most recent change batch, before it
+    /// was applied. Used to coalesce consecutive batches into one visible diff.
+    last_change_previous: BTreeMap<ContentId, Option<Value>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,6 +77,7 @@ impl Subscription {
             sequence: checkpoint.sequence,
             contents: checkpoint.contents,
             state: State::Live,
+            last_change_previous: BTreeMap::new(),
         })
     }
 
@@ -87,6 +91,7 @@ impl Subscription {
             sequence: 0,
             contents: BTreeMap::new(),
             state: State::Initial,
+            last_change_previous: BTreeMap::new(),
         };
         subscription.end();
         subscription
@@ -99,6 +104,7 @@ impl Subscription {
 
     fn apply(&mut self, mut value: Value) -> Result<SubscriptionNotification, Error> {
         use SubscriptionNotification as N;
+        self.last_change_previous.clear();
         match value.get("type").and_then(Value::as_str) {
             Some("snapshot_chunk") if self.state == State::Initial => {
                 let cursor = ResumeCursor(hex_field(&value, "cursor")?);
@@ -138,6 +144,16 @@ impl Subscription {
                         return Err(Error::InvalidResponse);
                     }
                 }
+                let mut previous = BTreeMap::new();
+                for id in upserts.keys() {
+                    previous.insert(*id, self.contents.get(id).cloned());
+                }
+                for id in &removed {
+                    previous
+                        .entry(*id)
+                        .or_insert_with(|| self.contents.get(id).cloned());
+                }
+                self.last_change_previous = previous;
                 let upserted = upserts.keys().copied().collect();
                 self.contents.extend(upserts);
                 for id in &removed {
@@ -158,6 +174,11 @@ impl Subscription {
             _ => Err(Error::InvalidResponse),
         }
     }
+
+    /// Previous values of the IDs touched by the last applied `changes` batch.
+    pub(crate) fn take_last_change_previous(&mut self) -> BTreeMap<ContentId, Option<Value>> {
+        std::mem::take(&mut self.last_change_previous)
+    }
 }
 
 impl Client {
@@ -177,6 +198,7 @@ impl Client {
             sequence: 0,
             contents: BTreeMap::new(),
             state: State::Initial,
+            last_change_previous: BTreeMap::new(),
         })
     }
 
@@ -184,7 +206,7 @@ impl Client {
         &self,
         subscription: &mut Subscription,
     ) -> Result<SubscriptionNotification, Error> {
-        self.subscription_next_with_wait(subscription, ResumeWait::Wait)
+        self.subscription_next_with_wait(subscription, ResumeWait::Wait, true)
             .await
     }
 
@@ -194,7 +216,18 @@ impl Client {
         &self,
         subscription: &mut Subscription,
     ) -> Result<SubscriptionNotification, Error> {
-        self.subscription_next_with_wait(subscription, ResumeWait::None)
+        self.subscription_next_with_wait(subscription, ResumeWait::None, true)
+            .await
+    }
+
+    /// Fetch the next batch without waiting. Used while draining consecutive
+    /// full `changes` batches. A 401 is left for the next ordinary poll so the
+    /// changes already applied in memory can still be committed and emitted.
+    pub(crate) async fn subscription_next_drain(
+        &self,
+        subscription: &mut Subscription,
+    ) -> Result<SubscriptionNotification, Error> {
+        self.subscription_next_with_wait(subscription, ResumeWait::None, false)
             .await
     }
 
@@ -202,6 +235,7 @@ impl Client {
         &self,
         subscription: &mut Subscription,
         wait: ResumeWait,
+        end_on_unauthorized: bool,
     ) -> Result<SubscriptionNotification, Error> {
         if subscription.state == State::Ended {
             return Ok(SubscriptionNotification::ResetRequired);
@@ -225,7 +259,7 @@ impl Client {
             )
             .await;
         let result = response.and_then(|value| request.0.apply(value));
-        if matches!(&result, Err(error) if error.is_status(401)) {
+        if end_on_unauthorized && matches!(&result, Err(error) if error.is_status(401)) {
             request.0.end();
         }
         if result.is_ok() {

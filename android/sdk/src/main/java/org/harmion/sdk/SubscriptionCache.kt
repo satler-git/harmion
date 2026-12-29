@@ -26,6 +26,22 @@ sealed interface CachedSubscriptionEvent {
         // JSONObject.toString() carries content bodies; keep diagnostics to a count.
         override fun toString(): String = "Snapshot(count=${items.size}, live=$live)"
     }
+
+    /**
+     * Only the Content IDs that changed or were removed since the previous
+     * event, with the views for [changedIds]. Unchanged items are represented
+     * by the previous snapshot or change event and must be reused.
+     */
+    data class Changes(
+        val changedIds: List<String>,
+        val removedIds: List<String>,
+        val items: Map<String, JSONObject>,
+        val savedAtMicros: Long,
+        val live: Boolean,
+    ) : CachedSubscriptionEvent {
+        override fun toString(): String =
+            "Changes(changed=${changedIds.size}, removed=${removedIds.size}, live=$live)"
+    }
 }
 
 /** A persisted snapshot restored before any network result. */

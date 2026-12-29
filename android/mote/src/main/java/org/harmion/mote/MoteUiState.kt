@@ -136,6 +136,28 @@ internal data class CapturePreviews(
             deleted = deleted.filter { it in byId }.toSet(),
         )
     }
+
+    /** Reconcile only the captures a differential event changed or removed. */
+    fun reconcile(changed: List<Capture>, removedIds: List<String>): CapturePreviews {
+        if (isEmpty) return this
+        val byId = changed.associateBy(Capture::id)
+        val removed = removedIds.toSet()
+        return CapturePreviews(
+            archive = archive.filter { (id, preview) ->
+                id !in removed && (byId[id]?.archived?.let { it != preview.archived } ?: true)
+            },
+            pin = pin.filter { (id, value) ->
+                id !in removed && (byId[id]?.pinned?.let { it != value } ?: true)
+            },
+            snooze = snooze.filter { (id, value) ->
+                id !in removed && (byId[id] == null || byId[id]?.snoozedUntilMicros != value)
+            },
+            body = body.filter { (id, value) ->
+                id !in removed && (byId[id]?.body?.let { it != value } ?: true)
+            },
+            deleted = deleted.filter { it !in removed }.toSet(),
+        )
+    }
 }
 
 internal data class LongCaptureUi(

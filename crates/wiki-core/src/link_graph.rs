@@ -16,6 +16,7 @@
 use crate::parse_links;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// A canonical Content ID can be opened even if it is outside the local link index.
 pub fn canonical_content_id(authored: &str) -> Option<String> {
@@ -72,6 +73,13 @@ impl PageRef {
     }
 }
 
+/// One page and its body supplied to [`LinkGraph::apply_delta`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageUpdate {
+    pub page: PageRef,
+    pub body: String,
+}
+
 /// Resolution indexes over Content metadata.
 ///
 /// Titles and aliases are indexed for ordinary pages only. IDs (including bare
@@ -113,6 +121,60 @@ impl LinkResolver {
             resolver.contents.insert(page.id.clone(), page);
         }
         resolver
+    }
+
+    fn index_page(&mut self, page: &PageRef) {
+        if !page.is_page() {
+            return;
+        }
+        let title = page.title.trim();
+        if !title.is_empty() {
+            let ids = self.by_title.entry(title.to_owned()).or_default();
+            if !ids.contains(&page.id) {
+                ids.push(page.id.clone());
+            }
+        }
+        for alias in &page.aliases {
+            let alias = alias.trim();
+            if alias.is_empty() {
+                continue;
+            }
+            let ids = self.by_alias.entry(alias.to_owned()).or_default();
+            if !ids.contains(&page.id) {
+                ids.push(page.id.clone());
+            }
+        }
+    }
+
+    fn unindex_page(&mut self, page: &PageRef) {
+        if !page.is_page() {
+            return;
+        }
+        let title = page.title.trim();
+        if !title.is_empty() {
+            remove_index_entry(&mut self.by_title, title, &page.id);
+        }
+        for alias in &page.aliases {
+            let alias = alias.trim();
+            if alias.is_empty() {
+                continue;
+            }
+            remove_index_entry(&mut self.by_alias, alias, &page.id);
+        }
+    }
+
+    fn upsert(&mut self, page: PageRef) {
+        if let Some(old) = self.contents.remove(&page.id) {
+            self.unindex_page(&old);
+        }
+        self.index_page(&page);
+        self.contents.insert(page.id.clone(), page);
+    }
+
+    fn remove(&mut self, id: &str) -> Option<PageRef> {
+        let old = self.contents.remove(id)?;
+        self.unindex_page(&old);
+        Some(old)
     }
 
     pub fn page(&self, id: &str) -> Option<&PageRef> {
@@ -278,6 +340,18 @@ fn is_content_id(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn remove_index_entry(index: &mut BTreeMap<String, Vec<String>>, key: &str, id: &str) {
+    let empty = if let Some(ids) = index.get_mut(key) {
+        ids.retain(|candidate| candidate != id);
+        ids.is_empty()
+    } else {
+        false
+    };
+    if empty {
+        index.remove(key);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Related {
     pub page: String,
@@ -350,6 +424,87 @@ pub fn undirected_two_hop<G: TwoHopGraph + ?Sized>(graph: &G, id: &str) -> Vec<R
     related
 }
 
+#[derive(Debug, Clone)]
+struct LinkAtom {
+    raw: String,
+    embed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedPage {
+    links: Vec<LinkAtom>,
+    /// Resolution keys this page's links query. A change to the resolver index
+    /// for one of these keys requires resolving this page again, without
+    /// parsing its body again.
+    keys: BTreeSet<String>,
+}
+
+impl ParsedPage {
+    fn new(body: &str) -> Self {
+        let mut links = Vec::new();
+        let mut keys = BTreeSet::new();
+        for link in parse_links(body) {
+            let raw = link.raw;
+            add_query_keys(&raw, &mut keys);
+            links.push(LinkAtom {
+                raw,
+                embed: link.embed,
+            });
+        }
+        Self { links, keys }
+    }
+}
+
+fn add_query_keys(raw: &str, keys: &mut BTreeSet<String>) {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return;
+    }
+    // `resolve` and `missing_title` may check the unsplit authored body first
+    // when it contains a label or fragment separator.
+    keys.insert(raw.to_owned());
+    let target = raw.split('|').next().unwrap_or(raw).trim();
+    if let Some(id) = target.strip_prefix("id:") {
+        let id = id.split('#').next().unwrap_or(id).trim();
+        add_id_keys(id, keys);
+        return;
+    }
+    let base = target.split('#').next().unwrap_or(target).trim();
+    if base.is_empty() {
+        return;
+    }
+    keys.insert(base.to_owned());
+    add_id_keys(base, keys);
+}
+
+fn add_id_keys(id: &str, keys: &mut BTreeSet<String>) {
+    if id.is_empty() {
+        return;
+    }
+    keys.insert(id.to_owned());
+    if is_content_id(id) {
+        keys.insert(id.to_ascii_lowercase());
+    }
+}
+
+fn membership_keys(page: &PageRef) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    keys.insert(page.id.clone());
+    if page.is_page() {
+        let title = page.title.trim();
+        if !title.is_empty() {
+            keys.insert(title.to_owned());
+        }
+        for alias in &page.aliases {
+            let alias = alias.trim();
+            if !alias.is_empty() {
+                keys.insert(alias.to_owned());
+            }
+        }
+    }
+    keys
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LinkGraph {
     resolver: LinkResolver,
@@ -368,6 +523,11 @@ pub struct LinkGraph {
     incoming_all: BTreeMap<String, Vec<String>>,
     /// First embedded attachment per page.
     thumbnails: BTreeMap<String, String>,
+    /// Parsed link source for each page body. Shared between snapshots so an
+    /// incremental update never re-parses an unchanged body.
+    parsed: BTreeMap<String, Arc<ParsedPage>>,
+    /// Authored resolution key -> source pages that query it.
+    dependents: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl LinkGraph {
@@ -378,62 +538,256 @@ impl LinkGraph {
             ..Self::default()
         };
         for (id, body) in bodies {
-            let mut raw_links = Vec::new();
-            let mut outgoing = Vec::new();
-            let mut edges = Vec::new();
-            for link in parse_links(body) {
-                if link.embed {
-                    if !graph.thumbnails.contains_key(id)
-                        && let Some(target) = graph.resolver.resolve(&link.raw)
-                        && graph
-                            .resolver
-                            .page(&target)
-                            .is_some_and(|page| page.content_type == "attachment")
-                    {
-                        graph.thumbnails.insert(id.clone(), target);
-                    }
-                    continue;
+            let parsed = Arc::new(ParsedPage::new(body));
+            for key in &parsed.keys {
+                graph
+                    .dependents
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(id.clone());
+            }
+            graph.parsed.insert(id.clone(), parsed);
+        }
+        let ids: Vec<String> = bodies.keys().cloned().collect();
+        for id in ids {
+            graph.resolve_and_store_source(&id);
+        }
+        graph.sort_all_incoming();
+        graph
+    }
+
+    /// Apply page upserts and removals to an immutable snapshot and return the
+    /// new snapshot. Only updated page bodies are parsed again; unchanged
+    /// parsed links are shared with `self`.
+    pub fn apply_delta(&self, upserted: Vec<PageUpdate>, removed: Vec<String>) -> Self {
+        let mut next = self.clone();
+        next.apply_delta_in_place(upserted, removed);
+        next
+    }
+
+    fn apply_delta_in_place(&mut self, upserted: Vec<PageUpdate>, removed: Vec<String>) {
+        let mut updates = BTreeMap::new();
+        for update in upserted {
+            updates.insert(update.page.id.clone(), update);
+        }
+        let removed: BTreeSet<String> = removed
+            .into_iter()
+            .filter(|id| !updates.contains_key(id))
+            .collect();
+        if updates.is_empty() && removed.is_empty() {
+            return;
+        }
+
+        let mut dirty_keys = BTreeSet::new();
+        let mut dirty_sources = BTreeSet::new();
+        dirty_sources.extend(updates.keys().cloned());
+        dirty_sources.extend(removed.iter().cloned());
+
+        for id in &removed {
+            if let Some(old) = self.resolver.page(id) {
+                dirty_keys.extend(membership_keys(old));
+            }
+        }
+        for (id, update) in &updates {
+            let new_page = &update.page;
+            if let Some(old) = self.resolver.page(id) {
+                for key in membership_keys(old).symmetric_difference(&membership_keys(new_page)) {
+                    dirty_keys.insert(key.clone());
                 }
-                raw_links.push(link.raw.clone());
-                let Some(target) = graph.resolver.resolve_node(&link.raw) else {
-                    continue;
-                };
-                if !edges.contains(&target) {
-                    edges.push(target.clone());
+                // The target's content type decides whether an embed resolves
+                // to an attachment thumbnail, even when the ID lookup itself
+                // still resolves to the same page.
+                if old.content_type != new_page.content_type {
+                    dirty_keys.insert(id.clone());
                 }
-                if !target.starts_with("missing:") && !outgoing.contains(&target) {
-                    outgoing.push(target.clone());
-                }
-                if &target != id {
-                    if !target.starts_with("missing:") {
-                        let senders = graph.incoming.entry(target.clone()).or_default();
-                        if !senders.iter().any(|sender| sender == id) {
-                            senders.push(id.clone());
-                        }
-                    }
-                    let senders = graph.incoming_all.entry(target).or_default();
-                    if !senders.iter().any(|sender| sender == id) {
-                        senders.push(id.clone());
-                    }
+            } else {
+                dirty_keys.extend(membership_keys(new_page));
+            }
+        }
+        for key in &dirty_keys {
+            if let Some(sources) = self.dependents.get(key) {
+                dirty_sources.extend(sources.iter().cloned());
+            }
+        }
+
+        for id in &removed {
+            if let Some(old) = self.parsed.remove(id) {
+                self.detach_dependencies(id, &old.keys);
+            }
+        }
+        for (id, update) in &updates {
+            let parsed = Arc::new(ParsedPage::new(&update.body));
+            if let Some(old) = self.parsed.get(id).cloned() {
+                self.detach_dependencies(id, &old.keys);
+            }
+            self.attach_dependencies(id, &parsed.keys);
+            self.parsed.insert(id.clone(), parsed);
+        }
+
+        for id in &removed {
+            self.resolver.remove(id);
+        }
+        for update in updates.values() {
+            self.resolver.upsert(update.page.clone());
+        }
+
+        let mut touched_targets = BTreeSet::new();
+        for id in &dirty_sources {
+            touched_targets.extend(self.remove_source_contributions(id));
+        }
+        for id in &dirty_sources {
+            if self.parsed.contains_key(id) {
+                self.resolve_and_store_source(id);
+                if let Some(edges) = self.edges.get(id) {
+                    touched_targets.extend(edges.iter().cloned());
                 }
             }
-            graph.outgoing_raw.insert(id.clone(), raw_links);
-            graph.outgoing.insert(id.clone(), outgoing);
-            graph.edges.insert(id.clone(), edges);
         }
-        for senders in graph.incoming.values_mut() {
-            senders.sort_by(|left, right| {
-                let left_updated = graph.resolver.page(left).map_or(0, |page| page.updated_at);
-                let right_updated = graph.resolver.page(right).map_or(0, |page| page.updated_at);
-                right_updated
-                    .cmp(&left_updated)
-                    .then_with(|| left.cmp(right))
-            });
+        self.sort_incoming_targets(&touched_targets);
+    }
+
+    fn attach_dependencies(&mut self, id: &str, keys: &BTreeSet<String>) {
+        for key in keys {
+            self.dependents
+                .entry(key.clone())
+                .or_default()
+                .insert(id.to_owned());
         }
-        for senders in graph.incoming_all.values_mut() {
-            senders.sort();
+    }
+
+    fn detach_dependencies(&mut self, id: &str, keys: &BTreeSet<String>) {
+        for key in keys {
+            let empty = if let Some(sources) = self.dependents.get_mut(key) {
+                sources.remove(id);
+                sources.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.dependents.remove(key);
+            }
         }
-        graph
+    }
+
+    fn remove_source_contributions(&mut self, id: &str) -> BTreeSet<String> {
+        let mut touched = BTreeSet::new();
+        if let Some(edges) = self.edges.remove(id) {
+            for target in edges {
+                touched.insert(target.clone());
+                let remove_incoming = if let Some(senders) = self.incoming.get_mut(&target) {
+                    senders.retain(|sender| sender != id);
+                    senders.is_empty()
+                } else {
+                    false
+                };
+                if remove_incoming {
+                    self.incoming.remove(&target);
+                }
+                let remove_all = if let Some(senders) = self.incoming_all.get_mut(&target) {
+                    senders.retain(|sender| sender != id);
+                    senders.is_empty()
+                } else {
+                    false
+                };
+                if remove_all {
+                    self.incoming_all.remove(&target);
+                }
+            }
+        }
+        self.outgoing_raw.remove(id);
+        self.outgoing.remove(id);
+        self.thumbnails.remove(id);
+        touched
+    }
+
+    fn resolve_and_store_source(&mut self, id: &str) {
+        let Some(parsed) = self.parsed.get(id).cloned() else {
+            return;
+        };
+        let mut raw_links = Vec::new();
+        let mut outgoing = Vec::new();
+        let mut edges = Vec::new();
+        let mut thumbnail = None;
+        for link in &parsed.links {
+            if link.embed {
+                if thumbnail.is_none()
+                    && let Some(target) = self.resolver.resolve(&link.raw)
+                    && self
+                        .resolver
+                        .page(&target)
+                        .is_some_and(|page| page.content_type == "attachment")
+                {
+                    thumbnail = Some(target);
+                }
+                continue;
+            }
+            raw_links.push(link.raw.clone());
+            let Some(target) = self.resolver.resolve_node(&link.raw) else {
+                continue;
+            };
+            if !edges.contains(&target) {
+                edges.push(target.clone());
+            }
+            if !target.starts_with("missing:") && !outgoing.contains(&target) {
+                outgoing.push(target.clone());
+            }
+        }
+        self.outgoing_raw.insert(id.to_owned(), raw_links);
+        self.outgoing.insert(id.to_owned(), outgoing);
+        self.edges.insert(id.to_owned(), edges.clone());
+        if let Some(target) = thumbnail {
+            self.thumbnails.insert(id.to_owned(), target);
+        }
+        for target in edges {
+            if target == id {
+                continue;
+            }
+            if !target.starts_with("missing:") {
+                let senders = self.incoming.entry(target.clone()).or_default();
+                if !senders.iter().any(|sender| sender == id) {
+                    senders.push(id.to_owned());
+                }
+            }
+            let senders = self.incoming_all.entry(target).or_default();
+            if !senders.iter().any(|sender| sender == id) {
+                senders.push(id.to_owned());
+            }
+        }
+    }
+
+    fn sort_all_incoming(&mut self) {
+        let targets: BTreeSet<String> = self
+            .incoming
+            .keys()
+            .chain(self.incoming_all.keys())
+            .cloned()
+            .collect();
+        self.sort_incoming_targets(&targets);
+    }
+
+    fn sort_incoming_targets(&mut self, targets: &BTreeSet<String>) {
+        for target in targets {
+            if let Some(senders) = self.incoming.get(target) {
+                let mut sorted = senders.clone();
+                sorted.sort_by(|left, right| {
+                    let left_updated = self.resolver.page(left).map_or(0, |page| page.updated_at);
+                    let right_updated = self.resolver.page(right).map_or(0, |page| page.updated_at);
+                    right_updated
+                        .cmp(&left_updated)
+                        .then_with(|| left.cmp(right))
+                });
+                if sorted != *senders {
+                    self.incoming.insert(target.clone(), sorted);
+                }
+            }
+            if let Some(senders) = self.incoming_all.get(target) {
+                let mut sorted = senders.clone();
+                sorted.sort();
+                if sorted != *senders {
+                    self.incoming_all.insert(target.clone(), sorted);
+                }
+            }
+        }
     }
 
     pub fn resolver(&self) -> &LinkResolver {
@@ -886,5 +1240,461 @@ mod tests {
                 .all(|entry| entry.page != "d" && entry.via != "c"),
             "the embedded page must not become a 2-hop route"
         );
+    }
+
+    fn assert_graphs_match(
+        left: &LinkGraph,
+        right: &LinkGraph,
+        pages: &BTreeMap<String, PageRef>,
+        bodies: &BTreeMap<String, String>,
+    ) {
+        assert_eq!(left.outgoing_raw, right.outgoing_raw);
+        assert_eq!(left.outgoing, right.outgoing);
+        assert_eq!(left.edges, right.edges);
+        assert_eq!(left.incoming, right.incoming);
+        assert_eq!(left.incoming_all, right.incoming_all);
+        assert_eq!(left.thumbnails, right.thumbnails);
+
+        let mut targets = BTreeSet::new();
+        for page in pages.values() {
+            targets.insert(page.id.clone());
+            targets.insert(format!("id:{}", page.id));
+            targets.insert(page.title.clone());
+            targets.insert(format!("{}#fragment", page.title));
+            targets.insert(format!("{}|label", page.title));
+            for alias in &page.aliases {
+                targets.insert(alias.clone());
+                targets.insert(format!("{alias}|label"));
+            }
+            if is_content_id(&page.id) {
+                targets.insert(page.id.to_ascii_uppercase());
+                targets.insert(format!("id:{}", page.id.to_ascii_uppercase()));
+            }
+        }
+        for body in bodies.values() {
+            for link in parse_links(body) {
+                targets.insert(link.raw.clone());
+                targets.insert(link.target.clone());
+            }
+        }
+        for fixed in [
+            "",
+            "Ghost",
+            "Missing Title",
+            "Same",
+            "Shared",
+            "Alias",
+            "A|B",
+            "A#fragment",
+        ] {
+            targets.insert(fixed.to_owned());
+        }
+        for target in &targets {
+            assert_eq!(
+                left.resolve(target),
+                right.resolve(target),
+                "resolve {target:?}"
+            );
+            assert_eq!(
+                left.candidates(target),
+                right.candidates(target),
+                "candidates {target:?}"
+            );
+            assert_eq!(
+                left.resolve_node(target),
+                right.resolve_node(target),
+                "resolve_node {target:?}"
+            );
+            assert_eq!(
+                left.missing_title(target),
+                right.missing_title(target),
+                "missing_title {target:?}"
+            );
+        }
+        for page in pages.values() {
+            assert_eq!(
+                left.title_count(&page.title),
+                right.title_count(&page.title),
+                "title_count {:?}",
+                page.title
+            );
+            assert_eq!(
+                left.title_candidates(&page.title),
+                right.title_candidates(&page.title),
+                "title_candidates {:?}",
+                page.title
+            );
+            for alias in &page.aliases {
+                assert_eq!(
+                    left.alias_candidates(alias),
+                    right.alias_candidates(alias),
+                    "alias_candidates {alias:?}"
+                );
+            }
+        }
+
+        let mut nodes: BTreeSet<String> = pages.keys().cloned().collect();
+        nodes.extend(bodies.keys().cloned());
+        for edges in left.edges.values() {
+            nodes.extend(edges.iter().cloned());
+        }
+        for target in left.incoming.keys() {
+            nodes.insert(target.clone());
+        }
+        for target in left.incoming_all.keys() {
+            nodes.insert(target.clone());
+        }
+        for node in &nodes {
+            assert_eq!(
+                left.links_of(node),
+                right.links_of(node),
+                "links_of {node:?}"
+            );
+            assert_eq!(
+                left.outgoing(node),
+                right.outgoing(node),
+                "outgoing {node:?}"
+            );
+            assert_eq!(
+                left.targets_of(node),
+                right.targets_of(node),
+                "targets_of {node:?}"
+            );
+            assert_eq!(
+                left.backlinks(node),
+                right.backlinks(node),
+                "backlinks {node:?}"
+            );
+            assert_eq!(
+                left.thumbnail(node),
+                right.thumbnail(node),
+                "thumbnail {node:?}"
+            );
+            assert_eq!(left.two_hop(node), right.two_hop(node), "two_hop {node:?}");
+            assert_eq!(
+                left.related(node, 1000),
+                right.related(node, 1000),
+                "related {node:?}"
+            );
+        }
+    }
+
+    fn random_body(state: &mut u64, tokens: &[String]) -> String {
+        fn next(state: &mut u64) -> u64 {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *state >> 32
+        }
+        let count = (next(state) % 5) as usize;
+        let mut parts = Vec::new();
+        for _ in 0..count {
+            parts.push(tokens[(next(state) as usize) % tokens.len()].as_str());
+        }
+        parts.join(" ")
+    }
+
+    #[test]
+    fn delta_matches_full_rebuild_for_composite_sequence() {
+        let hex_id = "a".repeat(64);
+        let attachment_id = "b".repeat(64);
+        let tokens = vec![
+            "[[Alpha]]".to_owned(),
+            "[[Alpha|label]]".to_owned(),
+            "[[Alpha#section]]".to_owned(),
+            "[[Beta]]".to_owned(),
+            "[[Same]]".to_owned(),
+            "[[Alias]]".to_owned(),
+            "[[Shared]]".to_owned(),
+            "[[id:p1]]".to_owned(),
+            "[[p1]]".to_owned(),
+            "[[id:attachment]]".to_owned(),
+            "![[Image]]".to_owned(),
+            "[[Ghost]]".to_owned(),
+            "[[Missing Title]]".to_owned(),
+            format!("[[{hex_id}]]"),
+            format!("[[id:{hex_id}]]"),
+            "`[[Code]]`".to_owned(),
+        ];
+        let mut state = 0x5eed_1234_u64;
+        let mut pages: BTreeMap<String, PageRef> = BTreeMap::new();
+        let mut bodies: BTreeMap<String, String> = BTreeMap::new();
+        let mut delta_graph = LinkGraph::new(Vec::new(), &BTreeMap::new());
+        let titles = ["Alpha", "Beta", "Same", "A|B", "Empty"];
+        let aliases = ["Alias", "Shared", "別名"];
+        let content_types = ["page", "page", "snippet", "attachment"];
+        let ids = ["p1", "p2", "p3", hex_id.as_str(), attachment_id.as_str()];
+
+        for step in 0..120_usize {
+            let mut updates = Vec::new();
+            let mut removed = Vec::new();
+            let operations = if step % 7 == 0 { 2 } else { 1 };
+            for _ in 0..operations {
+                let id = ids[(state as usize) % ids.len()].to_owned();
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let remove = (state >> 32).is_multiple_of(4) && pages.contains_key(&id);
+                if remove {
+                    removed.push(id);
+                    continue;
+                }
+                let title = titles[(state as usize) % titles.len()].to_owned();
+                let mut page_aliases = Vec::new();
+                if (state >> 8).is_multiple_of(2) {
+                    page_aliases.push(aliases[(state as usize) % aliases.len()].to_owned());
+                }
+                if (state >> 12).is_multiple_of(3) {
+                    page_aliases.push(aliases[(state as usize) % aliases.len()].to_owned());
+                }
+                let page = PageRef {
+                    id: id.clone(),
+                    title,
+                    updated_at: ((state >> 16) % 50) as i64,
+                    aliases: page_aliases,
+                    content_type: content_types[((state >> 20) as usize) % content_types.len()]
+                        .to_owned(),
+                    created_at: ((state >> 24) % 100) as i64,
+                };
+                let body = random_body(&mut state, &tokens);
+                pages.insert(id.clone(), page.clone());
+                bodies.insert(id.clone(), body.clone());
+                updates.push(PageUpdate { page, body });
+            }
+            for id in &removed {
+                pages.remove(id);
+                bodies.remove(id);
+            }
+            delta_graph = delta_graph.apply_delta(updates, removed);
+            let full = LinkGraph::new(pages.values().cloned().collect(), &bodies);
+            assert_graphs_match(&delta_graph, &full, &pages, &bodies);
+        }
+    }
+
+    #[test]
+    fn delta_updates_affected_sources_without_reparsing_unchanged_bodies() {
+        let pages = BTreeMap::from([
+            ("source".to_owned(), page("source", "Source")),
+            ("target".to_owned(), page("target", "Target")),
+        ]);
+        let bodies = BTreeMap::from([
+            ("source".to_owned(), "[[Target]] ![[Image]]".to_owned()),
+            ("target".to_owned(), "[[Source]]".to_owned()),
+        ]);
+        let initial = LinkGraph::new(pages.values().cloned().collect(), &bodies);
+        let parsed_source = initial.parsed.get("source").cloned().unwrap();
+        let parsed_target = initial.parsed.get("target").cloned().unwrap();
+
+        let updated = initial.apply_delta(
+            vec![PageUpdate {
+                page: typed("target", "Renamed", "page"),
+                body: "[[Source]]".to_owned(),
+            }],
+            Vec::new(),
+        );
+        assert!(
+            Arc::ptr_eq(&parsed_source, updated.parsed.get("source").unwrap()),
+            "an unchanged source body must keep its parsed links"
+        );
+        assert!(
+            !Arc::ptr_eq(&parsed_target, updated.parsed.get("target").unwrap()),
+            "the updated target body is parsed again"
+        );
+        assert_eq!(updated.links_of("source"), vec!["Target"]);
+        assert_eq!(updated.targets_of("source"), vec!["missing:Target"]);
+        assert!(updated.backlinks("target").is_empty());
+    }
+
+    #[test]
+    fn delta_matches_full_rebuild_for_aliases_embeds_and_bare_ids() {
+        let hex_id = "c".repeat(64);
+        let attachment_id = "d".repeat(64);
+        let mut pages = BTreeMap::new();
+        let mut bodies = BTreeMap::new();
+        let mut graph = LinkGraph::new(Vec::new(), &BTreeMap::new());
+        let apply = |graph: &mut LinkGraph,
+                     pages: &mut BTreeMap<String, PageRef>,
+                     bodies: &mut BTreeMap<String, String>,
+                     upserted: Vec<PageUpdate>,
+                     removed: Vec<String>| {
+            for update in &upserted {
+                pages.insert(update.page.id.clone(), update.page.clone());
+                bodies.insert(update.page.id.clone(), update.body.clone());
+            }
+            for id in &removed {
+                pages.remove(id);
+                bodies.remove(id);
+            }
+            *graph = graph.apply_delta(upserted, removed);
+            let full = LinkGraph::new(pages.values().cloned().collect(), bodies);
+            assert_graphs_match(graph, &full, pages, bodies);
+        };
+        let target = PageRef {
+            id: hex_id.clone(),
+            title: "Target".to_owned(),
+            updated_at: 5,
+            aliases: vec!["別名".to_owned(), "Shared".to_owned()],
+            content_type: "page".to_owned(),
+            created_at: 20,
+        };
+        let attachment = PageRef {
+            id: attachment_id.clone(),
+            title: "Image".to_owned(),
+            updated_at: 1,
+            aliases: Vec::new(),
+            content_type: "attachment".to_owned(),
+            created_at: 1,
+        };
+        apply(
+            &mut graph,
+            &mut pages,
+            &mut bodies,
+            vec![
+                PageUpdate {
+                    page: target,
+                    body: text_body("[[Shared]]"),
+                },
+                PageUpdate {
+                    page: attachment,
+                    body: text_body(""),
+                },
+                PageUpdate {
+                    page: PageRef {
+                        id: "other".to_owned(),
+                        title: "Other".to_owned(),
+                        updated_at: 2,
+                        aliases: vec!["Shared".to_owned()],
+                        content_type: "page".to_owned(),
+                        created_at: 10,
+                    },
+                    body: text_body("[[Target]]"),
+                },
+                PageUpdate {
+                    page: page("source", "Source"),
+                    body: format!(
+                        "[[Target]] [[別名]] [[Shared]] ![[id:{attachment_id}]] [[{hex_id}]] [[id:{hex_id}]] [[Ghost]]"
+                    ),
+                },
+            ],
+            Vec::new(),
+        );
+        assert_eq!(graph.thumbnail("source"), Some(attachment_id.as_str()));
+        assert_eq!(graph.resolve(&hex_id), Some(hex_id.clone()));
+        assert_eq!(graph.resolve("Shared"), None);
+        assert_eq!(
+            graph.candidates("Shared"),
+            vec!["other".to_owned(), hex_id.clone()]
+        );
+        assert_eq!(graph.backlinks(&hex_id), vec!["other", "source"]);
+        assert_eq!(
+            graph.targets_of("source"),
+            vec![hex_id.clone(), "missing:Ghost".to_owned()]
+        );
+
+        // 別名を外し、別名追加、同名ページの作成順変化（D-58）、埋め込み先の
+        // content_type 変更、削除を一括ではなく順に適用する。
+        let mut renamed = pages.get(&hex_id).unwrap().clone();
+        renamed.title = "Renamed".to_owned();
+        renamed.aliases = vec!["別名".to_owned()];
+        let target_body = bodies[&hex_id].clone();
+        apply(
+            &mut graph,
+            &mut pages,
+            &mut bodies,
+            vec![PageUpdate {
+                body: target_body,
+                page: renamed,
+            }],
+            Vec::new(),
+        );
+        assert_eq!(graph.resolve("Target"), None);
+        assert_eq!(graph.resolve("Renamed"), Some(hex_id.clone()));
+        assert_eq!(graph.resolve("別名"), Some(hex_id.clone()));
+        assert_eq!(graph.resolve("Shared"), Some("other".into()));
+
+        let older_duplicate = PageRef {
+            id: "older".to_owned(),
+            title: "Renamed".to_owned(),
+            updated_at: 0,
+            aliases: Vec::new(),
+            content_type: "page".to_owned(),
+            created_at: 1,
+        };
+        let mut attachment_snippet = pages[&attachment_id].clone();
+        attachment_snippet.content_type = "snippet".to_owned();
+        attachment_snippet.aliases = vec!["ImageAlias".to_owned()];
+        let attachment_body = bodies[&attachment_id].clone();
+        apply(
+            &mut graph,
+            &mut pages,
+            &mut bodies,
+            vec![
+                PageUpdate {
+                    page: older_duplicate,
+                    body: text_body("[[Source]]"),
+                },
+                PageUpdate {
+                    page: attachment_snippet,
+                    body: attachment_body,
+                },
+            ],
+            Vec::new(),
+        );
+        assert_eq!(graph.thumbnail("source"), None);
+        assert_eq!(graph.resolve("Renamed"), None);
+        assert_eq!(
+            graph.title_candidates("Renamed"),
+            vec!["older".to_owned(), hex_id.clone()]
+        );
+        assert_eq!(graph.resolve("ImageAlias"), None);
+
+        // 別名の再追加と削除、ページ削除をバッチで適用する。
+        let mut target_again = pages[&hex_id].clone();
+        target_again.aliases = vec!["別名".to_owned(), "Unique".to_owned()];
+        let mut attachment_again = pages[&attachment_id].clone();
+        attachment_again.content_type = "attachment".to_owned();
+        let target_body = bodies[&hex_id].clone();
+        let attachment_body = bodies[&attachment_id].clone();
+        apply(
+            &mut graph,
+            &mut pages,
+            &mut bodies,
+            vec![
+                PageUpdate {
+                    body: target_body,
+                    page: target_again,
+                },
+                PageUpdate {
+                    body: attachment_body,
+                    page: attachment_again,
+                },
+            ],
+            vec!["other".to_owned()],
+        );
+        assert_eq!(graph.resolve("Unique"), Some(hex_id.clone()));
+        assert_eq!(graph.thumbnail("source"), Some(attachment_id.as_str()));
+        assert_eq!(graph.resolve("Shared"), None);
+        apply(
+            &mut graph,
+            &mut pages,
+            &mut bodies,
+            Vec::new(),
+            vec![hex_id.clone(), attachment_id.clone()],
+        );
+        assert_eq!(graph.resolve(&hex_id), None);
+        assert_eq!(graph.thumbnail("source"), None);
+        assert_eq!(
+            graph.targets_of("source"),
+            vec![
+                "missing:Target".to_owned(),
+                "missing:別名".to_owned(),
+                "missing:Shared".to_owned(),
+                "missing:Ghost".to_owned()
+            ]
+        );
+    }
+
+    fn text_body(text: &str) -> String {
+        text.to_owned()
     }
 }

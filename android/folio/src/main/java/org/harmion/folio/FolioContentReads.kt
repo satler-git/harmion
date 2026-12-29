@@ -133,17 +133,38 @@ internal suspend fun FolioViewModel.readCollection(
     val key = CollectionKey(live, identity, condition.toString())
     val read = collections.getOrPut(key) {
         CollectionRead().also { shared ->
-            shared.job = viewModelScope.launch {
-                try {
-                    while (isActive) {
-                        if (collectionSlots.tryAcquire()) {
-                            try {
-                                live.observeCached(condition, identity).collect { event ->
-                                    if (event is CachedSubscriptionEvent.Snapshot) {
-                                        shared.pages.value =
-                                            Result.success(select(event.items.values.mapNotNull(::pageFrom)))
-                                    }
-                                }
+                    shared.job = viewModelScope.launch {
+                        try {
+                            while (isActive) {
+                                if (collectionSlots.tryAcquire()) {
+                                    val pagesById = HashMap<String, Page>()
+                                    try {
+                                        live.observeCached(condition, identity).collect { event ->
+                                            when (event) {
+                                                is CachedSubscriptionEvent.Snapshot -> {
+                                                    pagesById.clear()
+                                                    for ((id, view) in event.items) {
+                                                        val page = pageFrom(view)?.takeIf { it.id == id }
+                                                            ?: continue
+                                                        pagesById[id] = page
+                                                    }
+                                                    shared.pages.value =
+                                                        Result.success(select(pagesById.values.toList()))
+                                                }
+                                                is CachedSubscriptionEvent.Changes -> {
+                                                    event.removedIds.forEach(pagesById::remove)
+                                                    for (id in event.changedIds) {
+                                                        val view = event.items[id] ?: continue
+                                                        val page = pageFrom(view)?.takeIf { it.id == id }
+                                                            ?: continue
+                                                        pagesById[id] = page
+                                                    }
+                                                    shared.pages.value =
+                                                        Result.success(select(pagesById.values.toList()))
+                                                }
+                                                else -> Unit
+                                            }
+                                        }
                             } catch (error: HarmionException) {
                                 if (error.code != "http_429") throw error
                             } finally {

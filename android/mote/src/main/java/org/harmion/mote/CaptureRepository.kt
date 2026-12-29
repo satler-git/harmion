@@ -38,6 +38,13 @@ internal sealed interface CaptureSnapshot {
     /** A complete snapshot received from the node. */
     data class Ready(val items: List<Capture>, val savedAtMicros: Long) : CaptureSnapshot
 
+    /** Only the captures changed or removed since the previous snapshot. */
+    data class Changed(
+        val upserted: List<Capture>,
+        val removedIds: List<String>,
+        val savedAtMicros: Long,
+    ) : CaptureSnapshot
+
     /** No complete snapshot exists for this authorization and condition. */
     data object Unavailable : CaptureSnapshot
 
@@ -417,10 +424,13 @@ internal fun captureItems(contents: Map<String, JSONObject>): List<Capture> =
     contents.map { (id, view) -> CaptureReadView(view, id).capture() }
 
 internal fun captureSnapshots(events: Flow<CachedSubscriptionEvent>): Flow<CaptureSnapshot> = flow {
+    val byId = LinkedHashMap<String, Capture>()
     events.collect { event ->
         when (event) {
             is CachedSubscriptionEvent.Snapshot -> {
                 val items = captureItems(event.items)
+                byId.clear()
+                for (item in items) byId[item.id] = item
                 emit(
                     if (event.live) {
                         CaptureSnapshot.Ready(items, event.savedAtMicros)
@@ -429,11 +439,63 @@ internal fun captureSnapshots(events: Flow<CachedSubscriptionEvent>): Flow<Captu
                     },
                 )
             }
-            CachedSubscriptionEvent.Unavailable -> emit(CaptureSnapshot.Unavailable)
+            is CachedSubscriptionEvent.Changes -> {
+                val removed = event.removedIds.filter { byId.remove(it) != null }
+                val changed = mutableListOf<Capture>()
+                for ((id, view) in event.items) {
+                    val capture = CaptureReadView(view, id).capture()
+                    if (byId[id] != capture) {
+                        byId[id] = capture
+                        changed += capture
+                    }
+                }
+                if (changed.isNotEmpty() || removed.isNotEmpty()) {
+                    emit(CaptureSnapshot.Changed(changed, removed, event.savedAtMicros))
+                }
+            }
+            CachedSubscriptionEvent.Unavailable -> {
+                byId.clear()
+                emit(CaptureSnapshot.Unavailable)
+            }
             CachedSubscriptionEvent.Refetching -> emit(CaptureSnapshot.Refetching)
         }
     }
 }.flowOn(Dispatchers.Default)
+
+/** Apply only the changed and removed captures, keeping unchanged instances. */
+internal fun applyCaptureChanges(
+    current: List<Capture>,
+    upserted: List<Capture>,
+    removedIds: List<String>,
+): List<Capture> {
+    if (upserted.isEmpty() && removedIds.isEmpty()) return current
+    val removed = removedIds.toSet()
+    val changedById = HashMap<String, Capture>(upserted.size)
+    for (capture in upserted) changedById[capture.id] = capture
+    var changed = false
+    val seen = HashSet<String>(upserted.size)
+    val out = ArrayList<Capture>(current.size + upserted.size)
+    for (item in current) {
+        if (item.id in removed) {
+            changed = true
+            continue
+        }
+        val replacement = changedById[item.id]
+        if (replacement != null) {
+            seen += item.id
+            if (replacement != item) changed = true
+            out += replacement
+        } else {
+            out += item
+        }
+    }
+    for (item in upserted) {
+        if (item.id in removed || item.id in seen) continue
+        out += item
+        changed = true
+    }
+    return if (changed) out else current
+}
 
 private fun invalidSnapshot(): Nothing = throw HarmionException("invalid_response", "incomplete capture view")
 

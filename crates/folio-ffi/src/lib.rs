@@ -692,6 +692,28 @@ pub struct PageRef {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct PageUpdate {
+    pub id: String,
+    pub title: String,
+    pub updated_at: i64,
+    pub aliases: Vec<String>,
+    pub content_type: String,
+    pub created_at: i64,
+    pub body: String,
+}
+
+fn core_page_ref(page: PageRef) -> core::PageRef {
+    core::PageRef {
+        id: page.id,
+        title: page.title,
+        updated_at: page.updated_at,
+        aliases: page.aliases,
+        content_type: page.content_type,
+        created_at: page.created_at,
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct Related {
     pub page: String,
     pub via: String,
@@ -707,20 +729,32 @@ pub struct LinkGraphHandle {
 impl LinkGraphHandle {
     #[uniffi::constructor]
     pub fn new(pages: Vec<PageRef>, bodies: HashMap<String, String>) -> Arc<Self> {
-        let pages = pages
-            .into_iter()
-            .map(|page| core::PageRef {
-                id: page.id,
-                title: page.title,
-                updated_at: page.updated_at,
-                aliases: page.aliases,
-                content_type: page.content_type,
-                created_at: page.created_at,
-            })
-            .collect();
+        let pages = pages.into_iter().map(core_page_ref).collect();
         let bodies = bodies.into_iter().collect();
         Arc::new(Self {
             graph: core::LinkGraph::new(pages, &bodies),
+        })
+    }
+
+    /// Return a fresh immutable snapshot with only the supplied pages updated
+    /// or removed. The receiver stays unchanged for readers holding it.
+    pub fn apply_delta(&self, upserted: Vec<PageUpdate>, removed: Vec<String>) -> Arc<Self> {
+        let upserted = upserted
+            .into_iter()
+            .map(|update| core::PageUpdate {
+                page: core::PageRef {
+                    id: update.id,
+                    title: update.title,
+                    updated_at: update.updated_at,
+                    aliases: update.aliases,
+                    content_type: update.content_type,
+                    created_at: update.created_at,
+                },
+                body: update.body,
+            })
+            .collect();
+        Arc::new(Self {
+            graph: self.graph.apply_delta(upserted, removed),
         })
     }
 

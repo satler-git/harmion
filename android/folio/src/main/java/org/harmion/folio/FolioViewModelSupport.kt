@@ -224,6 +224,15 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
     writeLog: WriteLog = WriteLog(),
     buildIndex: suspend (List<Page>) -> LinkIndex,
 ): FolioViewModel.State =
+    mergePageSnapshot(pages, live, writeLog) { next, _ -> buildIndex(next) }
+
+/** Retry a merge when the editor or tab changes while its index is being built. */
+internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
+    pages: List<Page>,
+    live: Boolean,
+    writeLog: WriteLog = WriteLog(),
+    buildIndex: suspend (List<Page>, LinkIndex) -> LinkIndex,
+): FolioViewModel.State =
     getAndUpdate { state ->
         if (!live && state.live) return@getAndUpdate state
         val openId = state.open
@@ -309,7 +318,7 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
             if (mergedPages == state.pages) {
                 state.index
             } else {
-                buildIndex(mergedPages)
+                buildIndex(mergedPages, state.index)
             }
         val openPage = state.open?.let(mergedIndex::page)
         val openDeleted = state.open != null && state.editing && openPage == null

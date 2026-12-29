@@ -6,6 +6,7 @@ import org.harmion.sdk.CachedSubscriptionEvent
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -49,6 +50,104 @@ class CaptureSnapshotsTest {
         val ready = result[1] as CaptureSnapshot.Ready
         assertEquals(20L, ready.savedAtMicros)
         assertEquals(listOf("b"), ready.items.map { it.id })
+    }
+
+    @Test
+    fun differentialSnapshotEmitsOnlyChangedAndRemovedCaptures() {
+        val a = view(id = "a", body = "one")
+        val b = view(id = "b", body = "two")
+        val a2 = view(id = "a", body = "one!")
+        val result = mutableListOf<CaptureSnapshot>()
+        runBlocking {
+            captureSnapshots(
+                flowOf(
+                    CachedSubscriptionEvent.Snapshot(mapOf("a" to a, "b" to b), 10L, live = true),
+                    CachedSubscriptionEvent.Changes(
+                        changedIds = listOf("a"),
+                        removedIds = listOf("b"),
+                        items = mapOf("a" to a2),
+                        savedAtMicros = 20L,
+                        live = true,
+                    ),
+                ),
+            ).collect(result::add)
+        }
+        val ready = result[0] as CaptureSnapshot.Ready
+        assertEquals(listOf("a", "b"), ready.items.map { it.id })
+        val changed = result[1] as CaptureSnapshot.Changed
+        assertEquals(20L, changed.savedAtMicros)
+        assertEquals(listOf("a"), changed.upserted.map { it.id })
+        assertEquals("one!", changed.upserted.single().body)
+        assertEquals(listOf("b"), changed.removedIds)
+    }
+
+    @Test
+    fun applyingADifferentialChangeReusesUnchangedCaptureInstances() {
+        val oldA = CaptureReadView(view(id = "a", body = "old"), "a").capture()
+        val oldB = CaptureReadView(view(id = "b", body = "same"), "b").capture()
+        val newA = CaptureReadView(view(id = "a", body = "new"), "a").capture()
+        val newC = CaptureReadView(view(id = "c", body = "added"), "c").capture()
+        val current = listOf(oldA, oldB)
+        val updated = applyCaptureChanges(current, listOf(newA, newC), emptyList())
+        assertEquals(listOf("a", "b", "c"), updated.map { it.id })
+        assertEquals("new", updated[0].body)
+        assertSame(oldB, updated[1])
+        assertSame(current, applyCaptureChanges(current, listOf(oldA), emptyList()))
+        val removed = applyCaptureChanges(current, emptyList(), listOf("a"))
+        assertEquals(listOf("b"), removed.map { it.id })
+        assertSame(oldB, removed.single())
+    }
+
+    @Test
+    fun differentialChangesMatchTheFinalFullSnapshot() {
+        val a = view(id = "a", body = "one")
+        val b = view(id = "b", body = "two")
+        val a2 = view(id = "a", body = "one!")
+        val c = view(id = "c", body = "three")
+        val result = mutableListOf<CaptureSnapshot>()
+        runBlocking {
+            captureSnapshots(
+                flowOf(
+                    CachedSubscriptionEvent.Snapshot(mapOf("a" to a, "b" to b), 10L, live = true),
+                    CachedSubscriptionEvent.Changes(
+                        changedIds = listOf("a"),
+                        removedIds = listOf("b"),
+                        items = mapOf("a" to a2),
+                        savedAtMicros = 20L,
+                        live = true,
+                    ),
+                    CachedSubscriptionEvent.Changes(
+                        changedIds = listOf("c"),
+                        removedIds = emptyList(),
+                        items = mapOf("c" to c),
+                        savedAtMicros = 30L,
+                        live = true,
+                    ),
+                ),
+            ).collect(result::add)
+        }
+        val initial = result[0] as CaptureSnapshot.Ready
+        val first = result[1] as CaptureSnapshot.Changed
+        val second = result[2] as CaptureSnapshot.Changed
+        val incrementally =
+            applyCaptureChanges(
+                applyCaptureChanges(initial.items, first.upserted, first.removedIds),
+                second.upserted,
+                second.removedIds,
+            )
+        val full =
+            mutableListOf<CaptureSnapshot>()
+                .also { out ->
+                    runBlocking {
+                        captureSnapshots(
+                            flowOf(CachedSubscriptionEvent.Snapshot(mapOf("a" to a2, "c" to c), 30L, live = true)),
+                        ).collect(out::add)
+                    }
+                }
+                .single() as CaptureSnapshot.Ready
+        assertEquals(full.items, incrementally)
+        assertEquals(listOf("a", "c"), incrementally.map { it.id })
+        assertEquals(30L, second.savedAtMicros)
     }
 
     @Test
