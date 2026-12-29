@@ -683,6 +683,15 @@ fn card_root(card: &Card, on_click: &CardClick) -> Div {
             let on_click = on_click.clone();
             move |event| on_click(link_gesture(event.modifiers))
         })
+        .on_aux_click({
+            let on_click = on_click.clone();
+            move |event| {
+                if matches!(event.button, Some(PointerButton::Middle)) {
+                    event.stop_propagation();
+                    on_click(LinkGesture::Background);
+                }
+            }
+        })
 }
 
 /// The 2-hop anchor from design §8: no excerpt, no image, the title centered
@@ -707,6 +716,15 @@ fn anchor_card(card: &Card, on_click: &CardClick) -> Div {
         .on_click({
             let on_click = on_click.clone();
             move |event| on_click(link_gesture(event.modifiers))
+        })
+        .on_aux_click({
+            let on_click = on_click.clone();
+            move |event| {
+                if matches!(event.button, Some(PointerButton::Middle)) {
+                    event.stop_propagation();
+                    on_click(LinkGesture::Background);
+                }
+            }
         })
         .child(
             div()
@@ -997,6 +1015,10 @@ mod tests {
     }
 
     fn click_with(ui: &mut Ui, id: NodeId, modifiers: Modifiers) {
+        click_button(ui, id, PointerButton::Primary, modifiers);
+    }
+
+    fn click_button(ui: &mut Ui, id: NodeId, button: PointerButton, modifiers: Modifiers) {
         let point = with_doc(|document| {
             let rect = document.window_rect(id).expect("node laid out");
             PointF::new(
@@ -1007,7 +1029,7 @@ mod tests {
         for pressed in [true, false] {
             ui.handle_event(WindowEvent::PointerButton {
                 position: point,
-                button: PointerButton::Primary,
+                button,
                 pressed,
                 modifiers,
                 time: if pressed { 0 } else { 5 },
@@ -1362,14 +1384,23 @@ mod tests {
         let card_node = card_root("Alpha");
         click_with(&mut ui, card_node, Modifiers::default());
         click_with(&mut ui, card_node, Modifiers::PRIMARY);
+        click_with(&mut ui, card_node, Modifiers::PRIMARY.with_shift());
         click_with(&mut ui, card_node, Modifiers::default().with_shift());
+        click_button(
+            &mut ui,
+            card_node,
+            PointerButton::Middle,
+            Modifiers::default(),
+        );
 
         assert_eq!(
             *opened.borrow(),
             vec![
                 (0, LinkGesture::Current),
                 (0, LinkGesture::Background),
-                (0, LinkGesture::NewWindow),
+                (0, LinkGesture::NewTab),
+                (0, LinkGesture::SendToWindow),
+                (0, LinkGesture::Background),
             ]
         );
     }
@@ -1464,7 +1495,7 @@ mod tests {
             vec![
                 ("top-page".to_owned(), LinkGesture::Current),
                 ("via-page".to_owned(), LinkGesture::Background),
-                ("child-page".to_owned(), LinkGesture::NewWindow),
+                ("child-page".to_owned(), LinkGesture::SendToWindow),
             ]
         );
     }

@@ -1,6 +1,6 @@
 # Folio Desktop の設計
 
-状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-26
+状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-29
 正となる実装: [mockups/folio-desktop](../../../mockups/folio-desktop)（Elyx の設計。実装後は [apps/wiki-gui](../../../apps/wiki-gui)）
 
 この文書は Folio Desktop GUI（`apps/wiki-gui`）の設計である。2026-12-24 に旧シェルを削除し、Folio シェルを既定起動にした。画面の正本は Elyx のモック（[mockups/folio-desktop](../../../mockups/folio-desktop)）とし、この文書は判断と規則を持つ。2026-12-23 以降は実UIスクリーンショット評価のフィードバックをモックより優先し、モック未追随の差分は §12 に記録する。本文テキストの正本をどこに置くかは [text-buffer.md](text-buffer.md) を正とする。
@@ -43,7 +43,8 @@
 ## 3. ウィンドウとタブ
 
 - 単一プロセスで複数ウィンドウを管理する。同じ `ContentId` を複数の面で開ける（[text-buffer.md](text-buffer.md)）。
-- ページを開く操作は3系統。そのままクリック／`Enter` は現在のタブ、`Ctrl`/`Cmd`＋クリックは現在のウィンドウの裏タブ、`Shift`＋クリックは新しいウィンドウ（`LinkGesture::NewWindow` → `open_window`。W-12 で実装済み）。中クリックは X11 のプライマリ選択の貼り付けに任せる（AntiWebUI が中押しで貼り付けるため）。「既に開いている別ウィンドウへタブを積む」操作は持たない。
+- ページを開く操作は共通のクリック規則に従う。通常クリック／`Enter` は現在のタブ、`Ctrl`/`Cmd`＋クリックと**中クリック**（Linux/Wayland の3本指タップ＝`PointerButton::Middle` を含む）は現在のウィンドウの背面の新規タブ、`Ctrl`/`Cmd`＋`Shift`＋クリックは前面の新規タブ、`Shift`＋クリックは別ウィンドウへ送る（スマート別ウィンドウ送信）。別ウィンドウ送信は MRU 順で直前にフォーカスしていた現在以外のウィンドウ（履歴が無ければ他の開いているウィンドウ）に背面タブを追加し、他に開いているウィンドウが1枚も無いときだけ新規ウィンドウを作成する。ウィンドウのフォーカス履歴は MRU として追跡し、閉じたウィンドウは履歴から除く。本文内リンク・バックリンク・2-hop・ホーム一覧のクリックは同じ規則を使う。
+- タブ切り替え: `Ctrl+Tab`／`Ctrl+PageDown` は次のタブ、`Ctrl+Shift+Tab`／`Ctrl+PageUp` は前のタブ。`Ctrl+Shift+PageUp`／`Ctrl+Shift+PageDown` はアクティブタブを左／右へ1つ移動し、先頭／末尾では動かさない。
 - ウィンドウ操作: `Ctrl+Shift+N` で新しいウィンドウを開き、`Ctrl+Alt+N` で現在のアクティブタブを新しいウィンドウへ切り出す。新しいウィンドウは一時ホームから始まる。切り出しはタブを閉じた履歴に積まず、元ウィンドウにタブが残らないときは移動後に空の元ウィンドウを閉じる（保存に失敗したタブは切り出さない）。`Ctrl+N`（新規ページ）・`Ctrl+Shift+O`（見出しジャンプ）とは衝突しない。
 - タブが1枚のときは**タブバー・戻る/進む・`+` を描かない**。上端 42px（うち上に 2px の余白）は予約し、レイアウトシフトを起こさない。上端の予約領域にポインタが乗ったときだけ戻る/進むを出し、外れてから 0.5 秒は残す。
 - タブバーは高さ 42px（上 2px 余白）。タブは高さ 36px・最小 100px・最大 180px、タイトルは 13px SemiBold。閉じる `×` はアクティブなタブでは常時、非アクティブではホバー時のみ出す。タブ内部は左右両端揃え（`justify-between`）にし、タイトルは左12px、閉じるボタン（28px、縮小しない）は右10pxに固定する。短いタイトルで最小幅100pxになっても右側に空白が偏らない。戻る/進む/`+` は 36×36px のアイコンボタン。`+` はタブ列の直後に置く。
@@ -55,7 +56,7 @@
 
 - **状態の分離**: プロセス共有の `FolioCore`（`Rc`）が source・snapshot・summaries・status・titles・buffers・embed_revs・frecency・today/clock・interpreter_reruns・prefetch_pass・closed_tabs・全ウィンドウの tabs/active レジストリ・releasing を持つ。ウィンドウごとの `FolioState` は tabs/active、chooser/palette/calendar/info/delete/lightbox、home_sort、focus/last_editor_focus/pending_fragment、root/status_dot/add_button、エラー signal、pending_windows を持ち、`Rc<FolioCore>` を `Deref` して既存の参照を維持する。`FolioState::new_window_state(core)` が独立ウィンドウを作る。詳細は [text-buffer.md](text-buffer.md) §2・§8。
 - **本文バッファとビュー**: `DocumentBuffer` は本文の `text` Signal・rev/dirty/save/conflict・links/outline/info・embed 解決キャッシュ・embed_views だけを持つ。本文エディタのハンドルは `BufferView { editor, host, cells }` として view_id（タブごと）で `views` に保持し、最初のビューを primary として既存の `buffer.host/editor/cells` に残す。2つ目以降のウィンドウは別ハンドルを使い、埋め込み出現のパスは `{owner}@{view_id}/...` になる。fold はタブ固有の Signal、埋め込みの折りたたみは widget ローカル。`redecorate_all` / `in_preedit` / `clear_history` は全ビューを走査する。
-- **複数ウィンドウ**: `Shift`＋クリック（`LinkGesture::NewWindow`）は新しいウィンドウを開く。新ウィンドウは独立したタブ・履歴・モーダル・フォーカスを持ち、`DocumentBuffer` は共有する。未解決リンクは新ウィンドウで作成し、同名候補は chooser の gesture と heading fragment を維持する。`open_with_gesture_fragment` が Current と NewWindow の両方で `#fragment` を適用し、新ウィンドウでは `pending_fragment` に設定してレイアウト／エディタのマウント後に見出しへジャンプする（同名候補を選んだ後も適用する）。
+- **複数ウィンドウ**: `LinkGesture` は `Current`（現在のタブ）、`Background`（背面タブ）、`BackgroundNew`（パレットの連続オープン用の背面新規タブ）、`NewTab`（前面の新規タブ）、`NewWindow`（前面の新規ウィンドウ）、`SendToWindow`（MRU の別ウィンドウへ背面タブ送信、無ければ新規ウィンドウ）を持つ。新ウィンドウは独立したタブ・履歴・モーダル・フォーカスを持ち、`DocumentBuffer` は共有する。未解決リンクは新ウィンドウで作成し、同名候補は chooser の gesture と heading fragment を維持する。`open_with_gesture_fragment` が各 gesture で `#fragment` を保持し、新ウィンドウでは `pending_fragment`、背面タブでは core の `(window_id, view_id)` キーの保留 fragment に設定してレイアウト／エディタのマウント後に見出しへジャンプする（同名候補を選んだ後も適用する）。フォーカス履歴は `FolioCore` の MRU リストで、各ウィンドウの `window_active()` が真になったときに更新し、閉じたウィンドウは登録解除時に除く。
 - **閉じたタブ履歴**: `ClosedTab { id, title, kind, window_id }` を core 共有の `closed_tabs` に持ち、`SessionFile.closed_tabs` に上限50件で永続化する。`SessionWindow` は安定した `id: u64` を持ち、`SessionClosedTab` / `ClosedTab` の `window_id: Option<u64>` とともに永続化する。`Ctrl+Shift+T` は元のウィンドウがまだ開いていればそのウィンドウのタブとして復元してフォーカスし（別ウィンドウならそのウィンドウの tabs/active signal を更新）、元のウィンドウが存在しなければ同じ `window_id` で新しいウィンドウを作って復元する。古いキャッシュの `window_id` なしエントリは現在のウィンドウに戻す。
 - **起動時復元**: `SessionFile` に `windows: Vec<SessionWindow>` を追加し、旧 `tabs`/`active` も後方互換で読む。最初のウィンドウは同期復元し、残りは layout 内で `open_window` して復元する。`closed_tabs` も復元する。snapshot モードは従来どおりセッションを無視する。最後のウィンドウを閉じるときは、そのウィンドウのタブを `SessionFile` のフォールバックとして保存する。旧シェルは 2026-12-24 に削除した。`SessionFile` の旧 `tabs`/`active` は後方互換で読む。
 - **ウィンドウの close**: `on_close_request` → `close_window`。ウィンドウは閉じる順序を問わず独立して閉じられ、最後のウィンドウを閉じるとアプリが終了する。非最後のウィンドウは自分のタブと到達可能な埋め込みだけを flush し、他ウィンドウの保存失敗で閉じられない。最後のウィンドウは全 buffer を flush する。閉じたウィンドウのタブは `closed_tabs` に記録し、その view のハンドルを破棄して core から登録解除し、到達不能なバッファを解放してセッションを保存する。任意のウィンドウを閉じられるよう `anti-webui-app` 0.1.0 を `third_party/anti-webui-app` に vendoring し、workspace の `[patch."https://github.com/bea4dev/AntiWebUI"]` で差し替えた。変更は runner のウィンドウ終了処理のみで、最初のウィンドウの終了で全ウィンドウを閉じる特別扱いを削除し、最後のウィンドウが閉じたときにスレッドを終える（`Command::Close` も通常のウィンドウとして閉じる）。
@@ -94,9 +95,9 @@
 
 残制限（2026-12-23）:
 
-- インスペクタの `user.*` 編集は §4.2 の設計で、第3弾で実装する（2026-12-26 時点は read-only）。
+- インスペクタの `user.*` 編集は §4.2 の設計に従って実装済み（2026-12-29 時点は編集可）。
 - パレット/カレンダーのスクリムは全画面（モックは top 42px から）。モーダル中に背面の top bar を操作させないための例外。
-- 未作成リンクは破線下線（2026-12-26 時点の実装は 1px・3px on / 6px off）。ピッチ・太さ・色の候補は [screens/link-details.elyx](../../../mockups/folio-desktop/screens/link-details.elyx) で比較中（§5.7・§12）。
+- 未作成リンクは破線下線（実装は vendored `anti-webui-core` の `LineLook::dashed` で、論理 2px on / 3px off・文字色の 65%・太さは通常の下線の半分で最低 1px）。旧候補の比較は [screens/link-details.elyx](../../../mockups/folio-desktop/screens/link-details.elyx) に残る（§5.7・§12）。
 - 埋め込みフォーカス時の `Ctrl+E` キーヒントは、キー処理を配線しないヒントは誤誘導になるため表示しない。
 - 2-hop の子の行間で同じページが重複し得る（P2、未修正）。
 
@@ -140,7 +141,7 @@
 
 ### 4.2 インスペクタのプロパティ編集（`Ctrl+I`）
 
-正本のモックは [screens/inspector.elyx](../../../mockups/folio-desktop/screens/inspector.elyx)。2026-12-26 時点の実装は read-only で、第3弾でこの節の編集 UI を入れる。
+正本のモックは [screens/inspector.elyx](../../../mockups/folio-desktop/screens/inspector.elyx)。2026-12-29 時点の実装はこの節の編集 UI を備える（編集可）。
 
 - パネルは幅 520px、`elevated`、角丸 12px、上端から 180px、padding 20px、縦の間隔 20px。ヘッダはタイトル（24px SemiBold）と 28px の閉じるボタン。フッターとタイトル以外のメタ情報の構成は §4 の現行どおり。
 - 本文は `user.*` だけを「プロパティ」として出す（`wiki.*` と他アプリの属性は出さない）。キーは内部の名前空間 `user.` を外し、Monaspace Argon 12.5px `text-muted` で 112px の列に置く。値は sans 13px `text`。行は高さ 32px・行間 2px で、未編集の行は箱も背景も持たない（ホバー時のみ `surface-hover` の角丸 6px の面を出してよい）。値の列をクリックする（または行にフォーカスして `Enter`）と、その値だけがインラインの入力欄になる。
@@ -152,7 +153,7 @@
 
 ### 4.3 設定画面（`Ctrl+K` → 設定）
 
-正本のモックは [screens/settings.elyx](../../../mockups/folio-desktop/screens/settings.elyx)。2026-12-26 時点の実装は「設定」ページを開く暫定で、第3弾でこの画面に置き換える。
+正本のモックは [screens/settings.elyx](../../../mockups/folio-desktop/screens/settings.elyx)。2026-12-29 時点の実装はこの節の設定モーダルを開く。
 
 - `Ctrl+K` の「設定」コマンドから開くモーダル。中央寄せの幅 640px、上端 180px、`elevated`、角丸 12px、影は既存ポップアップと同じ、padding 20px、縦の間隔 20px。背景は `bg` のスクリムで沈める。`Esc`・スクリム・右上の 28px の × で閉じ、フォーカスを元の面へ戻す。保存ボタンを持たず、変更はその場で保存する。
 - 節は「テンプレート」と「ホーム」。節ラベルは 13px `text-muted`、項目名は 13px `text`、行は高さ 36px で、値を右側のコントロールに置く。説明文や補足は置かない。
@@ -162,6 +163,46 @@
 - ホーム右上の3つの並び替えボタンは、そのウィンドウで開いている間の切り替えだけを行い、既定の並び順を書き換えない。ホームを開くたびに `user.home-sort` から既定を読む。
 - 保存先は kind に `folio-settings` を持つ Content 1件（旧「設定」ページも読む）。無いときは最初の変更時に本文空の Content を作る。属性は `user.daily-template`（既存）、`user.new-page-template`、`user.home-sort`。`folio-settings` はパレットの候補とリンク補完の候補・作成から除く。
 - デイリーの生成は従来どおり `folio-settings` の `user.daily-template` が指すテンプレートを `{変数|フィルタ}` で展開する（[daily-note.md](daily-note.md) §5）。新規ページの既定テンプレートも同じ変数・フィルタで展開し、`{title}` には新しいページのタイトルを使い、テンプレート先頭の `user.*` frontmatter を新しいページの属性へコピーする（FR-58）。テンプレートが未設定・参照先なし・展開できないときは本文空で作る。`Ctrl+N`、未作成リンクからの作成、パレットの作成行、リンク補完の作成行のすべてに同じ規則を適用する。
+
+### 4.4 ショートカット一覧（`Ctrl+?`）
+
+- `Ctrl+?`（`Ctrl+Shift+/` と配列差で `?` を送るキーを含む）またはコマンドパレットの「ショートカット一覧」で、内蔵のショートカット一覧モーダルを開閉する。`Esc` でも閉じる。キーのリピート（`repeat=true`）ではトグルしない。
+- 設定／情報モーダルと同じ静かな2列カードで、パレット・タブ・ウィンドウ・ページ／履歴・エディタ・リンククリックをカテゴリ別に一覧する。モーダル表示中は背後のショートカット・印字・タブ操作をすべて遮断し、閉じるとフォーカスを元の面へ戻す。
+- 修飾子の正本: ショートカットは `primary()`（Linux/Windows は `Ctrl`、macOS は `Cmd`）で判定し、物理 `Ctrl` と混在させない。AltGr などの誤発火を避けるため、各分岐で不要な `Alt`／`Shift` を明示的に除外する。IME preedit 中はショートカットと `Esc`／`Enter` のモーダル操作を抑止する。
+- ショートカット正本表:
+
+| 面 | キー | 動作 |
+| --- | --- | --- |
+| パレット | `Ctrl+K` / `Ctrl+Shift+O` | パレット／見出しジャンプを開閉（表示中の同じキーで閉じる） |
+| パレット | `Enter` | 現在のタブで開いて閉じる |
+| パレット | `Shift+Enter` | 背面の新規タブで開き、パレット・クエリ・選択位置・フォーカスを維持（下部に短い通知） |
+| パレット | `Ctrl+Shift+Enter` | 前面の新規タブで開いて閉じる |
+| パレット | `Ctrl+Alt+Enter` | MRU の別ウィンドウへ背面タブで送る（無ければ新規ウィンドウ）。既存窓がある間はパレット維持・フォーカス移動なし |
+| パレット | `Alt+Enter` | 別ウィンドウで開いて閉じる |
+| パレット | `Ctrl+Enter` | クエリで新規ページを作って閉じる |
+| パレット | `Ctrl+D` / `Ctrl+T` | 今日のデイリー／ホームを開く |
+| パレット | `Ctrl+N` / `Ctrl+P` / `↑` / `↓` | 選択行の移動 |
+| パレット | `Ctrl+Shift+N` / `Ctrl+Alt+N` | 新規ウィンドウ／アクティブタブ切り出し（表示中のヒントと一致し、実行時にパレットを閉じる） |
+| パレット | `Esc` | 閉じる |
+| タブ | `Ctrl+Tab` / `Ctrl+PageDown` | 次のタブ |
+| タブ | `Ctrl+Shift+Tab` / `Ctrl+PageUp` | 前のタブ |
+| タブ | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | アクティブタブを左／右へ1つ移動（端では何もしない） |
+| タブ | `Ctrl+W` / `Ctrl+Shift+T` / `Ctrl+T` | タブを閉じる／閉じたタブを戻す／新しいホームタブ |
+| タブ | `Ctrl+1`…`Ctrl+9` | 番号付きタブへ切り替え（9は末尾） |
+| ウィンドウ | `Ctrl+Shift+N` / `Ctrl+Alt+N` | 新しいウィンドウ／アクティブタブを別ウィンドウへ切り出す |
+| ページ／履歴 | `Ctrl+N` / `Ctrl+D` / `Ctrl+S` / `Ctrl+R` | 新規ページ／今日のデイリー／保存／再読み込み |
+| ページ／履歴 | `Alt+Left` / `Alt+Right` | 戻る／進む（マウスサイドボタンも同じ） |
+| エディタ | `Ctrl+F` / `Ctrl+H` | 検索／置換バー |
+| エディタ | `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | 元に戻す／やり直す |
+| エディタ | `Ctrl+I` / `Ctrl+,` / `Ctrl+?` | ページ情報／設定／ショートカット一覧を開閉 |
+| エディタ | `Ctrl+V` | 画像の貼り付け（クリップボードに画像があるとき） |
+| エディタ | `Ctrl+Enter` | キャレット行のタスク切替 |
+| リンク | クリック | 現在のタブで開く |
+| リンク | `Ctrl+クリック` / 中クリック（3本指タップ） | 背面の新規タブで開く |
+| リンク | `Ctrl+Shift+クリック` | 前面の新規タブで開く |
+| リンク | `Shift+クリック` | スマート別ウィンドウ送信（MRU 優先、無ければ新規ウィンドウ） |
+
+モーダル衛生: `Ctrl+K`／`Ctrl+Shift+O`／`Ctrl+I`／`Ctrl+,`／`Ctrl+?` のトグルは `!repeat` ガードと `prevent_default` を備え、パレット・情報・設定・ショートカット一覧・カレンダー・chooser・削除確認は表示中に背後のキーを通さない。パレット表示中にフォーカスが入力欄の外へ落ちても、印字キーは `prevent_default` で背後のエディタへ漏らさない。情報モーダルの入力欄では `Tab` をモーダル内に留める。`focus_active_editor` は復帰先を見つけられないとき（アクティブタブなし・ロードエラー・ホスト未マウント）に `root.focus()` を予約し、フォーカスを失わない。
 
 ## 5. 読み書きの体験
 
@@ -179,7 +220,7 @@
 - IME preedit 中は `decorate_rows` が直前の Row 列キャッシュを返し、再解析・再装飾しない。preedit 終了後に再解析する。フォーカス中の Edit/Editor の preedit を共通判定し、表セル・タイトル・パレットの変換中もシェルショートカットと Escape の戻りを抑止する。
 - preedit 中の外部更新・reload は `pending_workspace` に保留し、50ms の settle タイマーで終了を待って install する。最大約50ms遅延する。install 時は dirty／`save_generation` を確認し、保留中の編集があれば破棄して上書きしない。`on_buffer_change` で `pending_workspace` を無効化する。
 - 外部更新・競合リロードのクリーン install は `EditorData::clear_history` を直接呼んで Undo 履歴をクリアする。`Ctrl+R` の `refresh_summaries` は rev が異なる clean・非 preedit・非 conflict の開きタブ本文を workspace から install する（dirty は保持し、rev 一致時は余分な RPC を呼ばない）。`flush_all` は全 buffers を対象にし、pin された dirty／競合も保存して失敗で close を prevent する（clean な conflicted は従来どおり閉じられる）。`save_active` / `close_tab` / `flush_all` は未確定の `title_draft` を commit してから flush する。
-- 表は角丸 10px でクリップし、外枠 1px `hairline`、列（セル）間の縦罫線 1px `hairline` を引く。ヘッダ行のみ `surface-raised` の面＋SemiBold、本文行は面を持たない（背景色なし）。セルは 13px `text-muted`（フォーカス中は `text`）。解決済みリンクは `accent`・下線なし、未作成リンクは `missing` 色＋破線下線（実装は 1px・3px on / 6px off）。下線のピッチ・太さ・色は §5.7 と [screens/link-details.elyx](../../../mockups/folio-desktop/screens/link-details.elyx) で比較する。本文タイポグラフィは §4 の実装メモのとおり。
+- 表は角丸 10px でクリップし、外枠 1px `hairline`、列（セル）間の縦罫線 1px `hairline` を引く。ヘッダ行のみ `surface-raised` の面＋SemiBold、本文行は面を持たない（背景色なし）。セルは 13px `text-muted`（フォーカス中は `text`）。解決済みリンクは `accent`・下線なし、未作成リンクは `missing` 色＋破線下線（実装は vendored `anti-webui-core` の `LineLook::dashed` で、論理 2px on / 3px off・文字色の 65%・太さは通常の下線の半分で最低 1px）。旧候補の比較は §5.7 と [screens/link-details.elyx](../../../mockups/folio-desktop/screens/link-details.elyx) に残る。本文タイポグラフィは §4 の実装メモのとおり。
 - コードのハイライトは `syntax.rs` の独立した `SyntaxPalette` と直接 `tree-sitter` を使う単一パイプラインで行う（`anti-webui` の `code` フィーチャーには依存しない）。組み込み16言語（rust / c / cpp / python / javascript / typescript / tsx / json / toml / yaml / markdown / html / css / bash / go / nix）と `tree-sitter-ledger` による ledger / hledger に対応し、コードフェンスはブロック全体をパースする（複数行コメント・複数行文字列も正しく着色する）。文法・クエリは専用ワーカースレッドでオフスレッドコンパイルし、初回はプレーン表示から ready 後に再着色する。結果は単一の `(言語, 本文ハッシュ)` キャッシュ（上限512件）に保持し、capture 名は `SyntaxPalette` のトークンへ直接マップする（`CodeTheme` 変換層は持たない）。背景は `code-bg`。`fn` を `text-muted` にする旧モック規則は廃止し、キーワード・型・関数・文字列・数値・定数・コメント・変数・プロパティ・演算子/句読点・属性/マクロ等を色で区別する。プレビューは行範囲を `dyn_view` で描き、文法の ready に追従する。編集中のコードフェンスも `LineLook` で同じ色を使う。コードブロックのコピーアイコンは常時表示する。
 - タスクのチェックボックスは本文との間隔を 10px にした。入れ子リストのインデントはレベルごとに固定 33px とし、プロポーショナル本文フォントでも揃える。インデントガイドの x は親マーカーの5pxドット中心に合わせる（`anchor = indent_bytes - 1` を2バイト=1レベルとして `depth = anchor / 2`、`x = depth * 33 + 9`）。実線・破線の両ガイドを同じ列に載せ、行高全体をカバーして隣接行で連続させる（旧「スペース幅×インデントバイト列」の方式は廃止）。
 - 箇条書きガター・折りたたみ・タスクリスト・インデントガイドは、Android の規則を `crates/wiki-core/src/list_controls.rs` に移して Desktop と共有する（[記録](../../records/2026-12-22-folio-desktop-list-controls.md)）。非アクティブ行は箇条書きを 18px 枠内 5px ドット、タスクを 16px チェックボックス（完了は `accent` 面＋チェック＋本文取り消し線）で描き、カーソル行はソース記号を淡色のまま残す。チェックボックス／左ガターのシェブロンはクリックで編集・fold（1回の undo、キャレット保持）、`Ctrl+Enter` はキャレット行のタスク切替。隠れた行は高さ0に畳み、折りたたみ行末に控えめな「 …」を非編集ウィジェットで出す。`↑`/`↓` は隠れ行をスキップし、キャレットが隠れ行へ入ると展開する。ガイドは実線 2px・破線 3px on/6px off、本文行高 15px×1.75 から導出して隣接行で連続させる。fold 位置は編集でずれたとき `TextEdit(start/old_end/new_end)` で写像してから `retain_folds` する（折りたたみ行より上の編集に追従）。fold はタブごとの ViewState（`FolioTab` の Signal、Undo 対象外・永続化なし・タブ遷移でリセット）。Code/Table/Embed 内の行にはガター・ガイドを出さず、そのブロックを跨ぐ fold を拒否する。残制限: 折り返し行は最初の視覚行のみ、PageUp/PageDown は隠れ行をスキップしない、Code/Table/Embed を子に含む項目は fold 不可、埋め込み内エディタは fold なし、ガイド x は2バイト=1レベルの近似（タブ/スペース混在でずれ得る）、ヒットエリアはチェック 16px / シェブロン 18×22px、省略記号は非編集ウィジェット。
@@ -323,18 +364,20 @@
 - 空入力のときは **Frecency 順**（頻度×直近、現在のページに依存しない）。末尾に**日付タイトルのデイリー行**（例 `2026-12-21`）と `Ctrl+D` を置く。
 - 作成の行（`『X』を作る`、`Ctrl+Enter`）は、**入力語と完全一致するページが無いときだけ**出す。設定・ホーム・Neovim・コピーのコマンド行に一致した検索でも、完全一致ページが無ければコマンド行と作成行を併せて出す（2026-12-24 に変更）。
 - ページの新規作成は未作成リンクのクリック／未作成リンクカード／パレットの作成行／`Ctrl+N` のすべてで共通化し、本文空で始める（`# <title>` を自動挿入しない）。
-- **設定は常時表示しない**。「設定」と検索したときだけコマンドとして現れる。選ぶと §4.3 の設定画面を開く（2026-12-26 時点の実装は「設定」ページを開く／作る暫定）。
+- **設定は常時表示しない**。「設定」と検索したときだけコマンドとして現れる。選ぶと §4.3 の設定画面を開く。
 - **ホームも常時表示しない**。空入力では出さず、`ホーム` または `home`（大小文字区別なし）と検索したときだけ、`Ctrl+T` のショートカットヒント付きコマンド行として現れる。選ぶと一時ホーム（カードグリッド一覧）を開く。設定と同じく、同じ語の完全一致ページがあってもコマンド行を出し、完全一致ページが無ければ作成行も併せて出す。
 - **外部エディタも常時表示しない**。空入力では出さず、`neovim` / `nvim` / `neovide` / `ネオビム` / `ネオヴィム`（大小文字区別なし）と検索したときだけ、ホームタブ以外のアクティブページがある場合に「Neovim で開く」コマンド行を出す。設定・ホームと同じく、同じ語の完全一致ページがあってもコマンド行を出し、完全一致ページが無ければ作成行も併せて出す。選ぶとアクティブページを保存（flush）してから `ContentId` を外部 Neovim で開き、成功時にパレットを閉じる。保存・起動に失敗したらパレット内に短いエラーを出して閉じない（D-51 の任意の副経路。常時ポーリングや双方向フォーカス同期はしない）。
 - **ページのコピーも常時表示しない**。ホームタブ以外のアクティブページがあるとき、`コピー` / `copy` / `展開` / `expand` / `plain` / `markdown` / `md` / `raw` / `そのまま` / `そのままコピー` / `展開して` / `展開してコピー` / `expanded` / `ソース` / `source`（大小文字区別なし）の完全一致検索で「そのままコピー」「展開してコピー」の2行を出す。完全一致ページが無ければ作成行も併せて出す。選ぶとパレットを閉じる。「そのままコピー」は現在のバッファの Markdown ソースをそのままクリップボードへ入れる（未保存の編集を含む）。「展開してコピー」はサーバの `wiki/transclude`（深さ3）で取り込みと snippet フェンスを展開し、失敗時は未解決・循環の安全なコメントを残し、`[[id:...|表示名]]` を表示名、`[[id:...]]` を現在のタイトル、`[[タイトル|表示名]]` を表示名に直したテキストをコピーする。展開 RPC に失敗したらパレットを閉じず「展開できません」を出す。
 - 見出しジャンプ: `#` を入力する（または `Ctrl+Shift+O`）と現在のページの見出しが候補に出て、選ぶとその見出しへ移動する。**常設の目次を置かない代わり**の移動手段である。
+- **連続オープン（案B）**: ページ・作成・デイリー・見出しの行は、`Enter` で現在のタブで開いて閉じる。`Shift+Enter` は背面の新規タブで開き、**パレットを開いたまま**クエリ・選択位置・フォーカスを維持する（選んだ見出しはそのタブがアクティブになったときにスクロールする）。`Ctrl+Shift+Enter` は前面の新規タブで開いて閉じる。`Ctrl+Alt+Enter` は MRU で直前にフォーカスしていた別ウィンドウ（無ければ他の開いているウィンドウ）へ背面タブとして送り、既存ウィンドウがあればフォーカスもパレットも動かさない。他にウィンドウが無ければ新規ウィンドウを作る。`Alt+Enter` は別ウィンドウで開いて閉じる。`Ctrl+Enter` はクエリで新規ページを作って閉じる。パレットを維持したときは下部の通知／ヒント領域に「新しいタブで開きました」などの短い確認を出し、過剰なトーストは追加しない。コマンド行は通常どおり実行して閉じる。
+- **ショートカット一覧**: `ショートカット` / `ショートカット一覧` / `shortcut` / `shortcuts` などの完全一致検索で「ショートカット一覧」`Ctrl+?` のコマンド行を出し、選ぶと §4.4 を開く。
 - 検索結果の専用画面は作らない。このパネル内で完結させる。
 
 実装メモ（2026-12-22）:
 
 - 空入力の Frecency は上位20件までに制限する。今日のページがその一覧に含まれるときは、重複を避けるため末尾のデイリー行を出さない（[記録](../../records/2026-12-22-folio-desktop-home-links-palette.md)）。
-- デイリー行と `Ctrl+D` / カレンダーが作るページは、`wiki.period=daily` / `wiki.date` / 使用時は `wiki.template` を属性に書き、`folio-settings`（旧「設定」ページ）の `user.daily-template` が指すテンプレート Content の本文を `{変数|フィルタ}` で展開して保存する（[daily-note.md](daily-note.md) §5）。テンプレートが無い・読めない・構文エラー・空結果のときは `# YYYY-MM-DD\n\n` を安全な既定本文として作る。既存デイリーは `wiki.period` / `wiki.date` を第一優先で探し、属性の無い旧 ISO タイトルのページも後方互換で再利用する。設定画面は §4.3 で設計し、第3弾で実装する。2026-12-26 時点の実装は「設定」ページを開く暫定のまま。
-- 「設定」コマンドは、タイトル「設定」のページを開く／作る暫定（Desktop に設定画面が無いため）。第3弾で §4.3 の設定画面へ置き換える。
+- デイリー行と `Ctrl+D` / カレンダーが作るページは、`wiki.period=daily` / `wiki.date` / 使用時は `wiki.template` を属性に書き、`folio-settings`（旧「設定」ページ）の `user.daily-template` が指すテンプレート Content の本文を `{変数|フィルタ}` で展開して保存する（[daily-note.md](daily-note.md) §5）。テンプレートが無い・読めない・構文エラー・空結果のときは `# YYYY-MM-DD\n\n` を安全な既定本文として作る。既存デイリーは `wiki.period` / `wiki.date` を第一優先で探し、属性の無い旧 ISO タイトルのページも後方互換で再利用する。設定画面は §4.3 のモーダルを使う。
+- 「設定」コマンドは §4.3 の設定画面を開く。
 - 「ホーム」コマンドは `Ctrl+T` と同じ一時ホームを開く。検索語が `ホーム` / `home` のときだけコマンド行（アイコン `HOUSE`、ヒント `Ctrl+T`）を出し、検索結果・作成行は設定と同じ規則で扱う。パレット内で `Ctrl+T` を押してもホームを開く。
 - コマンド行があっても作成行を抑制しない（2026-12-24 に変更）。設定・ホーム・Neovim・コピーのいずれも、完全一致ページが無ければコマンド行と作成行を並べ、完全一致ページがあるときだけ作成行を出さない。
 - コピーは `Ctrl+K` の検索時のみ、ホームタブ以外のアクティブページがあるときだけ出す。`コピー` / `copy` / `展開` / `expand` / `plain` / `markdown` などの完全一致で2行（「そのままコピー」「展開してコピー」）を同時に出す。`そのままコピー` は `DocumentBuffer.text` をそのままクリップボードへ入れ、保存も flush もしない（未保存の編集を含む）。`展開してコピー` は `WikiSource::provider_call("wiki/transclude", id, "depth: 3")` の `display` を使い、`harmion_wiki_core::parse_links` で非埋め込みの wiki リンクを表示名へ書き換える。`[[id:<hex>|表示名]]` は表示名、ラベルなしの `[[id:<hex>]]` は現在のタイトル（summaries と開いている buffer の保存済みタイトル）、`[[タイトル|表示名]]` は表示名、`[[タイトル]]` はタイトルにする。ラベルなしでタイトルが見つからない ID は書き換えず残す。展開はサーバの保存済み本文を対象とし、未保存の下書きは含まない（raw コピーとの違い）。RPC 失敗時は「展開できません」を出し、パレットを閉じない。
@@ -526,7 +569,7 @@ Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフ�
 - パレット: 反映済み（入力欄と候補の間の 1px `hairline-strong`、選択行は枠線なしで `surface-hover`、見出しジャンプの左 `#` アイコン・`H1`/`H2`/`H3` ラベル・28px の入れ子インデント、検索時のみの「ホーム」コマンド状態 `paletteHome`）。
 - カレンダー: 案Dとして実装し `calendar.elyx` を更新済み（下記）。
 - ダイアログ/ライトボックス: 同名リンク選択はアクセント枠を外し、選択=`surface-hover`・hover=`surface-raised`・非選択=`surface` の3例にした。削除確認キャンセルは `surface` 面にした。ライトボックスの閉じるボタン位置とスクリム濃度は `attachments.elyx` では未反映のまま残す。
-- インスペクタ: `user.*` は read-only の素の行（箱なし）、フッターはテキストのみの `更新 YYYY-MM-DD HH:MM` / `作成 YYYY-MM-DD HH:MM`。パネル padding は 20px。
+- インスペクタ: 2026-12-24 時点は `user.*` を read-only の素の行（箱なし）で出していたが、2026-12-29 時点は §4.2 の編集 UI を備える（編集可）。フッターはテキストのみの `更新 YYYY-MM-DD HH:MM` / `作成 YYYY-MM-DD HH:MM`。パネル padding は 20px。
 - 確認: フォントは IBM Plex Sans JP Regular/SemiBold と Monaspace Argon Regular が同梱実ファイルから解決し、フォールバック・合成 bold なし。埋め込みの折りたたみにアニメーションは無い。長文カードのフェードはオーバーフロー時のみ・下端 26px。C の叩き台のうち未解決の non-Interpreter は Option C、pending 添付は Option B を採用し反映済み。ネスト埋め込みは Variant 1 改を実装し正本 `embed.elyx` へ反映、旧下書き `drafts/nested-embed-variant1-revised.elyx` は削除した。
 
 ### 2026-12-24 実UIフィードバック第3弾（Lucide移行・カレンダー復帰・pending/未解決の確定）
@@ -576,7 +619,7 @@ Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフ�
 
 - `Ctrl+F` の実装（2026-12-26、コミット d3ff742）は右上 460px のバーで、入力欄に枠とプレースホルダが無く、置換欄の視認性が課題だった。再配置と視認性改善の設計を [components/find.elyx](../../../mockups/folio-desktop/components/find.elyx) と [screens/find.elyx](../../../mockups/folio-desktop/screens/find.elyx) に起こした（§5.7）。バーは左下のデイリーの右上に置き、上下両方の入力欄に `bg` 面・1px 枠・フォーカスリング・プレースホルダを与える。同日に実装した（下記）。
 - 追記（同日）: 実機確認で「どれが押せるボタンか分かりづらい」との指摘を受け、件数を検索入力欄の右端内側へ移して操作ボタン群と分離した。前へ／次へと `Aa`・`.*` をそれぞれ1組のセグメントボタンにし、前へ／次へと下段の 1件置換・一括置換へ `surface-hover` の面＋1px `control-border` 枠を与えた。`Aa` または `.*` の ON は `accent-quiet` 面＋`accent` 枠・文字、0 件時の移動・置換は `opacity: 0.45`。`Aa` ON の状態 `findBarCaseOn` を追加し、状態は6つになった。
-- 未作成リンクの下線: 実装は 1px・3px on / 6px off。`screens/link-details.elyx` に現状 `missingCurrent` と候補 `missingPitch`（2/3・`missing`）、`missingQuiet`（2/3・`text-faint`）、`missingDense`（2/2・`text-faint`）を比較表示した。太さは 1px のまま（現行レンダラの最小）で、推奨は候補Aの 2px on / 3px off・`missing`。採用案の確定後に正本の `selection.elyx` へ反映する。現時点の `selection.elyx` は現状の 3/6 に合わせてある。
+- 未作成リンクの下線: 実装は vendored `anti-webui-core` の `LineLook::dashed` で、論理 2px on / 3px off・文字色の 65%・太さは通常の下線の半分で最低 1px。`screens/link-details.elyx` には旧 `missingCurrent` と候補 `missingPitch`（2/3・`missing`）、`missingQuiet`（2/3・`text-faint`）、`missingDense`（2/2・`text-faint`）の比較が残る。採用したのは候補A（2/3・`missing`）の方向。
 - 2-hop アンカー: 実装は左端の縦線を持たないが面が `surface` で通常カードと同じ。左端の縦線を付けず `accent-quiet` の面だけで区別する案を `screens/link-details.elyx` の `hopRowRestored` と `screens/links.elyx` に反映した（§8）。
 - モック作成時点の検証: `elyx diagnostics`（0 errors / 0 warnings）、`elyx render` で PNG を生成、`perl scripts/check-doc-links.pl`（broken 0）。この時点では Rust コードは変更していない。
 
@@ -617,3 +660,10 @@ Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフ�
 - ホーム/抜粋: 更新順は `Summary.updated_at` をサーバが返し、GUI が保存・作成時に更新して再整列する。`model::excerpt()` は複数行を160文字まで連結する。未作成カードの「未作成」ラベルを削除し、ホームのツールチップを `whitespace_nowrap` にした。
 - 作成経路: 未作成リンク・リンクカード・パレット・設定ページは本文空で作る（デイリーのテンプレート/既定本文はテンプレート機能として維持）。
 - `Ctrl+F`: 検索欄フォーカス中の `Enter`/`Shift+Enter` で次/前の一致へ移動し、プログラム選択（`EditorRef::select`）もキャレット移動としてスクロールを要求するよう修正した。バーを閉じると検索語・置換語句をクリアする。
+
+実装メモ（2026-12-29、ショートカット体系刷新）:
+
+- パレットの連続オープン（案B）とスマート別ウィンドウ送信を実装した。`Shift+Enter`／`Ctrl+Alt+Enter` で維持したパレットは下部の通知／ヒント領域に短い確認を出し、`Ctrl+Shift+N`／`Ctrl+Alt+N` の表示ヒントはパレット表示中にも実際に動く。`FolioCore` はウィンドウのフォーカス履歴（MRU）を持ち、閉じたウィンドウの登録解除で履歴から除く。
+- 見出しを含む別タブ・別ウィンドウの開き先で同じページを複数タブに表示できるよう、タブバーと本文行のキーを一意な `view_id`（本文行は `id@view_id`）にし、フォーカス記憶も `id@view_id` にした。背面タブの見出し位置は `(window_id, view_id)` キーの保留 fragment で復元する。
+- ショートカット判定を `primary()` に統一し、余剰修飾子（`Alt`／`Shift`）を明示的に除外した。`Ctrl+Shift+PageDown` の逆走バグを直し、`Ctrl+Shift+PageUp/PageDown` のタブ並び替えを追加した。`Ctrl+I`／`Ctrl+,`／`Ctrl+?`／パレットのトグルは `!repeat` と `prevent_default` を備え、情報モーダル入力の `Tab` 裏抜けと `focus_active_editor` のフォーカス迷子を修正した。
+- `Ctrl+?` の内蔵ショートカット一覧モーダルとパレットの「ショートカット一覧」コマンドを追加した。既知の残件: 本文リンクの中クリックは `PointerButton::Middle` を背面タブとして扱うが、基盤（vendored `anti-webui-core`）の中ボタン貼り付け処理はアプリ側から抑止できないため、プライマリ選択があると貼り付け要求も出る。Wayland の3本指タップ挙動は実機で確認する。

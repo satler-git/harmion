@@ -718,19 +718,16 @@ pub(crate) fn settings_view(
             if focused_editor_in_preedit() {
                 return;
             }
-            if event.key == Key::Named(NamedKey::Escape)
-                || (event.modifiers.primary() && event.key.is_char(','))
-            {
-                event.prevent_default();
-                event.stop_propagation();
+            event.prevent_default();
+            event.stop_propagation();
+            let m = event.modifiers;
+            let toggle = m.primary() && !m.alt && !m.shift && event.key.is_char(',');
+            if !event.repeat && (event.key == Key::Named(NamedKey::Escape) || toggle) {
                 if key_state.settings.picker.get_untracked().is_some() {
                     key_state.settings.close_picker();
                 } else {
                     key_state.close_settings();
                 }
-            } else {
-                event.prevent_default();
-                event.stop_propagation();
             }
         })
         .child(panel)

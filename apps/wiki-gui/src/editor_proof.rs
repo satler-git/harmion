@@ -63,13 +63,19 @@ pub(crate) fn title_set(titles: impl IntoIterator<Item = String>) -> TitleSet {
 pub(crate) enum LinkGesture {
     /// A plain click: the current tab.
     Current,
-    /// The primary modifier (Ctrl/Cmd): a background tab in this window.
+    /// The primary modifier (Ctrl/Cmd) or a middle click: a background tab in
+    /// this window.
     Background,
-    /// Shift: a new window. Deferred while the shell owns one `App` and one
-    /// `FolioState`; see `FolioState::activate_link`.
-    NewWindow,
-    /// The command palette's `Shift+Enter`: a new tab in the current window.
+    /// The command palette's `Shift+Enter`: a new background tab in this
+    /// window without switching to it.
+    BackgroundNew,
+    /// The primary modifier plus Shift: a new foreground tab in this window.
     NewTab,
+    /// A new window opened in the foreground.
+    NewWindow,
+    /// Shift-click (or the palette's smart send): a background tab in the
+    /// most recently focused other window, creating one when none exists.
+    SendToWindow,
 }
 
 /// Where the clicked link sits in the host body, when the click came from the
@@ -110,6 +116,7 @@ pub(crate) struct LinkActivation {
 struct PendingLinkClick {
     activation: LinkActivation,
     position: PointF,
+    button: PointerButton,
 }
 
 /// Opens a body link. The activation carries the source buffer id and, for a
@@ -118,13 +125,18 @@ struct PendingLinkClick {
 pub(crate) type LinkOpener = Rc<dyn Fn(&LinkActivation)>;
 
 /// The gesture a click asks for. The primary modifier (Ctrl/Cmd) wins over
-/// Shift, so Ctrl+Shift+click is a deterministic background tab instead of the
-/// deferred `NewWindow` no-op.
+/// Shift: Ctrl+Shift+click opens a foreground tab, Ctrl+click a background
+/// tab, and Shift+click sends the page to another window (or opens one when
+/// no other window exists).
 pub(crate) fn link_gesture(modifiers: Modifiers) -> LinkGesture {
     if modifiers.primary() {
-        LinkGesture::Background
+        if modifiers.shift {
+            LinkGesture::NewTab
+        } else {
+            LinkGesture::Background
+        }
     } else if modifiers.shift {
-        LinkGesture::NewWindow
+        LinkGesture::SendToWindow
     } else {
         LinkGesture::Current
     }
@@ -1020,7 +1032,11 @@ fn completion_key(ui: &CompletionUi, on_create: &Rc<dyn Fn(&str)>, event: &Keybo
             true
         }
         // Vim's `<C-e>` cancels the completion without accepting the selection.
-        key if event.modifiers.ctrl && !event.modifiers.alt && key.is_char('e') => {
+        key if event.modifiers.primary()
+            && !event.modifiers.alt
+            && !event.modifiers.shift
+            && key.is_char('e') =>
+        {
             let editor = ui.open.get_untracked().map(|popup| popup.editor);
             ui.close();
             if let Some(editor) = editor {
@@ -1029,8 +1045,9 @@ fn completion_key(ui: &CompletionUi, on_create: &Rc<dyn Fn(&str)>, event: &Keybo
             handle(event);
             true
         }
-        key if event.modifiers.ctrl
+        key if event.modifiers.primary()
             && !event.modifiers.alt
+            && !event.modifiers.shift
             && (key.is_char('n') || key.is_char('p')) =>
         {
             let delta = if key.is_char('n') { 1 } else { -1 };
@@ -1512,36 +1529,39 @@ pub(crate) fn editor_view(
                     find_highlights.map(|signal| signal.get_untracked()),
                 )
             })
-            // A plain click opens the link in the current tab; the primary modifier
-            // (Ctrl/Cmd) opens a background tab and Shift opens a new window.
-            // The link is found and claimed at `pointer_down`, before the
-            // editor can place a caret and reveal the line's source syntax,
-            // and activated at `pointer_up` only when it was a click rather
-            // than a text-selection drag.
-            //
-            // There is deliberately no middle-click binding: the editor handles a
-            // middle press itself by pasting the X11 primary selection, before any
-            // listener runs, and that built-in cannot be suppressed from here. A
-            // middle-click navigation would therefore paste into the body as a side
-            // effect, so middle click is left alone.
+            // A plain click opens the link in the current tab; the primary
+            // modifier (Ctrl/Cmd) opens a background tab, primary+Shift a
+            // foreground tab, Shift sends it to another window (smart MRU
+            // send), and a middle click (e.g. a three-finger tap) opens a
+            // background tab. The link is found and claimed at `pointer_down`,
+            // before the editor can place a caret and reveal the line's source
+            // syntax, and activated at `pointer_up` only when it was a click
+            // rather than a text-selection drag.
             .on_pointer_down({
                 let source_id = source_id.clone();
                 let pending_link = pending_link.clone();
                 move |event| {
-                    if event.button != Some(PointerButton::Primary) {
+                    let Some(button) = event.button else {
+                        return;
+                    };
+                    if button != PointerButton::Primary && button != PointerButton::Middle {
                         return;
                     }
-                    if event.modifiers.alt {
+                    if button == PointerButton::Primary && event.modifiers.alt {
                         pending_link.borrow_mut().take();
                         return;
                     }
-                    let Some(activation) = link_at_pointer(editor, &source_id, event) else {
+                    let Some(mut activation) = link_at_pointer(editor, &source_id, event) else {
                         pending_link.borrow_mut().take();
                         return;
                     };
+                    if button == PointerButton::Middle {
+                        activation.gesture = LinkGesture::Background;
+                    }
                     *pending_link.borrow_mut() = Some(PendingLinkClick {
                         activation,
                         position: event.position,
+                        button,
                     });
                     event.prevent_default();
                 }
@@ -1552,7 +1572,8 @@ pub(crate) fn editor_view(
                     let Some(pending) = pending_link.borrow_mut().take() else {
                         return;
                     };
-                    if event.button != Some(PointerButton::Primary) {
+                    if event.button != Some(pending.button) {
+                        *pending_link.borrow_mut() = Some(pending);
                         return;
                     }
                     let slop = anti_webui::core::tree::with_doc(|document| document.scale.pxf(4.0));
@@ -1627,7 +1648,7 @@ pub(crate) fn editor_view(
         }
         if !code {
             if !event.modifiers.shift
-                && !event.modifiers.ctrl
+                && !event.modifiers.primary()
                 && !event.modifiers.alt
                 && !event.modifiers.logo
             {
@@ -8868,7 +8889,7 @@ fn table_source_view(ctx: &TableContext) -> View {
                 .on_key_down(move |event| {
                     if event.is_default_prevented()
                         || event.modifiers.shift
-                        || event.modifiers.ctrl
+                        || event.modifiers.primary()
                         || event.modifiers.alt
                         || event.modifiers.logo
                         || !matches!(
@@ -9500,7 +9521,7 @@ fn cell_field(
                 }
             }
             if !event.modifiers.shift
-                && !event.modifiers.ctrl
+                && !event.modifiers.primary()
                 && !event.modifiers.alt
                 && !event.modifiers.logo
                 && matches!(
@@ -9524,7 +9545,9 @@ fn cell_field(
                 return;
             }
             match &event.key {
-                Key::Named(NamedKey::Enter) if !event.modifiers.ctrl && !event.modifiers.alt => {
+                Key::Named(NamedKey::Enter)
+                    if !event.modifiers.primary() && !event.modifiers.alt =>
+                {
                     event.prevent_default();
                     event.stop_propagation();
                     key_tab_ctx.commit_cell_text(
@@ -9534,7 +9557,7 @@ fn cell_field(
                         Some(key_pos),
                     );
                 }
-                Key::Named(NamedKey::Tab) if !event.modifiers.ctrl && !event.modifiers.alt => {
+                Key::Named(NamedKey::Tab) if !event.modifiers.primary() && !event.modifiers.alt => {
                     event.prevent_default();
                     event.stop_propagation();
                     key_tab_ctx.tab_from_cell(
@@ -15059,8 +15082,7 @@ mod tests {
         assert_eq!(proof.links.borrow()[0].target, "Folio");
         assert_eq!(proof.links.borrow()[0].gesture, LinkGesture::Background);
 
-        // Ctrl+Shift is defined as the background tab, not the deferred
-        // NewWindow no-op.
+        // Ctrl+Shift opens a foreground tab.
         proof.links.borrow_mut().clear();
         click_with(
             &mut ui,
@@ -15070,7 +15092,19 @@ mod tests {
             200,
         );
         assert_eq!(proof.links.borrow().len(), 1);
-        assert_eq!(proof.links.borrow()[0].gesture, LinkGesture::Background);
+        assert_eq!(proof.links.borrow()[0].gesture, LinkGesture::NewTab);
+
+        // Shift alone sends the page to another window (smart MRU send).
+        proof.links.borrow_mut().clear();
+        click_with(
+            &mut ui,
+            link,
+            PointerButton::Primary,
+            Modifiers::default().with_shift(),
+            220,
+        );
+        assert_eq!(proof.links.borrow().len(), 1);
+        assert_eq!(proof.links.borrow()[0].gesture, LinkGesture::SendToWindow);
 
         proof.links.borrow_mut().clear();
         click(&mut ui, point_in_line_range(&proof, 1, 10..15), 300);
@@ -15081,13 +15115,10 @@ mod tests {
         );
     }
 
-    /// There is no middle-click navigation binding: the framework pastes the X11
-    /// primary selection on a middle press before any listener runs, so binding
-    /// navigation there would paste as a side effect. The paste itself is not
-    /// exercised here (the headless `Ui` never delivers `WindowEvent::Paste`);
-    /// this only pins that middle click does not navigate.
+    /// A middle click (Linux/Wayland three-finger tap) opens the link in a
+    /// background tab, the same as Ctrl/Cmd+click.
     #[test]
-    fn a_middle_click_does_not_navigate() {
+    fn a_middle_click_opens_a_background_tab() {
         let proof = Proof::new();
         proof.source.set("[[Folio]]\nplain".to_owned());
         let mut ui = mount(proof.clone());
@@ -15104,11 +15135,9 @@ mod tests {
             0,
         );
 
-        assert!(
-            proof.links.borrow().is_empty(),
-            "middle click must not navigate: {:?}",
-            proof.links.borrow()
-        );
+        assert_eq!(proof.links.borrow().len(), 1);
+        assert_eq!(proof.links.borrow()[0].target, "Folio");
+        assert_eq!(proof.links.borrow()[0].gesture, LinkGesture::Background);
     }
 
     fn interpreter_embed(provider: &str, args: &str) -> EmbedRef {

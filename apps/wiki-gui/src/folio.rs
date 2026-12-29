@@ -800,10 +800,45 @@ enum PaletteAction {
     NewWindow,
     /// Moves the active tab into a fresh window.
     DetachTab,
+    /// Opens the built-in keyboard cheat sheet.
+    Shortcuts,
     Heading {
         line: usize,
         level: usize,
     },
+}
+
+/// How the palette opens its highlighted item. Kept separate from
+/// [`LinkGesture`] because some palette modes keep the palette open for
+/// consecutive opens while link clicks always close it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteOpenMode {
+    Current,
+    /// A background tab in this window (row Ctrl+click); closes the palette.
+    BackgroundClose,
+    /// A background tab in this window; keeps the palette open and shows the
+    /// footer notice.
+    BackgroundKeep,
+    /// A foreground tab in this window.
+    NewTab,
+    /// A new foreground window.
+    NewWindow,
+    /// Sends a background tab to the MRU other window, or opens a new window
+    /// when no other window exists.
+    SendToWindow,
+}
+
+impl PaletteOpenMode {
+    fn link_gesture(self) -> LinkGesture {
+        match self {
+            Self::Current => LinkGesture::Current,
+            Self::BackgroundClose => LinkGesture::Background,
+            Self::BackgroundKeep => LinkGesture::BackgroundNew,
+            Self::NewTab => LinkGesture::NewTab,
+            Self::NewWindow => LinkGesture::NewWindow,
+            Self::SendToWindow => LinkGesture::SendToWindow,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -822,6 +857,14 @@ fn is_neovim_query(query: &str) -> bool {
     matches!(
         query.trim().to_ascii_lowercase().as_str(),
         "neovim" | "nvim" | "neovide" | "ネオビム" | "ネオヴィム"
+    )
+}
+
+/// The query that reveals the built-in shortcut cheat sheet command.
+fn is_shortcuts_query(query: &str) -> bool {
+    matches!(
+        query.trim().to_ascii_lowercase().as_str(),
+        "ショートカット" | "ショートカット一覧" | "shortcut" | "shortcuts" | "キー" | "keys"
     )
 }
 
@@ -1008,6 +1051,12 @@ pub(crate) struct FolioCore {
     /// The tabs signals of every open window, used to decide whether a buffer
     /// is still reachable (and therefore whether its `ViewState` can be freed).
     windows: RefCell<Vec<WindowRegistry>>,
+    /// Window ids in most-recently-focused-first order. Used by the smart
+    /// "send to another window" operations (MRU 2nd, else any other window).
+    window_focus_order: RefCell<Vec<u64>>,
+    /// Heading fragments waiting for a background tab's view to become active,
+    /// keyed by `(window id, view id)`.
+    pending_fragments: RefCell<BTreeMap<(u64, String), String>>,
     next_window_id: Cell<u64>,
     next_view_id: Cell<u64>,
     /// Prevents recursive buffer release while a release pass is flushing or
@@ -1063,6 +1112,49 @@ impl FolioCore {
 
     fn unregister_window(&self, id: u64) {
         self.windows.borrow_mut().retain(|window| window.id != id);
+        self.window_focus_order
+            .borrow_mut()
+            .retain(|other| *other != id);
+        self.pending_fragments
+            .borrow_mut()
+            .retain(|(window_id, _), _| *window_id != id);
+    }
+
+    /// Records that `id` just received keyboard focus, moving it to the front
+    /// of the MRU list.
+    fn note_window_focus(&self, id: u64) {
+        let mut order = self.window_focus_order.borrow_mut();
+        order.retain(|other| *other != id);
+        order.insert(0, id);
+    }
+
+    /// The window a smart "send to another window" targets: the most recently
+    /// focused window other than `current`, falling back to any other open
+    /// window when no focus history is available.
+    fn other_window(&self, current: u64) -> Option<u64> {
+        let windows = self.windows.borrow();
+        let open = |id: u64| windows.iter().any(|window| window.id == id);
+        let order = self.window_focus_order.borrow();
+        if let Some(id) = order.iter().copied().find(|id| *id != current && open(*id)) {
+            return Some(id);
+        }
+        windows
+            .iter()
+            .map(|window| window.id)
+            .rev()
+            .find(|id| *id != current)
+    }
+
+    fn set_pending_fragment_for_view(&self, window_id: u64, view_id: &str, fragment: &str) {
+        self.pending_fragments
+            .borrow_mut()
+            .insert((window_id, view_id.to_owned()), fragment.to_owned());
+    }
+
+    fn take_pending_fragment_for_view(&self, window_id: u64, view_id: &str) -> Option<String> {
+        self.pending_fragments
+            .borrow_mut()
+            .remove(&(window_id, view_id.to_owned()))
     }
 
     /// The tabs of every open window, in window creation order.
@@ -1215,7 +1307,7 @@ impl FindState {
 /// The right-click menu anchored at a tab.
 #[derive(Clone, Debug, PartialEq)]
 struct TabMenu {
-    tab_id: String,
+    view_id: String,
     x: f32,
     y: f32,
 }
@@ -1284,6 +1376,9 @@ pub(crate) struct FolioState {
     /// `Ctrl+I`: the page info popover is open and owns the keyboard.
     info_open: Signal<bool>,
     info_overlay: NodeRef,
+    /// `Ctrl+?`: the built-in shortcut cheat sheet is open and owns the keyboard.
+    shortcuts_open: Signal<bool>,
+    shortcuts_overlay: NodeRef,
     /// `user.*` inline property editing in the inspector.
     property_edit_key: Signal<Option<String>>,
     property_edit_draft: Signal<String>,
@@ -1367,8 +1462,10 @@ pub(crate) struct FolioState {
     home_scrolls: Rc<RefCell<BTreeMap<String, NodeRef>>>,
     root: NodeRef,
     add_button: NodeRef,
-    /// The active document whose editor already received focus from the
-    /// focus effect. Used so tab title changes do not steal focus again.
+    /// The active tab's view id whose editor already received focus from the
+    /// focus effect. Keyed by the unique view id (not the page id) so two tabs
+    /// showing the same page each get their own focus handoff, while a title
+    /// change on the already-focused tab does not steal focus again.
     focused_document: Rc<RefCell<Option<String>>>,
     /// The editor handle (tab body or an in-place embed occurrence) that last
     /// held focus, so closing a modal returns to it instead of always jumping to
@@ -1570,6 +1667,8 @@ impl FolioState {
             clock,
             closed_tabs: signal(closed_tabs),
             windows: RefCell::new(Vec::new()),
+            window_focus_order: RefCell::new(Vec::new()),
+            pending_fragments: RefCell::new(BTreeMap::new()),
             next_window_id: Cell::new(0),
             next_view_id: Cell::new(0),
             releasing: Cell::new(false),
@@ -1639,6 +1738,8 @@ impl FolioState {
             chooser_always: signal(false),
             info_open: signal(false),
             info_overlay: node_ref(),
+            shortcuts_open: signal(false),
+            shortcuts_overlay: node_ref(),
             property_edit_key: signal(None),
             property_edit_draft: signal(String::new()),
             property_edit_input: node_ref(),
@@ -1848,6 +1949,33 @@ impl FolioState {
         tabs.get(self.active_index()).map(|tab| tab.id.clone())
     }
 
+    /// The active tab's view identity. Unlike the page id, this is unique even
+    /// when the same page is open in two tabs (e.g. a heading opened in a new
+    /// tab), so it is the key for focus effects and tab-bar rows.
+    fn active_view_id(&self) -> Option<String> {
+        let tabs = self.tabs.get();
+        let active = self.active.get();
+        let index = active.min(tabs.len().saturating_sub(1));
+        tabs.get(index).map(|tab| tab.view_id.clone())
+    }
+
+    /// The key the focus effect remembers: the page id plus the tab's unique
+    /// view id. Navigating a tab changes the page id; two tabs showing the
+    /// same page differ by view id.
+    fn active_focus_key_untracked(&self) -> Option<String> {
+        let tabs = self.tabs.get_untracked();
+        tabs.get(self.active_index())
+            .map(|tab| format!("{}@{}", tab.id, tab.view_id))
+    }
+
+    fn tab_by_view_id(&self, view_id: &str) -> Option<(usize, FolioTab)> {
+        self.tabs
+            .get_untracked()
+            .into_iter()
+            .enumerate()
+            .find(|(_, tab)| tab.view_id == view_id)
+    }
+
     fn find_tab(&self, id: &str) -> Option<usize> {
         self.tabs
             .get_untracked()
@@ -1855,12 +1983,16 @@ impl FolioState {
             .position(|tab| tab.id == id)
     }
 
-    /// The tab in this window showing `id`, if any.
+    /// The tab in this window showing `id`, preferring the active tab when
+    /// the same page is open more than once (e.g. a heading opened in a new
+    /// tab).
     fn tab_for(&self, id: &str) -> Option<FolioTab> {
-        self.tabs
-            .get_untracked()
-            .into_iter()
-            .find(|tab| tab.id == id)
+        let tabs = self.tabs.get_untracked();
+        let active = self.active_index();
+        tabs.get(active)
+            .filter(|tab| tab.id == id)
+            .or_else(|| tabs.iter().find(|tab| tab.id == id))
+            .cloned()
     }
 
     /// The buffer and the editor handles of this window's view of `id`.
@@ -4572,10 +4704,43 @@ impl FolioState {
         self.persist_session();
     }
 
+    #[allow(dead_code)]
     fn switch_to_id(&self, id: &str) {
         if let Some(index) = self.find_tab(id) {
             self.switch_tab(index);
         }
+    }
+
+    fn switch_to_view_id(&self, view_id: &str) {
+        if let Some((index, _)) = self.tab_by_view_id(view_id) {
+            self.switch_tab(index);
+        }
+    }
+
+    /// `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown`: move the active tab one
+    /// position left or right, keeping it active. The first/last tab does not
+    /// move.
+    fn move_active_tab(&self, delta: isize) {
+        let length = self.tabs.get_untracked().len();
+        if length < 2 {
+            return;
+        }
+        let current = self.active_index();
+        let target = if delta < 0 {
+            let Some(target) = current.checked_sub(1) else {
+                return;
+            };
+            target
+        } else {
+            let target = current + 1;
+            if target >= length {
+                return;
+            }
+            target
+        };
+        self.tabs.update(|tabs| tabs.swap(current, target));
+        self.active.set(target);
+        self.persist_session();
     }
 
     /// `Ctrl+1`..`Ctrl+8` select that tab, and `Ctrl+9` selects the last one.
@@ -4631,8 +4796,15 @@ impl FolioState {
         self.persist_session();
     }
 
+    #[allow(dead_code)]
     fn close_tab_by_id(&self, id: &str) {
         if let Some(index) = self.find_tab(id) {
+            self.close_tab(index);
+        }
+    }
+
+    fn close_tab_by_view_id(&self, view_id: &str) {
+        if let Some((index, _)) = self.tab_by_view_id(view_id) {
             self.close_tab(index);
         }
     }
@@ -4932,8 +5104,15 @@ impl FolioState {
         self.detach_tab_at(index);
     }
 
+    fn detach_tab_by_view_id(&self, view_id: &str) {
+        if let Some((index, _)) = self.tab_by_view_id(view_id) {
+            self.detach_tab_at(index);
+        }
+    }
+
     /// Moves the tab named `id` into a new window (the tab context menu can
     /// target a background tab too).
+    #[allow(dead_code)]
     fn detach_tab(&self, id: &str) {
         let Some(index) = self
             .tabs
@@ -5794,7 +5973,12 @@ impl FolioState {
                     self.jump_to_fragment(fragment);
                 }
             }
-            LinkGesture::Background => self.open(id, title, kind, true),
+            LinkGesture::Background => {
+                self.open(id, title, kind, true);
+            }
+            LinkGesture::BackgroundNew => {
+                self.open_background_new_tab_with_fragment(id, title, kind, fragment);
+            }
             LinkGesture::NewWindow => {
                 self.open_in_new_window_with_fragment(id, title, kind, fragment)
             }
@@ -5804,7 +5988,129 @@ impl FolioState {
                     self.jump_to_fragment(fragment);
                 }
             }
+            LinkGesture::SendToWindow => {
+                if !self.send_background_to_other_window(id, title, kind, fragment) {
+                    self.open_in_new_window_with_fragment(id, title, kind, fragment);
+                }
+            }
         }
+    }
+
+    /// Appends a new background tab in this window and leaves the active tab
+    /// alone. Used by the palette's `Shift+Enter` continuous opens. A heading
+    /// fragment waits until the tab is first activated.
+    fn open_background_new_tab_with_fragment(
+        &self,
+        id: &str,
+        title: &str,
+        kind: &str,
+        fragment: Option<&str>,
+    ) {
+        *self.pending_search_jump.borrow_mut() = None;
+        let summary = self
+            .summaries
+            .get_untracked()
+            .into_iter()
+            .find(|summary| summary.id == id);
+        let fallback_title = summary
+            .as_ref()
+            .map(|summary| summary.title.clone())
+            .unwrap_or_else(|| title.to_owned());
+        let fallback_kind = summary
+            .as_ref()
+            .map(|summary| summary.content_type.clone())
+            .unwrap_or_else(|| kind.to_owned());
+        let (title, kind) = self
+            .ensure_buffer_loaded(id)
+            .unwrap_or((fallback_title, fallback_kind));
+        let view_id = self.next_view_id();
+        let tab = FolioTab {
+            id: id.to_owned(),
+            title,
+            kind,
+            history: vec![id.to_owned()],
+            history_scroll: vec![0.0],
+            history_index: 0,
+            view_id: view_id.clone(),
+            folded: signal(Vec::new()),
+        };
+        self.tabs.update(|tabs| tabs.push(tab));
+        if let Some(fragment) = fragment {
+            self.core
+                .set_pending_fragment_for_view(self.window_id, &view_id, fragment);
+        }
+        self.persist_session();
+    }
+
+    /// Smart "send to another window": appends a background tab to the most
+    /// recently focused other window (MRU 2nd, else any other open window) and
+    /// keeps this window's focus where it is. Returns false when no other
+    /// window exists so the caller can create one.
+    fn send_background_to_other_window(
+        &self,
+        id: &str,
+        title: &str,
+        kind: &str,
+        fragment: Option<&str>,
+    ) -> bool {
+        let Some(target_id) = self.core.other_window(self.window_id) else {
+            return false;
+        };
+        let registry = self
+            .core
+            .windows
+            .borrow()
+            .iter()
+            .find(|window| window.id == target_id)
+            .cloned();
+        let Some(registry) = registry else {
+            return false;
+        };
+        let existing_view = registry
+            .tabs
+            .get_untracked()
+            .iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.view_id.clone());
+        let view_id = if let Some(view_id) = existing_view {
+            view_id
+        } else {
+            let summary = self
+                .summaries
+                .get_untracked()
+                .into_iter()
+                .find(|summary| summary.id == id);
+            let fallback_title = summary
+                .as_ref()
+                .map(|summary| summary.title.clone())
+                .unwrap_or_else(|| title.to_owned());
+            let fallback_kind = summary
+                .as_ref()
+                .map(|summary| summary.content_type.clone())
+                .unwrap_or_else(|| kind.to_owned());
+            let (title, kind) = self
+                .ensure_buffer_loaded(id)
+                .unwrap_or((fallback_title, fallback_kind));
+            let view_id = self.next_view_id();
+            let tab = FolioTab {
+                id: id.to_owned(),
+                title,
+                kind,
+                history: vec![id.to_owned()],
+                history_scroll: vec![0.0],
+                history_index: 0,
+                view_id: view_id.clone(),
+                folded: signal(Vec::new()),
+            };
+            registry.tabs.update(|tabs| tabs.push(tab));
+            view_id
+        };
+        if let Some(fragment) = fragment {
+            self.core
+                .set_pending_fragment_for_view(target_id, &view_id, fragment);
+        }
+        self.persist_session();
+        true
     }
 
     /// Opens a card's page with the gesture its click asked for. Home cards
@@ -6120,6 +6426,23 @@ impl FolioState {
         self.settings.error.set(None);
         self.settings.open.set(false);
         self.focus_active_editor();
+    }
+
+    fn open_shortcuts(&self) {
+        self.shortcuts_open.set(true);
+    }
+
+    fn close_shortcuts(&self) {
+        self.shortcuts_open.set(false);
+        self.focus_active_editor();
+    }
+
+    fn toggle_shortcuts(&self) {
+        if self.shortcuts_open.get_untracked() {
+            self.close_shortcuts();
+        } else {
+            self.open_shortcuts();
+        }
     }
 
     /// Persist one `user.*` settings key immediately, creating the
@@ -6582,6 +6905,7 @@ impl FolioState {
             } else {
                 window_command_queries(needle)
             };
+            let shortcuts = !needle.is_empty() && is_shortcuts_query(needle);
             if needle.is_empty() {
                 self.refresh_today();
                 for summary in self.frecency_pages().into_iter().take(PALETTE_EMPTY_LIMIT) {
@@ -6710,6 +7034,15 @@ impl FolioState {
                         nested: false,
                     });
                 }
+                if shortcuts {
+                    items.push(PaletteItem {
+                        title: "ショートカット一覧".to_owned(),
+                        excerpt: String::new(),
+                        action: PaletteAction::Shortcuts,
+                        shortcut: Some("Ctrl+?"),
+                        nested: false,
+                    });
+                }
                 if search {
                     match self.source.search(needle) {
                         Ok(results) => {
@@ -6721,6 +7054,7 @@ impl FolioState {
                                 && !copy_id
                                 && !new_window
                                 && !detach_tab
+                                && !shortcuts
                                 && exact_page.is_none()
                             {
                                 notice = Some("見つかりません".to_owned());
@@ -6783,7 +7117,15 @@ impl FolioState {
         let Some(item) = self.palette_items.get_untracked().get(index).cloned() else {
             return;
         };
-        self.execute_palette_action(item.action, gesture);
+        let mode = match gesture {
+            LinkGesture::Current => PaletteOpenMode::Current,
+            LinkGesture::Background => PaletteOpenMode::BackgroundClose,
+            LinkGesture::BackgroundNew => PaletteOpenMode::BackgroundKeep,
+            LinkGesture::NewTab => PaletteOpenMode::NewTab,
+            LinkGesture::NewWindow => PaletteOpenMode::NewWindow,
+            LinkGesture::SendToWindow => PaletteOpenMode::SendToWindow,
+        };
+        self.execute_palette_action(item.action, mode);
     }
 
     fn palette_execute_selected(&self) {
@@ -6791,23 +7133,54 @@ impl FolioState {
         self.palette_execute_index(index, LinkGesture::Current);
     }
 
-    /// `Shift+Enter` in the palette: open the highlighted page or create row
-    /// in a new tab instead of switching the current tab.
-    fn palette_execute_selected_new_tab(&self) {
+    fn palette_action_is_page_like(action: &PaletteAction) -> bool {
+        matches!(
+            action,
+            PaletteAction::Page { .. }
+                | PaletteAction::Daily { .. }
+                | PaletteAction::Create { .. }
+                | PaletteAction::Heading { .. }
+        )
+    }
+
+    fn palette_execute_selected_mode(&self, mode: PaletteOpenMode) {
         let index = self.palette_selected.get_untracked();
         let action = self
             .palette_items
             .get_untracked()
             .get(index)
             .map(|item| item.action.clone());
-        match action {
-            Some(action @ PaletteAction::Page { .. })
-            | Some(action @ PaletteAction::Create { .. })
-            | Some(action @ PaletteAction::Daily { .. }) => {
-                self.execute_palette_action(action, LinkGesture::NewTab);
-            }
-            _ => self.palette_execute_selected(),
-        }
+        let Some(action) = action else {
+            return;
+        };
+        let effective = if Self::palette_action_is_page_like(&action) {
+            mode
+        } else {
+            PaletteOpenMode::Current
+        };
+        self.execute_palette_action(action, effective);
+    }
+
+    /// `Shift+Enter` in the palette: open the highlighted page-like row in a
+    /// background tab without closing the palette or moving focus.
+    fn palette_execute_selected_background(&self) {
+        self.palette_execute_selected_mode(PaletteOpenMode::BackgroundKeep);
+    }
+
+    /// `Ctrl+Shift+Enter` in the palette: open in a foreground new tab.
+    fn palette_execute_selected_new_tab(&self) {
+        self.palette_execute_selected_mode(PaletteOpenMode::NewTab);
+    }
+
+    /// `Alt+Enter` in the palette: open in a new foreground window.
+    fn palette_execute_selected_new_window(&self) {
+        self.palette_execute_selected_mode(PaletteOpenMode::NewWindow);
+    }
+
+    /// `Ctrl+Alt+Enter` in the palette: send a background tab to the MRU other
+    /// window (keeping the palette open), or open a new window when none exists.
+    fn palette_execute_selected_send_to_window(&self) {
+        self.palette_execute_selected_mode(PaletteOpenMode::SendToWindow);
     }
 
     fn palette_execute_create(&self) {
@@ -6818,17 +7191,48 @@ impl FolioState {
             .find(|item| matches!(item.action, PaletteAction::Create { .. }))
             .map(|item| item.action.clone());
         if let Some(action) = create {
-            self.execute_palette_action(action, LinkGesture::Current);
+            self.execute_palette_action(action, PaletteOpenMode::Current);
         }
     }
 
     fn palette_execute_today(&self) {
         self.refresh_today();
         let date = iso_date(self.today.get_untracked());
-        self.execute_palette_action(PaletteAction::Daily { date }, LinkGesture::Current);
+        self.execute_palette_action(PaletteAction::Daily { date }, PaletteOpenMode::Current);
     }
 
-    fn execute_palette_action(&self, action: PaletteAction, gesture: LinkGesture) {
+    /// Whether `mode` keeps the palette open for the next consecutive open.
+    fn palette_mode_keeps_open(&self, mode: PaletteOpenMode) -> bool {
+        match mode {
+            PaletteOpenMode::BackgroundKeep => true,
+            PaletteOpenMode::SendToWindow => self.core.other_window(self.window_id).is_some(),
+            _ => false,
+        }
+    }
+
+    fn palette_mode_notice(&self, mode: PaletteOpenMode) -> Option<&'static str> {
+        match mode {
+            PaletteOpenMode::BackgroundKeep => Some("新しいタブで開きました"),
+            PaletteOpenMode::SendToWindow => Some("別ウィンドウへ送りました"),
+            _ => None,
+        }
+    }
+
+    /// The active page's target plus the title of its heading at `line`, used
+    /// to open a palette heading jump in another tab or window.
+    fn active_heading_target(&self, line: usize) -> Option<(String, String, String, String)> {
+        let id = self.active_id_untracked()?;
+        let buffer = self.buffer(&id)?;
+        let outline = harmion_wiki_core::outline(&buffer.text.get_untracked());
+        let item = outline.into_iter().find(|item| item.line == line)?;
+        let (title, kind) = self
+            .tab_for(&id)
+            .map(|tab| (tab.title, tab.kind))
+            .unwrap_or_else(|| (id.clone(), "page".to_owned()));
+        Some((id, title, kind, item.title))
+    }
+
+    fn execute_palette_action(&self, action: PaletteAction, mode: PaletteOpenMode) {
         match action {
             PaletteAction::Page {
                 id,
@@ -6836,19 +7240,37 @@ impl FolioState {
                 kind,
                 search,
             } => {
-                self.close_palette();
-                self.open_with_gesture(&id, &title, &kind, gesture);
+                let keep = self.palette_mode_keeps_open(mode);
+                if !keep {
+                    self.close_palette();
+                }
+                self.open_with_gesture(&id, &title, &kind, mode.link_gesture());
                 if let Some(query) = search {
                     self.open_search_hit(&id, &query);
                 }
+                if keep && let Some(notice) = self.palette_mode_notice(mode) {
+                    self.palette_notice.set(Some(notice.to_owned()));
+                }
             }
             PaletteAction::Daily { date } => {
-                self.close_palette();
-                self.open_daily_page(&date, gesture);
+                let keep = self.palette_mode_keeps_open(mode);
+                if !keep {
+                    self.close_palette();
+                }
+                self.open_daily_page(&date, mode.link_gesture());
+                if keep && let Some(notice) = self.palette_mode_notice(mode) {
+                    self.palette_notice.set(Some(notice.to_owned()));
+                }
             }
             PaletteAction::Create { title } => {
-                self.close_palette();
-                self.create_and_open(&title, gesture);
+                let keep = self.palette_mode_keeps_open(mode);
+                if !keep {
+                    self.close_palette();
+                }
+                self.create_and_open(&title, mode.link_gesture());
+                if keep && let Some(notice) = self.palette_mode_notice(mode) {
+                    self.palette_notice.set(Some(notice.to_owned()));
+                }
             }
             PaletteAction::Settings => {
                 self.close_palette();
@@ -6874,9 +7296,45 @@ impl FolioState {
                 self.close_palette();
                 self.detach_active_tab();
             }
-            PaletteAction::Heading { line, .. } => {
+            PaletteAction::Shortcuts => {
                 self.close_palette();
-                self.jump_to_heading(line);
+                self.open_shortcuts();
+            }
+            PaletteAction::Heading { line, .. } => {
+                if mode == PaletteOpenMode::Current {
+                    self.close_palette();
+                    self.jump_to_heading(line);
+                    return;
+                }
+                let Some((id, title, kind, heading)) = self.active_heading_target(line) else {
+                    if !self.palette_mode_keeps_open(mode) {
+                        self.close_palette();
+                    }
+                    return;
+                };
+                let heading_gesture = match mode {
+                    PaletteOpenMode::Current => LinkGesture::Current,
+                    PaletteOpenMode::BackgroundClose | PaletteOpenMode::BackgroundKeep => {
+                        LinkGesture::BackgroundNew
+                    }
+                    PaletteOpenMode::NewTab => LinkGesture::NewTab,
+                    PaletteOpenMode::NewWindow => LinkGesture::NewWindow,
+                    PaletteOpenMode::SendToWindow => LinkGesture::SendToWindow,
+                };
+                let keep = self.palette_mode_keeps_open(mode);
+                if !keep {
+                    self.close_palette();
+                }
+                self.open_with_gesture_fragment(
+                    &id,
+                    &title,
+                    &kind,
+                    heading_gesture,
+                    Some(&heading),
+                );
+                if keep && let Some(notice) = self.palette_mode_notice(mode) {
+                    self.palette_notice.set(Some(notice.to_owned()));
+                }
             }
         }
     }
@@ -6929,7 +7387,9 @@ impl FolioState {
         else {
             return;
         };
-        if let Some(index) = self.find_tab(id) {
+        if self.active_id_untracked().as_deref() != Some(id)
+            && let Some(index) = self.find_tab(id)
+        {
             self.active.set(index);
         }
         let mounted = self
@@ -6951,6 +7411,20 @@ impl FolioState {
             && pending_id == id
         {
             self.pending_fragment.borrow_mut().take();
+            self.apply_fragment(id, &fragment);
+            return;
+        }
+        let view_id = self
+            .tabs
+            .get_untracked()
+            .get(self.active_index())
+            .filter(|tab| tab.id == id)
+            .map(|tab| tab.view_id.clone());
+        if let Some(view_id) = view_id
+            && let Some(fragment) = self
+                .core
+                .take_pending_fragment_for_view(self.window_id, &view_id)
+        {
             self.apply_fragment(id, &fragment);
         }
     }
@@ -7022,7 +7496,10 @@ impl FolioState {
         view.editor.scroll_to_line(heading_scroll_line(line));
         if view.host.get().is_some() {
             view.host.focus();
-            *self.focused_document.borrow_mut() = Some(id);
+            *self.focused_document.borrow_mut() = Some(
+                self.active_focus_key_untracked()
+                    .unwrap_or_else(|| id.clone()),
+            );
         }
     }
 
@@ -8290,6 +8767,12 @@ impl FolioState {
     /// (tab body or an in-place embed occurrence) and falls back to the active
     /// document's body editor.
     fn focus_active_editor(&self) {
+        if self.shortcuts_open.get_untracked() {
+            if self.shortcuts_overlay.get().is_some() {
+                self.shortcuts_overlay.focus();
+            }
+            return;
+        }
         if self.palette_open.get_untracked() {
             if self.palette_input.get().is_some() {
                 self.palette_input.focus();
@@ -8324,6 +8807,7 @@ impl FolioState {
             return;
         }
         let Some(id) = self.active_id_untracked() else {
+            self.focus_root_fallback();
             return;
         };
         let Some((buffer, view)) = self.view_for_id(&id) else {
@@ -8331,12 +8815,13 @@ impl FolioState {
             // Focus must land on the shell root (not a removed modal input),
             // or Ctrl+K and the other shell shortcuts stop reaching
             // `handle_key` after a modal closes.
-            if self.root.get().is_some() {
-                self.root.focus();
-                *self.focused_document.borrow_mut() = None;
-            }
+            self.focus_root_fallback();
             return;
         };
+        if buffer.load_error.get_untracked().is_some() {
+            self.focus_root_fallback();
+            return;
+        }
         let last = self.last_editor_focus.borrow().clone();
         if let Some((last_id, editor, host)) = last
             && self.buffer(&last_id).is_some()
@@ -8355,16 +8840,33 @@ impl FolioState {
             })
         {
             host.focus();
-            *self.focused_document.borrow_mut() = Some(id);
-            return;
-        }
-        if buffer.load_error.get_untracked().is_some() {
+            *self.focused_document.borrow_mut() = Some(
+                self.active_focus_key_untracked()
+                    .unwrap_or_else(|| id.clone()),
+            );
             return;
         }
         if view.host.get().is_some() {
             view.host.focus();
-            *self.focused_document.borrow_mut() = Some(id);
+            *self.focused_document.borrow_mut() = Some(
+                self.active_focus_key_untracked()
+                    .unwrap_or_else(|| id.clone()),
+            );
+        } else {
+            // The editor host is not mounted yet (or was unmounted while a
+            // modal was open). Keep a focus target reserved so keys do not
+            // fall into the unhandled UI wrapper with `focused = None`.
+            self.focus_root_fallback();
         }
+    }
+
+    /// Schedules focus for the shell root and clears the remembered editor so
+    /// the focus effect focuses the editor again once it mounts.
+    fn focus_root_fallback(&self) {
+        if self.root.get().is_some() {
+            self.root.focus();
+        }
+        *self.focused_document.borrow_mut() = None;
     }
 
     /// Closes the full-screen attachment viewer and returns focus to the
@@ -9035,6 +9537,17 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             }
         }
     });
+    // Track the most-recently-focused window for the smart send-to-window
+    // operations. Each window has its own activity signal; touching it while
+    // active moves this window to the front of the shared MRU list.
+    let focus_order_state = state.clone();
+    effect(move || {
+        if window_active() {
+            focus_order_state
+                .core
+                .note_window_focus(focus_order_state.window_id);
+        }
+    });
     let window_width = signal(0.0_f32);
     let window_height = signal(0.0_f32);
     let find_width = window_width;
@@ -9172,6 +9685,10 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         }))
         .child(dyn_view({
             let state = state.clone();
+            move || shortcuts_view(&state)
+        }))
+        .child(dyn_view({
+            let state = state.clone();
             move || lightbox_view(&state)
         }));
     // Focus follows the active document. This is an effect rather than a
@@ -9181,7 +9698,9 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     // focus before the new one is mounted.
     let focus_state = state.clone();
     effect(move || {
-        let Some(id) = focus_state.active_id() else {
+        let tabs = focus_state.tabs.get();
+        let active = focus_state.active.get();
+        let Some(tab) = tabs.get(active.min(tabs.len().saturating_sub(1))) else {
             // No tab owns focus. Keep the shell root focused so `Ctrl+K` and
             // the other shell shortcuts still reach `handle_key`; leaving
             // focus on `None` would route keys to the unhandled Ui wrapper.
@@ -9190,7 +9709,9 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             }
             return;
         };
-        if focus_state.focused_document.borrow().as_deref() == Some(id.as_str()) {
+        let id = tab.id.clone();
+        let view_key = format!("{}@{}", tab.id, tab.view_id);
+        if focus_state.focused_document.borrow().as_deref() == Some(view_key.as_str()) {
             return;
         }
         let Some((buffer, view)) = focus_state.view_for_id(&id) else {
@@ -9215,7 +9736,7 @@ pub(crate) fn layout(state: &FolioState) -> Div {
             focus_state.apply_pending_fragment(&id);
             focus_state.apply_pending_scroll(&id);
             focus_state.apply_pending_search_jump(&id);
-            *focus_state.focused_document.borrow_mut() = Some(id);
+            *focus_state.focused_document.borrow_mut() = Some(view_key);
         } else {
             // The row is not mounted yet; move focus to the shell root while
             // waiting for the host signal, so shortcuts keep working.
@@ -9294,6 +9815,14 @@ pub(crate) fn layout(state: &FolioState) -> Div {
     effect(move || {
         if info_focus_state.info_open.get() && info_focus_state.info_overlay.get().is_some() {
             info_focus_state.info_overlay.focus();
+        }
+    });
+    let shortcuts_focus_state = state.clone();
+    effect(move || {
+        if shortcuts_focus_state.shortcuts_open.get()
+            && shortcuts_focus_state.shortcuts_overlay.get().is_some()
+        {
+            shortcuts_focus_state.shortcuts_overlay.focus();
         }
     });
     let delete_focus_state = state.clone();
@@ -9416,15 +9945,15 @@ fn top_bar(state: &FolioState) -> Div {
             move || -> Vec<String> {
                 let tabs = tab_items.tabs.get();
                 if tabs.len() > 1 {
-                    tabs.into_iter().map(|tab| tab.id).collect()
+                    tabs.into_iter().map(|tab| tab.view_id).collect()
                 } else {
                     Vec::new()
                 }
             },
-            |id: &String| id.clone(),
+            |view_id: &String| view_id.clone(),
             {
                 let state = state.clone();
-                move |id: String| tab_entry(&state, &id)
+                move |view_id: String| tab_entry(&state, &view_id)
             },
         ))
         .child(add);
@@ -9526,16 +10055,16 @@ fn top_bar(state: &FolioState) -> Div {
         }))
 }
 
-fn tab_entry(state: &FolioState, id: &str) -> Div {
+fn tab_entry(state: &FolioState, view_id: &str) -> Div {
     let hovered = signal(false);
     let title_state = state.clone();
-    let title_id = id.to_owned();
+    let title_view = view_id.to_owned();
     let title = text(move || {
         let title = title_state
             .tabs
             .get()
             .into_iter()
-            .find(|tab| tab.id == title_id)
+            .find(|tab| tab.view_id == title_view)
             .map(|tab| tab.title)
             .unwrap_or_default();
         // Tab inner width: 180 max - 12 left/right padding - 28 close - 6 gap.
@@ -9550,24 +10079,24 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
     .font_weight(FontWeight::SEMIBOLD)
     .dyn_style({
         let state = state.clone();
-        let id = id.to_owned();
+        let view_id = view_id.to_owned();
         move |style| {
-            let active = state.active_id().as_deref() == Some(id.as_str());
+            let active = state.active_view_id().as_deref() == Some(view_id.as_str());
             style.text_color(if active { TEXT } else { TEXT_MUTED })
         }
     });
     let close_state = state.clone();
-    let close_id = id.to_owned();
+    let close_view = view_id.to_owned();
     let close_visible_state = state.clone();
-    let close_visible_id = id.to_owned();
+    let close_visible_view = view_id.to_owned();
     let close_inner = show(
         move || {
-            close_visible_state.active_id().as_deref() == Some(close_visible_id.as_str())
+            close_visible_state.active_view_id().as_deref() == Some(close_visible_view.as_str())
                 || hovered.get()
         },
         move || {
             let close_state = close_state.clone();
-            let close_id = close_id.clone();
+            let close_view = close_view.clone();
             div()
                 .size(HIT_TARGET)
                 .flex_none()
@@ -9579,7 +10108,7 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
                 .hover(|style| style.bg(SURFACE_HOVER))
                 .on_click(move |event| {
                     event.stop_propagation();
-                    close_state.close_tab_by_id(&close_id);
+                    close_state.close_tab_by_view_id(&close_view);
                 })
                 .child(icon(icons::CLOSE, 15.0_f32).text_color(TEXT_FAINT))
                 .into_view()
@@ -9595,9 +10124,9 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
         .justify_center()
         .child(close_inner);
     let click_state = state.clone();
-    let click_id = id.to_owned();
+    let click_view = view_id.to_owned();
     let menu_state = state.clone();
-    let menu_id = id.to_owned();
+    let menu_view = view_id.to_owned();
     div()
         .h(36.0_f32)
         .min_w(100.0_f32)
@@ -9615,9 +10144,9 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
         .on_hover(move |inside| hovered.set(inside))
         .dyn_style({
             let state = state.clone();
-            let id = id.to_owned();
+            let view_id = view_id.to_owned();
             move |style| {
-                let active = state.active_id().as_deref() == Some(id.as_str());
+                let active = state.active_view_id().as_deref() == Some(view_id.as_str());
                 style.bg(if active {
                     SURFACE_RAISED
                 } else {
@@ -9625,13 +10154,13 @@ fn tab_entry(state: &FolioState, id: &str) -> Div {
                 })
             }
         })
-        .on_click(move |_| click_state.switch_to_id(&click_id))
+        .on_click(move |_| click_state.switch_to_view_id(&click_view))
         .on_aux_click(move |event| {
             if matches!(event.button, Some(PointerButton::Secondary)) {
                 event.stop_propagation();
                 menu_state.dismiss_menus();
                 menu_state.tab_menu.set(Some(TabMenu {
-                    tab_id: menu_id.clone(),
+                    view_id: menu_view.clone(),
                     x: event.position.x,
                     y: event.position.y,
                 }));
@@ -9694,7 +10223,7 @@ fn tab_menu_view(state: &FolioState) -> View {
         return div().into_view();
     };
     let click_state = state.clone();
-    let tab_id = menu.tab_id;
+    let view_id = menu.view_id;
     let item = div()
         .h(30.0_f32)
         .px(10.0_f32)
@@ -9707,7 +10236,7 @@ fn tab_menu_view(state: &FolioState) -> View {
         .on_click(move |event| {
             event.stop_propagation();
             click_state.tab_menu.set(None);
-            click_state.detach_tab(&tab_id);
+            click_state.detach_tab_by_view_id(&view_id);
         })
         .child(
             text("別ウィンドウへ切り出す")
@@ -10366,18 +10895,18 @@ fn status_trigger(state: &FolioState) -> Div {
 fn body_area(state: &FolioState) -> Div {
     let items_state = state.clone();
     let rows = for_each(
-        move || -> Vec<String> {
+        move || -> Vec<(String, String)> {
             items_state
                 .tabs
                 .get()
                 .into_iter()
-                .map(|tab| tab.id)
+                .map(|tab| (tab.id, tab.view_id))
                 .collect()
         },
-        |id: &String| id.clone(),
+        |(id, view_id): &(String, String)| format!("{id}@{view_id}"),
         {
             let state = state.clone();
-            move |id: String| document_row(&state, &id)
+            move |(id, view_id): (String, String)| document_row(&state, &id, &view_id)
         },
     );
     let empty_state = state.clone();
@@ -10397,7 +10926,16 @@ fn body_area(state: &FolioState) -> Div {
         }))
 }
 
-fn document_row(state: &FolioState, id: &str) -> Div {
+fn document_row(state: &FolioState, id: &str, view_id: &str) -> Div {
+    let Some(tab) = state
+        .tabs
+        .get_untracked()
+        .into_iter()
+        .find(|tab| tab.id == id && tab.view_id == view_id)
+    else {
+        // The row outlived its tab for one reactive batch.
+        return div().hidden();
+    };
     if is_home_id(id) {
         return home_row(state, id);
     }
@@ -10405,14 +10943,14 @@ fn document_row(state: &FolioState, id: &str) -> Div {
         return div().hidden();
     };
     let active_state = state.clone();
-    let active_id = id.to_owned();
+    let active_view = view_id.to_owned();
     let row = div()
         .w_full()
         .flex_1()
         .min_h(0.0_f32)
         .overflow_y_scroll()
         .dyn_style(move |style| {
-            if active_state.active_id().as_deref() == Some(active_id.as_str()) {
+            if active_state.active_view_id().as_deref() == Some(active_view.as_str()) {
                 style
             } else {
                 let mut hidden = style;
@@ -10434,21 +10972,18 @@ fn document_row(state: &FolioState, id: &str) -> Div {
                 resize_breakout.set(amount);
             }
         });
-    let Some(tab) = state
-        .tabs
-        .get_untracked()
-        .into_iter()
-        .find(|tab| tab.id == id)
-    else {
-        // The row outlived its tab for one reactive batch. Do not mint a view
-        // id or register handles for a row that is about to disappear.
-        return div().hidden();
-    };
     let folded = tab.folded;
-    let view_id = tab.view_id;
-    let view = buffer.view(&view_id);
+    let view = buffer.view(view_id);
     let row = row.node_ref(view.scroll);
-    let editor = editor_area(state, id, buffer.clone(), view, view_id, breakout, folded);
+    let editor = editor_area(
+        state,
+        id,
+        buffer.clone(),
+        view,
+        view_id.to_owned(),
+        breakout,
+        folded,
+    );
     let links = link_section(state, buffer);
     row.child(
         content
@@ -12527,7 +13062,7 @@ fn page_chrome(state: &FolioState, id: &str) -> Div {
             .on_key_down(move |event| {
                 if event.key == Key::Named(NamedKey::Enter)
                     && !event.modifiers.shift
-                    && !event.modifiers.ctrl
+                    && !event.modifiers.primary()
                     && !event.modifiers.alt
                     && !focused_editor_in_preedit()
                 {
@@ -14182,7 +14717,16 @@ fn info_view(state: &FolioState) -> View {
                 return;
             }
             if focused_text_input() {
-                if event.key == Key::Named(NamedKey::Escape) {
+                if event.key == Key::Named(NamedKey::Tab) {
+                    // Keep Tab inside the modal input instead of letting the
+                    // shell's focus traversal move behind the popup.
+                    event.prevent_default();
+                    event.stop_propagation();
+                    return;
+                }
+                if !event.repeat
+                    && (event.key == Key::Named(NamedKey::Escape) || is_info_toggle_key(event))
+                {
                     event.stop_propagation();
                     event.prevent_default();
                     key_state.close_info();
@@ -14193,11 +14737,10 @@ fn info_view(state: &FolioState) -> View {
             // nothing leaks to the editor, the shell or the host defaults.
             event.stop_propagation();
             event.prevent_default();
-            let primary = event.modifiers.primary();
-            match &event.key {
-                Key::Named(NamedKey::Escape) => key_state.close_info(),
-                key if primary && key.is_char('i') => key_state.close_info(),
-                _ => {}
+            if !event.repeat
+                && (event.key == Key::Named(NamedKey::Escape) || is_info_toggle_key(event))
+            {
+                key_state.close_info();
             }
         })
         .child(panel)
@@ -14460,6 +15003,240 @@ fn delete_view(state: &FolioState) -> View {
     view
 }
 
+/// The built-in `Ctrl+?` shortcut cheat sheet: a quiet two-column card list
+/// grouped by surface, matching the settings/info modal chrome.
+fn shortcuts_view(state: &FolioState) -> View {
+    if !state.shortcuts_open.get() {
+        return div().into_view();
+    }
+    const SECTIONS: &[(&str, &[(&str, &str)])] = &[
+        (
+            "パレット",
+            &[
+                ("開く / 閉じる", "Ctrl+K"),
+                ("見出しジャンプ", "Ctrl+Shift+O"),
+                ("現在のタブで開く", "Enter"),
+                ("背面の新タブで開く", "Shift+Enter"),
+                ("前面の新タブで開く", "Ctrl+Shift+Enter"),
+                ("別ウィンドウへ送る", "Ctrl+Alt+Enter"),
+                ("別ウィンドウで開く", "Alt+Enter"),
+                ("新しいページを作成", "Ctrl+Enter"),
+            ],
+        ),
+        (
+            "タブ",
+            &[
+                ("次のタブ", "Ctrl+Tab / Ctrl+PageDown"),
+                ("前のタブ", "Ctrl+Shift+Tab / Ctrl+PageUp"),
+                ("タブを左へ移動", "Ctrl+Shift+PageUp"),
+                ("タブを右へ移動", "Ctrl+Shift+PageDown"),
+                ("タブを閉じる", "Ctrl+W"),
+                ("閉じたタブを戻す", "Ctrl+Shift+T"),
+                ("新しいタブ（ホーム）", "Ctrl+T"),
+                ("1〜9番目のタブ", "Ctrl+1…9"),
+            ],
+        ),
+        (
+            "ウィンドウ",
+            &[
+                ("新しいウィンドウ", "Ctrl+Shift+N"),
+                ("タブを別ウィンドウへ", "Ctrl+Alt+N"),
+            ],
+        ),
+        (
+            "ページ / 履歴",
+            &[
+                ("新規ページ", "Ctrl+N"),
+                ("今日のデイリー", "Ctrl+D"),
+                ("戻る", "Alt+Left"),
+                ("進む", "Alt+Right"),
+                ("保存", "Ctrl+S"),
+                ("再読み込み", "Ctrl+R"),
+            ],
+        ),
+        (
+            "エディタ",
+            &[
+                ("検索", "Ctrl+F"),
+                ("置換", "Ctrl+H"),
+                ("現在行のタスク切替", "Ctrl+Enter"),
+                ("元に戻す / やり直す", "Ctrl+Z / Ctrl+Shift+Z"),
+                ("ページ情報", "Ctrl+I"),
+                ("設定", "Ctrl+,"),
+                ("ショートカット一覧", "Ctrl+?"),
+            ],
+        ),
+        (
+            "リンククリック",
+            &[
+                ("現在のタブで開く", "クリック"),
+                ("背面の新タブで開く", "Ctrl+クリック / 中クリック"),
+                ("前面の新タブで開く", "Ctrl+Shift+クリック"),
+                ("別ウィンドウへ送る", "Shift+クリック"),
+            ],
+        ),
+    ];
+    let overlay = state.shortcuts_overlay;
+    let close_state = state.clone();
+    let scrim_state = state.clone();
+    let key_state = state.clone();
+    let close_button = div()
+        .size(28.0_f32)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(6.0_f32)
+        .cursor(CursorIcon::Pointer)
+        .hover(|style| style.bg(SURFACE_HOVER))
+        .access(|access| access.role(Role::Button).label("閉じる"))
+        .on_click(move |event| {
+            event.stop_propagation();
+            close_state.close_shortcuts();
+        })
+        .child(icon(icons::CLOSE, 15.0_f32).text_color(TEXT_FAINT));
+    let header = div()
+        .w_full()
+        .h(32.0_f32)
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            text("ショートカット")
+                .font_family(sans())
+                .text_size(TYPE_H2)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT),
+        )
+        .child(close_button);
+    let card = |section: &str, rows: &[(&str, &str)]| -> Div {
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(8.0_f32)
+            .p(14.0_f32)
+            .bg(SURFACE)
+            .rounded(RADIUS_PANEL)
+            .border(1.0_f32)
+            .border_color(HAIRLINE)
+            .child(
+                text(section.to_owned())
+                    .font_family(sans())
+                    .text_size(TYPE_SMALL)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT_MUTED),
+            );
+        for (label, keys) in rows {
+            card = card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0_f32)
+                    .child(
+                        text((*label).to_owned())
+                            .font_family(sans())
+                            .text_size(TYPE_LABEL)
+                            .text_color(TEXT),
+                    )
+                    .child(mono_text(*keys, TYPE_LABEL, TEXT_FAINT)),
+            );
+        }
+        card
+    };
+    let mut left = div()
+        .flex_1()
+        .min_w(0.0_f32)
+        .flex()
+        .flex_col()
+        .gap(16.0_f32);
+    let mut right = div()
+        .flex_1()
+        .min_w(0.0_f32)
+        .flex()
+        .flex_col()
+        .gap(16.0_f32);
+    for (index, (section, rows)) in SECTIONS.iter().enumerate() {
+        if index % 2 == 0 {
+            left = left.child(card(section, rows));
+        } else {
+            right = right.child(card(section, rows));
+        }
+    }
+    let body = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .max_h(680.0_f32)
+        .overflow_y_scroll()
+        .scrollbar_color(Color::TRANSPARENT)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(16.0_f32)
+                .child(left)
+                .child(right),
+        );
+    let panel = div()
+        .w(760.0_f32)
+        .bg(ELEVATED)
+        .rounded(RADIUS_PANEL)
+        .shadow(BoxShadow {
+            offset_x: 0.0_f32,
+            offset_y: 18.0_f32,
+            blur: 44.0_f32,
+            spread: 0.0_f32,
+            color: Color::from_rgba(0x000000aa),
+            inset: false,
+        })
+        .p(20.0_f32)
+        .flex()
+        .flex_col()
+        .gap(16.0_f32)
+        .on_click(|event| event.stop_propagation())
+        .child(header)
+        .child(body);
+    div()
+        .absolute()
+        .left(0.0_f32)
+        .right(0.0_f32)
+        .top(0.0_f32)
+        .bottom(0.0_f32)
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(140.0_f32)
+        .bg(SCRIM)
+        .node_ref(overlay)
+        .focusable()
+        .on_click(move |event| {
+            event.stop_propagation();
+            scrim_state.close_shortcuts();
+        })
+        .on_key_down(move |event| {
+            if focused_editor_in_preedit() {
+                return;
+            }
+            event.prevent_default();
+            event.stop_propagation();
+            if !event.repeat
+                && (event.key == Key::Named(NamedKey::Escape) || is_shortcuts_toggle_key(event))
+            {
+                key_state.close_shortcuts();
+            }
+        })
+        .child(panel)
+        .into_view()
+}
+
 /// The `Ctrl+K` palette (design.md §7 / D-54): one list, no section headings.
 fn palette_view(state: &FolioState) -> View {
     if !state.palette_open.get() {
@@ -14517,7 +15294,6 @@ fn palette_view(state: &FolioState) -> View {
         };
         let items = results_state.palette_items.get();
         let selected = results_state.palette_selected.get();
-        let notice = results_state.palette_notice.get();
         let mut list = div()
             .w_full()
             .flex()
@@ -14528,16 +15304,6 @@ fn palette_view(state: &FolioState) -> View {
             .gap(2.0_f32)
             .max_h(512.0_f32)
             .overflow_y_scroll();
-        if let Some(message) = notice {
-            list = list.child(
-                text(message)
-                    .font_family(sans())
-                    .text_size(TYPE_SMALL)
-                    .text_color(TEXT_MUTED)
-                    .px(10.0_f32)
-                    .py(8.0_f32),
-            );
-        }
         let mut previous_compact = false;
         for (index, item) in items.iter().enumerate() {
             let compact = matches!(
@@ -14552,6 +15318,7 @@ fn palette_view(state: &FolioState) -> View {
                     | PaletteAction::CopyId
                     | PaletteAction::NewWindow
                     | PaletteAction::DetachTab
+                    | PaletteAction::Shortcuts
             );
             let mut row = palette_row(&results_state, index, item, index == selected, highlight);
             if index > 0 && (compact || previous_compact) {
@@ -14590,7 +15357,8 @@ fn palette_view(state: &FolioState) -> View {
                 .child(icon_view)
                 .child(input),
         )
-        .child(results);
+        .child(results)
+        .child(palette_footer(state));
     div()
         .absolute()
         .left(0.0_f32)
@@ -14620,6 +15388,42 @@ fn palette_view(state: &FolioState) -> View {
         .into_view()
 }
 
+/// The palette's bottom notice / key-hint strip. A continuous open or a
+/// failed command shows a short confirmation here; otherwise the visible key
+/// hints match the palette's actual Enter modifiers.
+fn palette_footer(state: &FolioState) -> View {
+    let state = state.clone();
+    dyn_view(move || {
+        let (message, color) = match state.palette_notice.get() {
+            Some(message) => (message, TEXT_MUTED),
+            None => (
+                "Enter 開く · Shift+Enter 背面タブ · Ctrl+Shift+Enter 前面タブ · Ctrl+Alt+Enter 別窓 · Ctrl+Enter 作成"
+                    .to_owned(),
+                TEXT_FAINT,
+            ),
+        };
+        div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(16.0_f32)
+            .py(8.0_f32)
+            .border_t(1.0_f32)
+            .border_color(HAIRLINE)
+            .child(
+                text(message)
+                    .font_family(sans())
+                    .text_size(TYPE_LABEL)
+                    .text_color(color)
+                    .whitespace_nowrap(),
+            )
+            .into_view()
+    })
+    .into_view()
+}
+
 fn palette_row(
     state: &FolioState,
     index: usize,
@@ -14636,7 +15440,9 @@ fn palette_row(
     };
     let click = move |event: &PointerEvent| {
         event.stop_propagation();
-        let gesture = if event.modifiers.primary() {
+        let gesture = if event.modifiers.primary() && event.modifiers.shift {
+            LinkGesture::NewTab
+        } else if event.modifiers.primary() {
             LinkGesture::Background
         } else {
             LinkGesture::Current
@@ -14727,7 +15533,8 @@ fn palette_row(
         | PaletteAction::CopyExpanded
         | PaletteAction::CopyId
         | PaletteAction::NewWindow
-        | PaletteAction::DetachTab => {
+        | PaletteAction::DetachTab
+        | PaletteAction::Shortcuts => {
             let (symbol, icon_color, label_color, label_font) = match &item.action {
                 PaletteAction::Create { .. } => (icons::ADD, ACCENT, ACCENT, sans()),
                 PaletteAction::Daily { .. } => (icons::CALENDAR_TODAY, TEXT_FAINT, TEXT, mono()),
@@ -14736,7 +15543,7 @@ fn palette_row(
                 PaletteAction::CopyPlain | PaletteAction::CopyExpanded | PaletteAction::CopyId => {
                     (icons::CONTENT_COPY, TEXT_MUTED, TEXT, sans())
                 }
-                PaletteAction::NewWindow | PaletteAction::DetachTab => {
+                PaletteAction::NewWindow | PaletteAction::DetachTab | PaletteAction::Shortcuts => {
                     (icons::OPEN_IN_NEW, TEXT_MUTED, TEXT, sans())
                 }
                 _ => (icons::SETTINGS, TEXT_MUTED, TEXT, sans()),
@@ -15106,16 +15913,94 @@ fn calendar_view(state: &FolioState) -> View {
     view
 }
 
+fn is_palette_open_key(event: &KeyboardEvent) -> bool {
+    let m = event.modifiers;
+    m.primary() && !m.alt && !m.shift && event.key.is_char('k')
+}
+
+fn is_palette_headings_key(event: &KeyboardEvent) -> bool {
+    let m = event.modifiers;
+    m.primary() && !m.alt && m.shift && event.key.is_char('o')
+}
+
+fn is_new_window_key(event: &KeyboardEvent) -> bool {
+    let m = event.modifiers;
+    m.primary() && !m.alt && m.shift && event.key.is_char('n')
+}
+
+fn is_detach_tab_key(event: &KeyboardEvent) -> bool {
+    let m = event.modifiers;
+    m.primary() && !m.shift && m.alt && event.key.is_char('n')
+}
+
+fn is_settings_toggle_key(event: &KeyboardEvent) -> bool {
+    let m = event.modifiers;
+    m.primary() && !m.alt && !m.shift && event.key.is_char(',')
+}
+
+fn is_info_toggle_key(event: &KeyboardEvent) -> bool {
+    let m = event.modifiers;
+    m.primary() && !m.alt && !m.shift && event.key.is_char('i')
+}
+
+fn is_shortcuts_toggle_key(event: &KeyboardEvent) -> bool {
+    let m = event.modifiers;
+    m.primary() && !m.alt && ((m.shift && event.key.is_char('/')) || event.key.is_char('?'))
+}
+
+/// Shell shortcuts that stay active while the palette is open: its own toggle
+/// keys and the window commands whose hints the palette shows. Returns true
+/// when the event was consumed. Called before the palette's generic
+/// `stop_propagation`, and also from the root fallback branch.
+fn palette_modal_shortcut(state: &FolioState, event: &KeyboardEvent) -> bool {
+    if is_palette_open_key(event) || is_palette_headings_key(event) {
+        event.prevent_default();
+        event.stop_propagation();
+        if !event.repeat {
+            state.close_palette();
+        }
+        return true;
+    }
+    if is_new_window_key(event) {
+        event.prevent_default();
+        event.stop_propagation();
+        if !event.repeat {
+            state.close_palette();
+            state.open_new_window();
+        }
+        return true;
+    }
+    if is_detach_tab_key(event) {
+        event.prevent_default();
+        event.stop_propagation();
+        if !event.repeat {
+            state.close_palette();
+            state.detach_active_tab();
+        }
+        return true;
+    }
+    false
+}
+
 fn palette_handle_key(state: &FolioState, event: &KeyboardEvent) {
     // The palette owns the keyboard while open; typing still reaches the
     // input because only handled keys call `prevent_default`.
-    event.stop_propagation();
     // An active IME composition owns Escape, Enter and the navigation keys;
     // the palette must not close or execute an item mid-composition.
     if focused_editor_in_preedit() {
+        event.stop_propagation();
         return;
     }
+    // Toggle and hinted window commands are handled before the palette's
+    // blanket `stop_propagation`, so the input's handler can close the palette
+    // (and the root branch does not reopen it).
+    if palette_modal_shortcut(state, event) {
+        return;
+    }
+    event.stop_propagation();
     let primary = event.modifiers.primary();
+    let shift = event.modifiers.shift;
+    let alt = event.modifiers.alt;
     match &event.key {
         Key::Named(NamedKey::Escape) => {
             event.prevent_default();
@@ -15131,27 +16016,29 @@ fn palette_handle_key(state: &FolioState, event: &KeyboardEvent) {
         }
         Key::Named(NamedKey::Enter) => {
             event.prevent_default();
-            if primary {
-                state.palette_execute_create();
-            } else if event.modifiers.shift {
-                state.palette_execute_selected_new_tab();
-            } else {
-                state.palette_execute_selected();
+            match (primary, shift, alt) {
+                (false, false, false) => state.palette_execute_selected(),
+                (false, true, false) => state.palette_execute_selected_background(),
+                (true, true, false) => state.palette_execute_selected_new_tab(),
+                (true, false, true) => state.palette_execute_selected_send_to_window(),
+                (false, false, true) => state.palette_execute_selected_new_window(),
+                (true, false, false) => state.palette_execute_create(),
+                _ => {}
             }
         }
-        key if primary && key.is_char('d') => {
+        key if primary && !alt && !shift && key.is_char('d') => {
             event.prevent_default();
             state.palette_execute_today();
         }
-        key if primary && key.is_char('n') => {
+        key if primary && !alt && !shift && key.is_char('n') => {
             event.prevent_default();
             state.palette_move(1);
         }
-        key if primary && key.is_char('p') => {
+        key if primary && !alt && !shift && key.is_char('p') => {
             event.prevent_default();
             state.palette_move(-1);
         }
-        key if primary && key.is_char('t') => {
+        key if primary && !alt && !shift && key.is_char('t') => {
             event.prevent_default();
             state.close_palette();
             state.open_home();
@@ -15218,15 +16105,26 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     if focused_editor_in_preedit() {
         return;
     }
-    // The palette and the calendar are modal: while either is open it owns the
-    // keyboard and no shell shortcut fires behind it.
-    let ctrl = event.modifiers.ctrl;
-    let alt = event.modifiers.alt;
+    // The palette and the other surfaces are modal: while one is open it owns
+    // the keyboard and no shell shortcut fires behind it.
     let primary = event.modifiers.primary();
+    let alt = event.modifiers.alt;
+    let shift = event.modifiers.shift;
     if state.lightbox.get_untracked().is_some() {
         event.prevent_default();
-        if event.key == Key::Named(NamedKey::Escape) {
+        event.stop_propagation();
+        if event.key == Key::Named(NamedKey::Escape) && !event.repeat {
             state.close_lightbox();
+        }
+        return;
+    }
+    if state.shortcuts_open.get_untracked() {
+        event.prevent_default();
+        event.stop_propagation();
+        if !event.repeat
+            && (event.key == Key::Named(NamedKey::Escape) || is_shortcuts_toggle_key(event))
+        {
+            state.close_shortcuts();
         }
         return;
     }
@@ -15235,6 +16133,9 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         // instead of being swallowed by the root branch.
         if state.palette_input.get().is_some() {
             state.palette_input.focus();
+        }
+        if palette_modal_shortcut(state, event) {
+            return;
         }
         if event.key == Key::Named(NamedKey::Tab)
             || event.key == Key::Named(NamedKey::Enter)
@@ -15245,6 +16146,11 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         if event.key == Key::Named(NamedKey::Escape) {
             event.prevent_default();
             state.close_palette();
+        }
+        // Defense in depth: if focus ever lands outside the palette input,
+        // printable keys must not leak into the editor behind the modal.
+        if matches!(event.key, Key::Character(_)) {
+            event.prevent_default();
         }
         return;
     }
@@ -15286,7 +16192,9 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     if state.settings.open.get_untracked() {
         event.prevent_default();
         event.stop_propagation();
-        if event.key == Key::Named(NamedKey::Escape) || (primary && event.key.is_char(',')) {
+        if event.key == Key::Named(NamedKey::Escape)
+            || (!event.repeat && is_settings_toggle_key(event))
+        {
             if state.settings.picker.get_untracked().is_some() {
                 state.settings.close_picker();
             } else {
@@ -15300,17 +16208,30 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         // the modal: their own key handlers edit/commit/cancel, while the modal
         // still blocks every shell shortcut below.
         if focused_text_input() {
+            if event.key == Key::Named(NamedKey::Tab) {
+                // Trap Tab so focus cannot fall through to the shell behind
+                // the information modal.
+                event.prevent_default();
+                event.stop_propagation();
+            } else if !event.repeat && is_info_toggle_key(event) {
+                event.prevent_default();
+                event.stop_propagation();
+                state.close_info();
+            }
             return;
         }
         event.prevent_default();
-        if event.key == Key::Named(NamedKey::Escape) || (primary && event.key.is_char('i')) {
+        event.stop_propagation();
+        if !event.repeat && (event.key == Key::Named(NamedKey::Escape) || is_info_toggle_key(event))
+        {
             state.close_info();
         }
         return;
     }
     if state.delete_open.get_untracked() {
         event.prevent_default();
-        if event.key == Key::Named(NamedKey::Escape) {
+        event.stop_propagation();
+        if event.key == Key::Named(NamedKey::Escape) && !event.repeat {
             state.close_delete();
         }
         return;
@@ -15321,7 +16242,9 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         return;
     }
     if !primary
-        && !event.modifiers.alt
+        && !shift
+        && !alt
+        && !event.modifiers.logo
         && !focused_text_input()
         && let Key::Character(text) = &event.key
         && (text == "j" || text == "k")
@@ -15358,53 +16281,86 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         && event.key == Key::Named(NamedKey::Enter)
     {
         event.prevent_default();
-        state.find_step(!event.modifiers.shift);
+        state.find_step(!shift);
         if state.find.query_input.get().is_some() {
             state.find.query_input.focus();
         }
         return;
     }
-    if primary && event.key.is_char('f') {
+    if is_shortcuts_toggle_key(event) {
+        event.prevent_default();
+        if !event.repeat {
+            state.toggle_shortcuts();
+        }
+        return;
+    }
+    if primary && !alt && !shift && event.key.is_char('f') {
         event.prevent_default();
         state.open_find(false);
         return;
     }
-    if primary && event.key.is_char('h') {
+    if primary && !alt && !shift && event.key.is_char('h') {
         event.prevent_default();
         state.open_find(true);
         return;
     }
-    if primary && !event.modifiers.alt && event.key.is_char('v') && state.paste_clipboard_image() {
+    if primary && !alt && !shift && event.key.is_char('v') && state.paste_clipboard_image() {
         event.prevent_default();
         return;
     }
-    if primary && event.key.is_char('k') {
+    if is_palette_open_key(event) {
         event.prevent_default();
-        state.open_palette();
-    } else if primary && event.key.is_char(',') {
+        if !event.repeat {
+            state.open_palette();
+        }
+    } else if is_settings_toggle_key(event) {
         event.prevent_default();
-        state.open_settings();
-    } else if primary && event.modifiers.shift && event.key.is_char('n') {
+        if !event.repeat {
+            state.open_settings();
+        }
+    } else if is_new_window_key(event) {
         event.prevent_default();
-        state.open_new_window();
-    } else if primary && event.modifiers.alt && event.key.is_char('n') {
+        if !event.repeat {
+            state.open_new_window();
+        }
+    } else if is_detach_tab_key(event) {
         event.prevent_default();
-        state.detach_active_tab();
-    } else if primary && event.modifiers.shift && event.key.is_char('o') {
+        if !event.repeat {
+            state.detach_active_tab();
+        }
+    } else if is_palette_headings_key(event) {
         event.prevent_default();
-        state.open_palette_headings();
-    } else if primary && event.key.is_char('d') {
+        if !event.repeat {
+            state.open_palette_headings();
+        }
+    } else if primary && !alt && !shift && event.key.is_char('d') {
         event.prevent_default();
         state.refresh_today();
         let date = iso_date(state.today.get_untracked());
         state.open_daily_page(&date, LinkGesture::Current);
-    } else if primary && event.key.is_char('i') {
+    } else if is_info_toggle_key(event) {
         event.prevent_default();
-        state.toggle_info();
-    } else if ctrl && event.key.is_char('w') {
+        if !event.repeat {
+            state.toggle_info();
+        }
+    } else if primary && !alt && !shift && event.key.is_char('w') {
         event.prevent_default();
         state.close_tab(state.active_index());
-    } else if ctrl
+    } else if primary
+        && !alt
+        && shift
+        && (event.key == Key::Named(NamedKey::PageUp)
+            || event.key == Key::Named(NamedKey::PageDown))
+    {
+        event.prevent_default();
+        let delta = if event.key == Key::Named(NamedKey::PageUp) {
+            -1
+        } else {
+            1
+        };
+        state.move_active_tab(delta);
+    } else if primary
+        && !alt
         && (event.key == Key::Named(NamedKey::Tab)
             || event.key == Key::Named(NamedKey::PageDown)
             || event.key == Key::Named(NamedKey::PageUp))
@@ -15413,7 +16369,8 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         let length = state.tabs.get_untracked().len();
         if length > 1 {
             let current = state.active_index();
-            let reverse = event.modifiers.shift || event.key == Key::Named(NamedKey::PageUp);
+            let reverse = event.key == Key::Named(NamedKey::PageUp)
+                || (event.key == Key::Named(NamedKey::Tab) && shift);
             let next = if reverse {
                 (current + length - 1) % length
             } else {
@@ -15421,31 +16378,32 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
             };
             state.switch_tab(next);
         }
-    } else if ctrl
+    } else if primary
         && !alt
+        && !shift
         && let Some(number) = shortcut_digit(&event.key)
     {
         event.prevent_default();
         state.switch_to_numbered_tab(number);
-    } else if alt && event.key == Key::Named(NamedKey::ArrowLeft) {
+    } else if alt && !primary && !shift && event.key == Key::Named(NamedKey::ArrowLeft) {
         event.prevent_default();
         state.back();
-    } else if alt && event.key == Key::Named(NamedKey::ArrowRight) {
+    } else if alt && !primary && !shift && event.key == Key::Named(NamedKey::ArrowRight) {
         event.prevent_default();
         state.forward();
-    } else if ctrl && event.key.is_char('s') {
+    } else if primary && !alt && !shift && event.key.is_char('s') {
         event.prevent_default();
         state.save_active();
-    } else if ctrl && event.key.is_char('n') {
+    } else if primary && !alt && !shift && event.key.is_char('n') {
         event.prevent_default();
         state.new_page();
-    } else if ctrl && event.modifiers.shift && event.key.is_char('t') {
+    } else if primary && !alt && shift && event.key.is_char('t') {
         event.prevent_default();
         state.reopen_closed_tab();
-    } else if ctrl && event.key.is_char('t') {
+    } else if primary && !alt && !shift && event.key.is_char('t') {
         event.prevent_default();
         state.open_home();
-    } else if ctrl && event.key.is_char('r') {
+    } else if primary && !alt && !shift && event.key.is_char('r') {
         event.prevent_default();
         state.refresh_summaries();
     }
@@ -16793,6 +17751,10 @@ mod tests {
     }
 
     fn shortcut_with(ui: &mut Ui, ch: &str, modifiers: Modifiers) {
+        shortcut_with_repeat(ui, ch, modifiers, false);
+    }
+
+    fn shortcut_with_repeat(ui: &mut Ui, ch: &str, modifiers: Modifiers, repeat: bool) {
         let key = Key::Character(ch.to_owned());
         for pressed in [true, false] {
             ui.handle_event(WindowEvent::Key(KeyEvent {
@@ -16800,9 +17762,14 @@ mod tests {
                 text: None,
                 modifiers,
                 pressed,
-                repeat: false,
+                repeat,
             }));
         }
+        ui.update();
+    }
+
+    fn focus_window(ui: &mut Ui, focused: bool) {
+        ui.handle_event(WindowEvent::Focused(focused));
         ui.update();
     }
 
@@ -17248,11 +18215,31 @@ mod tests {
         needle: &str,
         modifiers: Modifiers,
     ) {
+        click_editor_text_with_button(
+            ui,
+            state,
+            id,
+            row,
+            needle,
+            modifiers,
+            PointerButton::Primary,
+        );
+    }
+
+    fn click_editor_text_with_button(
+        ui: &mut Ui,
+        state: &FolioState,
+        id: &str,
+        row: usize,
+        needle: &str,
+        modifiers: Modifiers,
+        button: PointerButton,
+    ) {
         let point = editor_text_point(state, id, row, needle);
         for pressed in [true, false] {
             ui.handle_event(WindowEvent::PointerButton {
                 position: point,
-                button: PointerButton::Primary,
+                button,
                 pressed,
                 modifiers,
                 time: if pressed { 0 } else { 5 },
@@ -24559,7 +25546,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_shift_enter_opens_page_and_create_rows_in_new_tabs() {
+    fn palette_shift_enter_opens_a_background_tab_and_keeps_the_palette() {
         let source = FakeSource::new(&[
             ("p1", "Alpha", "a"),
             ("p2", "Beta", "b"),
@@ -24567,6 +25554,34 @@ mod tests {
         ]);
         let state = FolioState::new(source.clone(), true);
         let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        state.set_palette_query("a");
+        advance_ui(&mut ui, 200);
+        state.palette_selected.set(1);
+        ui.update();
+        let selected_before = state.palette_selected.get_untracked();
+        assert_eq!(state.palette_query.get_untracked(), "a");
+
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+
+        assert!(
+            state.palette_open.get_untracked(),
+            "Shift+Enter keeps the palette open for consecutive opens"
+        );
+        assert_eq!(state.palette_query.get_untracked(), "a");
+        assert_eq!(
+            state.palette_selected.get_untracked(),
+            selected_before,
+            "the highlighted row stays where it was"
+        );
         assert_eq!(
             state
                 .tabs
@@ -24574,12 +25589,22 @@ mod tests {
                 .iter()
                 .map(|tab| tab.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["p1"]
+            vec!["p1", "p2"],
+            "Shift+Enter appends a background tab without replacing the current one"
         );
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p1"),
+            "the active tab does not move"
+        );
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("新しいタブで開きました")
+        );
+        assert_eq!(focused_node(), state.palette_input.get());
 
-        // A page candidate in a new tab keeps the current tab untouched.
-        shortcut(&mut ui, "k");
-        state.set_palette_query("Beta");
+        // The create row also opens in a background tab and keeps the palette.
+        state.set_palette_query("Delta");
         ui.update();
         press_named(
             &mut ui,
@@ -24589,6 +25614,28 @@ mod tests {
                 ..Modifiers::default()
             },
         );
+        ui.update();
+        assert!(state.palette_open.get_untracked());
+        assert_eq!(state.palette_query.get_untracked(), "Delta");
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+        let tabs = state.tabs.get_untracked();
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[2].title, "Delta");
+    }
+
+    #[test]
+    fn palette_ctrl_shift_enter_opens_a_foreground_tab_and_closes() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "a"),
+            ("p2", "Beta", "b"),
+            ("p3", "Gamma", "c"),
+        ]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        state.set_palette_query("Beta");
+        ui.update();
+        press_named(&mut ui, NamedKey::Enter, Modifiers::PRIMARY.with_shift());
         ui.update();
         assert!(!state.palette_open.get_untracked());
         assert_eq!(
@@ -24598,42 +25645,217 @@ mod tests {
                 .iter()
                 .map(|tab| tab.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["p1", "p2"],
-            "Shift+Enter appends a tab instead of replacing the current one"
+            vec!["p1", "p2"]
         );
         assert_eq!(state.active_id_untracked().as_deref(), Some("p2"));
+    }
 
-        // The create row does the same and opens the new page in its own tab.
-        shortcut(&mut ui, "k");
-        state.set_palette_query("Delta");
-        ui.update();
-        let items = state.palette_items.get_untracked();
-        assert!(
-            matches!(
-                items
-                    .get(state.palette_selected.get_untracked())
-                    .map(|item| &item.action),
-                Some(PaletteAction::Create { title }) if title == "Delta"
-            ),
-            "the create row is selected"
+    #[test]
+    fn palette_ctrl_alt_enter_sends_to_the_mru_other_window_and_keeps_the_palette() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "a"),
+            ("p2", "Beta", "b"),
+            ("p3", "Gamma", "c"),
+            ("p4", "Delta", "d"),
+        ]);
+        let state1 = FolioState::new(source.clone(), true);
+        let mut ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p2", "Beta", "page");
+        let mut ui2 = mount(state2.clone());
+        let state3 = state1.window_opening("p3", "Gamma", "page");
+        let mut ui3 = mount(state3.clone());
+        for ui in [&mut ui1, &mut ui2, &mut ui3] {
+            focus_window(ui, false);
+        }
+        focus_window(&mut ui3, true);
+        focus_window(&mut ui2, true);
+        focus_window(&mut ui1, true);
+        let _ = anti_webui::core::window::take_opens();
+
+        shortcut(&mut ui1, "k");
+        state1.set_palette_query("Delta");
+        ui1.update();
+        let selected_before = state1.palette_selected.get_untracked();
+        press_named(
+            &mut ui1,
+            NamedKey::Enter,
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
         );
+        ui1.update();
+
+        assert!(
+            state1.palette_open.get_untracked(),
+            "sending to an existing window keeps the palette open"
+        );
+        assert_eq!(state1.palette_query.get_untracked(), "Delta");
+        assert_eq!(state1.palette_selected.get_untracked(), selected_before);
+        assert_eq!(
+            state1.palette_notice.get_untracked().as_deref(),
+            Some("別ウィンドウへ送りました")
+        );
+        assert_eq!(
+            state1
+                .tabs
+                .get_untracked()
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1"],
+            "the sending window adds no tab"
+        );
+        assert_eq!(state1.active_id_untracked().as_deref(), Some("p1"));
+        assert_eq!(focused_node(), state1.palette_input.get());
+        assert!(
+            state2.tabs.get_untracked().iter().any(|tab| tab.id == "p4"),
+            "the MRU second window receives the background tab"
+        );
+        assert_eq!(
+            state2.active_id_untracked().as_deref(),
+            Some("p2"),
+            "the other window's active tab does not move"
+        );
+        assert!(
+            state3.tabs.get_untracked().iter().all(|tab| tab.id != "p4"),
+            "a less recently focused window is not chosen"
+        );
+        assert!(
+            anti_webui::core::window::take_opens().is_empty(),
+            "no new window is created when another window exists"
+        );
+    }
+
+    #[test]
+    fn palette_ctrl_alt_enter_creates_a_window_when_it_is_the_only_one() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a"), ("p2", "Beta", "b")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let _ = anti_webui::core::window::take_opens();
+        shortcut(&mut ui, "k");
+        state.set_palette_query("Beta");
+        ui.update();
         press_named(
             &mut ui,
             NamedKey::Enter,
             Modifiers {
-                shift: true,
+                ctrl: true,
+                alt: true,
                 ..Modifiers::default()
             },
         );
         ui.update();
-        let tabs = state.tabs.get_untracked();
-        assert_eq!(tabs.len(), 3);
-        assert_eq!(tabs[0].id, "p1");
-        assert_eq!(tabs[1].id, "p2");
-        assert_eq!(tabs[2].title, "Delta");
+        assert!(
+            !state.palette_open.get_untracked(),
+            "creating the only other window closes the palette"
+        );
+        let opens = anti_webui::core::window::take_opens();
+        assert_eq!(opens.len(), 1, "a new window is requested");
+        assert!(
+            state.all_tabs().iter().any(|tab| tab.id == "p2"),
+            "the requested window opens the page"
+        );
+    }
+
+    #[test]
+    fn palette_alt_enter_opens_a_new_window_and_closes() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a"), ("p2", "Beta", "b")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        let _ = anti_webui::core::window::take_opens();
+        shortcut(&mut ui, "k");
+        state.set_palette_query("Beta");
+        ui.update();
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert!(!state.palette_open.get_untracked());
+        let opens = anti_webui::core::window::take_opens();
+        assert_eq!(opens.len(), 1);
+        assert!(state.all_tabs().iter().any(|tab| tab.id == "p2"));
+    }
+
+    #[test]
+    fn palette_toggle_keys_close_and_ignore_repeat() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        shortcut(&mut ui, "k");
+        assert!(state.palette_open.get_untracked());
+        shortcut_with_repeat(&mut ui, "k", Modifiers::PRIMARY, true);
+        assert!(
+            state.palette_open.get_untracked(),
+            "a repeated Ctrl+K must not close the palette"
+        );
+        shortcut_with(&mut ui, "k", Modifiers::PRIMARY);
+        assert!(
+            !state.palette_open.get_untracked(),
+            "Ctrl+K toggles the open palette closed"
+        );
+
+        shortcut_with(&mut ui, "o", Modifiers::PRIMARY.with_shift());
+        assert!(state.palette_open.get_untracked());
+        shortcut_with_repeat(&mut ui, "o", Modifiers::PRIMARY.with_shift(), true);
+        assert!(
+            state.palette_open.get_untracked(),
+            "a repeated Ctrl+Shift+O must not close the palette"
+        );
+        shortcut_with(&mut ui, "o", Modifiers::PRIMARY.with_shift());
+        assert!(
+            !state.palette_open.get_untracked(),
+            "Ctrl+Shift+O toggles the open palette closed"
+        );
+    }
+
+    #[test]
+    fn palette_window_shortcut_hints_execute_while_open() {
+        let source = FakeSource::new(&[("p1", "Alpha", "a"), ("p2", "Beta", "b")]);
+        let state = FolioState::new(source, true);
+        state.open("p2", "Beta", "page", true);
+        let mut ui = mount(state.clone());
+        let _ = anti_webui::core::window::take_opens();
+
+        shortcut(&mut ui, "k");
+        shortcut_with(&mut ui, "n", Modifiers::PRIMARY.with_shift());
+        assert!(!state.palette_open.get_untracked());
         assert_eq!(
-            state.active_id_untracked().as_deref(),
-            Some(tabs[2].id.as_str())
+            anti_webui::core::window::take_opens().len(),
+            1,
+            "Ctrl+Shift+N opens a new window while the palette is shown"
+        );
+
+        shortcut(&mut ui, "k");
+        shortcut_with(
+            &mut ui,
+            "n",
+            Modifiers {
+                alt: true,
+                ..Modifiers::PRIMARY
+            },
+        );
+        assert!(!state.palette_open.get_untracked());
+        assert_eq!(
+            anti_webui::core::window::take_opens().len(),
+            1,
+            "Ctrl+Alt+N detaches the active tab while the palette is shown"
+        );
+        assert_eq!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p2"]
         );
     }
 
@@ -38347,5 +39569,397 @@ mod tests {
         );
         assert_eq!(buffer.text.get_untracked(), body);
         assert!(!buffer.text.get_untracked().starts_with('\n'));
+    }
+    #[test]
+    fn ctrl_shift_page_keys_reorder_tabs_and_normal_keys_switch() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "a"),
+            ("p2", "Beta", "b"),
+            ("p3", "Gamma", "c"),
+        ]);
+        let state = FolioState::new(source, true);
+        state.open("p2", "Beta", "page", true);
+        state.open("p3", "Gamma", "page", true);
+        let mut ui = mount(state.clone());
+        let ids = |state: &FolioState| {
+            state
+                .tabs
+                .get_untracked()
+                .into_iter()
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&state), vec!["p1", "p2", "p3"]);
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+
+        let reorder = Modifiers::PRIMARY.with_shift();
+        press_named(&mut ui, NamedKey::PageDown, reorder);
+        assert_eq!(ids(&state), vec!["p2", "p1", "p3"]);
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p1"),
+            "the moved tab stays active"
+        );
+        assert_eq!(state.active_index(), 1);
+
+        press_named(&mut ui, NamedKey::PageUp, reorder);
+        assert_eq!(ids(&state), vec!["p1", "p2", "p3"]);
+        assert_eq!(state.active_index(), 0);
+        press_named(&mut ui, NamedKey::PageUp, reorder);
+        assert_eq!(
+            ids(&state),
+            vec!["p1", "p2", "p3"],
+            "the first tab cannot move left"
+        );
+
+        press_named(&mut ui, NamedKey::PageDown, reorder);
+        press_named(&mut ui, NamedKey::PageDown, reorder);
+        assert_eq!(ids(&state), vec!["p2", "p3", "p1"]);
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+        press_named(&mut ui, NamedKey::PageDown, reorder);
+        assert_eq!(
+            ids(&state),
+            vec!["p2", "p3", "p1"],
+            "the last tab cannot move right"
+        );
+
+        state.switch_tab(0);
+        press_named(&mut ui, NamedKey::PageDown, Modifiers::PRIMARY);
+        assert_eq!(
+            state.active_index(),
+            1,
+            "Ctrl+PageDown selects the next tab"
+        );
+        press_named(&mut ui, NamedKey::PageUp, Modifiers::PRIMARY);
+        assert_eq!(
+            state.active_index(),
+            0,
+            "Ctrl+PageUp selects the previous tab"
+        );
+        press_named(&mut ui, NamedKey::Tab, Modifiers::PRIMARY.with_shift());
+        assert_eq!(
+            state.active_index(),
+            2,
+            "Ctrl+Shift+Tab wraps to the previous tab"
+        );
+    }
+
+    #[test]
+    fn primary_shift_click_opens_a_foreground_tab_and_middle_click_a_background_tab() {
+        let source = FakeSource::new(&[("p1", "One", "[[Two]]"), ("p2", "Two", "two body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        click_editor_text(
+            &mut ui,
+            &state,
+            "p1",
+            0,
+            "Two",
+            Modifiers::PRIMARY.with_shift(),
+        );
+        assert_eq!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1", "p2"]
+        );
+        assert_eq!(
+            state.active_id_untracked().as_deref(),
+            Some("p2"),
+            "Ctrl+Shift+click opens the new tab in the foreground"
+        );
+
+        let source = FakeSource::new(&[("p1", "One", "[[Two]]"), ("p2", "Two", "two body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        click_editor_text_with_button(
+            &mut ui,
+            &state,
+            "p1",
+            0,
+            "Two",
+            Modifiers::default(),
+            PointerButton::Middle,
+        );
+        assert_eq!(
+            state
+                .tabs
+                .get_untracked()
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1", "p2"],
+            "a middle click (or three-finger tap) opens a background tab"
+        );
+        assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn shift_click_sends_the_page_to_the_mru_other_window() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "[[Two]]"),
+            ("p2", "Two", "two body"),
+            ("p3", "Three", "three body"),
+        ]);
+        let state1 = FolioState::new(source, true);
+        let mut ui1 = mount(state1.clone());
+        let state2 = state1.window_opening("p3", "Three", "page");
+        let mut ui2 = mount(state2.clone());
+        focus_window(&mut ui2, false);
+        focus_window(&mut ui1, false);
+        focus_window(&mut ui1, true);
+        let _ = anti_webui::core::window::take_opens();
+
+        click_editor_text(
+            &mut ui1,
+            &state1,
+            "p1",
+            0,
+            "Two",
+            Modifiers::default().with_shift(),
+        );
+        assert_eq!(state1.tabs.get_untracked().len(), 1);
+        assert_eq!(state1.active_id_untracked().as_deref(), Some("p1"));
+        assert_eq!(state2.active_id_untracked().as_deref(), Some("p3"));
+        assert!(
+            state2.tabs.get_untracked().iter().any(|tab| tab.id == "p2"),
+            "Shift+click adds a background tab to the other window"
+        );
+        assert!(
+            anti_webui::core::window::take_opens().is_empty(),
+            "an existing other window is reused instead of creating one"
+        );
+    }
+
+    #[test]
+    fn ctrl_question_opens_the_cheat_sheet_blocks_background_and_toggles() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut_with(&mut ui, "/", Modifiers::PRIMARY.with_shift());
+        assert!(state.shortcuts_open.get_untracked());
+        let text = visible_text();
+        for expected in [
+            "ショートカット",
+            "パレット",
+            "タブ",
+            "ウィンドウ",
+            "リンククリック",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+        assert_eq!(focused_node(), state.shortcuts_overlay.get());
+
+        // No shell shortcut or typing may pass through the modal.
+        let tabs_before = state.tabs.get_untracked().len();
+        shortcut_with(&mut ui, "w", Modifiers::PRIMARY);
+        assert_eq!(state.tabs.get_untracked().len(), tabs_before);
+        type_text(&mut ui, "X");
+        shortcut_with(&mut ui, "k", Modifiers::PRIMARY);
+        shortcut(&mut ui, "i");
+        assert!(state.shortcuts_open.get_untracked());
+        assert!(!state.palette_open.get_untracked());
+        assert!(!state.info_open.get_untracked());
+        assert_eq!(buffer_of(&state, "p1").text.get_untracked(), "body");
+
+        press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+        assert!(!state.shortcuts_open.get_untracked());
+        assert_eq!(focused_node(), buffer_of(&state, "p1").host.get());
+
+        // Ctrl+? works with either key representation and ignores repeats.
+        shortcut_with(&mut ui, "?", Modifiers::PRIMARY);
+        assert!(state.shortcuts_open.get_untracked());
+        shortcut_with_repeat(&mut ui, "?", Modifiers::PRIMARY, true);
+        assert!(state.shortcuts_open.get_untracked());
+        shortcut_with(&mut ui, "?", Modifiers::PRIMARY);
+        assert!(!state.shortcuts_open.get_untracked());
+    }
+
+    #[test]
+    fn palette_shortcut_command_opens_the_cheat_sheet() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        state.set_palette_query("ショートカット");
+        ui.update();
+        let items = state.palette_items.get_untracked();
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item.action, PaletteAction::Shortcuts)),
+            "the palette offers the shortcut list command"
+        );
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        assert!(!state.palette_open.get_untracked());
+        assert!(state.shortcuts_open.get_untracked());
+        shortcut_with(&mut ui, "?", Modifiers::PRIMARY);
+        assert!(!state.shortcuts_open.get_untracked());
+    }
+
+    #[test]
+    fn ctrl_i_comma_and_question_ignore_repeat_while_toggling() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        shortcut(&mut ui, "i");
+        assert!(state.info_open.get_untracked());
+        shortcut_with_repeat(&mut ui, "i", Modifiers::PRIMARY, true);
+        assert!(
+            state.info_open.get_untracked(),
+            "a repeated Ctrl+I must not close the info modal"
+        );
+        shortcut(&mut ui, "i");
+        assert!(!state.info_open.get_untracked());
+
+        shortcut(&mut ui, ",");
+        assert!(state.settings.open.get_untracked());
+        shortcut_with_repeat(&mut ui, ",", Modifiers::PRIMARY, true);
+        assert!(
+            state.settings.open.get_untracked(),
+            "a repeated Ctrl+, must not close settings"
+        );
+        shortcut(&mut ui, ",");
+        assert!(!state.settings.open.get_untracked());
+    }
+
+    #[test]
+    fn info_modal_inputs_trap_tab() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        {
+            let mut summaries = source.summaries.borrow_mut();
+            summaries[0].attributes = vec![Attribute {
+                namespace: "user".to_owned(),
+                key: "status".to_owned(),
+                value: json!("進行中"),
+                ..Default::default()
+            }];
+            let mut workspaces = source.workspaces.borrow_mut();
+            let workspace = workspaces.get_mut("p1").expect("p1");
+            workspace.info.attributes = summaries[0].attributes.clone();
+            workspace.page.attributes = summaries[0].attributes.clone();
+        }
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "i");
+        ui.update();
+        let value = find_text_node("進行中").expect("status value");
+        click_node(&mut ui, value);
+        ui.update();
+        assert_eq!(focused_node(), state.property_edit_input.get());
+
+        press_named(&mut ui, NamedKey::Tab, Modifiers::default());
+        assert!(
+            state.info_open.get_untracked(),
+            "Tab keeps the information modal open"
+        );
+        assert_eq!(
+            focused_node(),
+            state.property_edit_input.get(),
+            "Tab stays in the modal input instead of escaping behind it"
+        );
+        press_named(
+            &mut ui,
+            NamedKey::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(focused_node(), state.property_edit_input.get());
+    }
+
+    #[test]
+    fn palette_heading_jump_opens_another_tab_at_the_heading() {
+        let body = "# Top\n\nintro\n\n## Section\n\ntext\n";
+        let source = FakeSource::new(&[("p1", "Page", body)]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut_with(&mut ui, "o", Modifiers::PRIMARY.with_shift());
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        press_named(&mut ui, NamedKey::Enter, Modifiers::PRIMARY.with_shift());
+        ui.update();
+        assert!(!state.palette_open.get_untracked());
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+        assert_eq!(state.active_index(), 1);
+        assert_eq!(state.tabs.get_untracked()[1].id, "p1");
+        let expected = line_start_offset(body, 5);
+        let (_, _, view) = state.active_view().expect("active view");
+        assert_eq!(
+            view.editor.with(|editor| editor.selection_range()),
+            Some((expected, expected)),
+            "the new tab lands on the chosen heading"
+        );
+    }
+
+    #[test]
+    fn palette_heading_shift_enter_opens_a_background_tab_at_the_heading() {
+        let body = "# Top\n\nintro\n\n## Section\n\ntext\n";
+        let source = FakeSource::new(&[("p1", "Page", body)]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+        shortcut_with(&mut ui, "o", Modifiers::PRIMARY.with_shift());
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        press_named(
+            &mut ui,
+            NamedKey::Enter,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.update();
+        assert!(state.palette_open.get_untracked());
+        assert_eq!(state.tabs.get_untracked().len(), 2);
+        assert_eq!(state.active_index(), 0);
+
+        state.switch_tab(1);
+        ui.update();
+        let expected = line_start_offset(body, 5);
+        let (_, _, view) = state.active_view().expect("active view");
+        assert_eq!(
+            view.editor.with(|editor| editor.selection_range()),
+            Some((expected, expected)),
+            "activating the background tab lands on the heading"
+        );
+    }
+
+    #[test]
+    fn focus_active_editor_falls_back_to_the_root_when_no_editor_is_available() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let state = FolioState::new(source, true);
+        let mut ui = mount(state.clone());
+
+        buffer_of(&state, "p1")
+            .load_error
+            .set(Some("failed".to_owned()));
+        ui.update();
+        state.root.blur();
+        ui.update();
+        state.focus_active_editor();
+        ui.update();
+        assert_eq!(
+            focused_node(),
+            state.root.get(),
+            "a load error returns focus to the shell root"
+        );
+
+        let empty = FakeSource::new(&[]);
+        let empty_state = FolioState::new(empty, true);
+        let mut empty_ui = mount(empty_state.clone());
+        empty_state.root.blur();
+        empty_ui.update();
+        empty_state.focus_active_editor();
+        empty_ui.update();
+        assert_eq!(
+            focused_node(),
+            empty_state.root.get(),
+            "no active tab still reserves a focus target"
+        );
     }
 }
