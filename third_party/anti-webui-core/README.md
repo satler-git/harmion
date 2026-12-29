@@ -11,9 +11,13 @@ Changes from upstream:
   caret placement. `PointerKind::Down` is dispatched to listeners first; a
   claimed press skips focus and starts an `EditorPending` drag that places the
   caret only after 4 logical pixels of movement (so activating a link does not
-  reflow the line). Focus changes applied during pointer-down ensure layout
-  first, pending focus is applied after `report_resized` and forces redraw, and
-  scrollbar hit testing ignores transparent scrollbars.
+  reflow the line). A claimed middle press also skips the built-in editor and
+  text-input middle-click behavior (caret placement and the
+  `PlatformRequest::Paste(ClipboardKind::Primary)` request), so a listener can
+  handle a middle click itself (e.g. open a link in a background tab). Focus
+  changes applied during pointer-down ensure layout first, pending focus is
+  applied after `report_resized` and forces redraw, and scrollbar hit testing
+  ignores transparent scrollbars.
 - Layout and painting (`tree.rs`, `layout.rs`, `paint.rs`, `view.rs`,
   `text/mod.rs`, `text/rich.rs`, `text/edit.rs`): `after_layout` registers
   one-shot callbacks that run after the next layout pass, and reposition runs

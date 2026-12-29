@@ -1311,6 +1311,7 @@ impl Ui {
                 drag = Drag::Select;
             }
         } else if button == PointerButton::Middle
+            && !prevented
             && let Some(host) = target.and_then(|t| with_doc(|d| editor_under(d, t)))
         {
             with_doc(|d| {
@@ -1323,6 +1324,7 @@ impl Ui {
             crate::text::editor::after_edit(host, EditorOutcome::MOVED);
             self.paste_target = Some(host);
         } else if button == PointerButton::Middle
+            && !prevented
             && let Some(edit) =
                 target.filter(|t| with_doc(|d| d.get(*t).is_some_and(Node::is_edit)))
         {
@@ -3006,5 +3008,249 @@ fn scroll_editor_carets_into_view(doc: &mut Document) {
         if let Some(e) = doc.get_mut(id).and_then(Node::editor_mut) {
             e.scroll_to_caret = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::Scale;
+    use crate::reactive::signal;
+    use crate::view::{EditorRef, NodeRef, div, editor_ref, node_ref, text_editor, text_input};
+    use anti_webui_style::Styled;
+
+    fn middle_press(ui: &mut Ui, point: PointF) {
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Middle,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        ui.handle_event(WindowEvent::PointerButton {
+            position: point,
+            button: PointerButton::Middle,
+            pressed: false,
+            modifiers: Modifiers::default(),
+            time: 5,
+        });
+        ui.update();
+    }
+
+    fn has_primary_paste(requests: &[PlatformRequest]) -> bool {
+        requests
+            .iter()
+            .any(|request| matches!(request, PlatformRequest::Paste(ClipboardKind::Primary)))
+    }
+
+    fn center_of(node: NodeRef) -> PointF {
+        let rect = node.rect().expect("node laid out");
+        PointF::new(
+            rect.x as f32 + rect.width as f32 / 2.0,
+            rect.y as f32 + rect.height as f32 / 2.0,
+        )
+    }
+
+    fn editor_fixture(prevent_middle: bool) -> (Ui, EditorRef, NodeRef, NodeRef) {
+        let value = signal("hello world".to_owned());
+        let other_value = signal("other".to_owned());
+        let editor = editor_ref();
+        let host = node_ref();
+        let other = node_ref();
+        let mut ui = Ui::new(move || {
+            let editor_widget = text_editor()
+                .value(value)
+                .editor_ref(editor)
+                .node_ref(host)
+                .w_full()
+                .on_pointer_down(move |event| {
+                    if prevent_middle && event.button == Some(PointerButton::Middle) {
+                        event.prevent_default();
+                    }
+                });
+            div()
+                .w_full()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(text_input().value(other_value).node_ref(other).w_full())
+                .child(editor_widget)
+        });
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(640, 900),
+            scale: Scale(100),
+        });
+        ui.handle_event(WindowEvent::Focused(true));
+        ui.update();
+        other.focus();
+        ui.update();
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            other.get(),
+            "the other field starts focused"
+        );
+        (ui, editor, host, other)
+    }
+
+    fn edit_fixture(prevent_middle: bool) -> (Ui, NodeRef, NodeRef) {
+        let value = signal("hello world".to_owned());
+        let other_value = signal("other".to_owned());
+        let field = node_ref();
+        let other = node_ref();
+        let mut ui = Ui::new(move || {
+            div()
+                .w_full()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(text_input().value(other_value).node_ref(other).w_full())
+                .child(
+                    text_input()
+                        .value(value)
+                        .node_ref(field)
+                        .w_full()
+                        .on_pointer_down(move |event| {
+                            if prevent_middle && event.button == Some(PointerButton::Middle) {
+                                event.prevent_default();
+                            }
+                        }),
+                )
+        });
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(640, 900),
+            scale: Scale(100),
+        });
+        ui.handle_event(WindowEvent::Focused(true));
+        ui.update();
+        other.focus();
+        ui.update();
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            other.get(),
+            "the other field starts focused"
+        );
+        (ui, field, other)
+    }
+
+    #[test]
+    fn a_prevented_middle_press_on_an_editor_keeps_the_caret_focus_and_clipboard() {
+        let (mut ui, editor, host, other) = editor_fixture(true);
+        editor.select(1, 3);
+        ui.update();
+        let before = editor.with(|data| (data.anchor, data.focus));
+        assert_eq!(before, Some((1, 3)));
+        let _ = ui.take_requests();
+
+        middle_press(&mut ui, center_of(host));
+
+        assert_eq!(
+            editor.with(|data| (data.anchor, data.focus)),
+            before,
+            "a claimed middle press does not move the caret or collapse the selection"
+        );
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            other.get(),
+            "a claimed middle press does not move focus"
+        );
+        assert!(
+            !has_primary_paste(&ui.take_requests()),
+            "a claimed middle press does not ask to paste the primary selection"
+        );
+    }
+
+    #[test]
+    fn a_plain_middle_press_on_an_editor_places_the_caret_and_pastes_primary() {
+        let (mut ui, editor, host, _other) = editor_fixture(false);
+        editor.select(0, 0);
+        ui.update();
+        let _ = ui.take_requests();
+
+        middle_press(&mut ui, center_of(host));
+
+        assert_ne!(
+            editor.with(|data| (data.anchor, data.focus)),
+            Some((0, 0)),
+            "a plain middle press still places the caret"
+        );
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            host.get(),
+            "a plain middle press still focuses the editor"
+        );
+        assert!(
+            has_primary_paste(&ui.take_requests()),
+            "a plain middle press still asks to paste the primary selection"
+        );
+    }
+
+    #[test]
+    fn a_prevented_middle_press_on_an_edit_keeps_the_caret_focus_and_clipboard() {
+        let (mut ui, field, other) = edit_fixture(true);
+        let id = field.get().expect("field node");
+        with_doc(|document| {
+            let edit = document
+                .get_mut(id)
+                .and_then(Node::edit_mut)
+                .expect("edit node");
+            edit.anchor = 1;
+            edit.focus = 3;
+        });
+        ui.update();
+        let _ = ui.take_requests();
+
+        middle_press(&mut ui, center_of(field));
+
+        let after = with_doc(|document| {
+            let edit = document.get(id)?.edit()?;
+            Some((edit.anchor, edit.focus))
+        });
+        assert_eq!(after, Some((1, 3)), "the selection stays as it was");
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            other.get(),
+            "a claimed middle press does not move focus"
+        );
+        assert!(
+            !has_primary_paste(&ui.take_requests()),
+            "a claimed middle press does not ask to paste the primary selection"
+        );
+    }
+
+    #[test]
+    fn a_plain_middle_press_on_an_edit_places_the_caret_and_pastes_primary() {
+        let (mut ui, field, _other) = edit_fixture(false);
+        let id = field.get().expect("field node");
+        with_doc(|document| {
+            let edit = document
+                .get_mut(id)
+                .and_then(Node::edit_mut)
+                .expect("edit node");
+            edit.anchor = 0;
+            edit.focus = 0;
+        });
+        ui.update();
+        let _ = ui.take_requests();
+
+        middle_press(&mut ui, center_of(field));
+
+        let after = with_doc(|document| {
+            let edit = document.get(id)?.edit()?;
+            Some((edit.anchor, edit.focus))
+        });
+        assert_ne!(
+            after,
+            Some((0, 0)),
+            "a plain middle press still places the caret"
+        );
+        assert_eq!(
+            with_doc(|document| document.state.focused),
+            field.get(),
+            "a plain middle press still focuses the field"
+        );
+        assert!(
+            has_primary_paste(&ui.take_requests()),
+            "a plain middle press still asks to paste the primary selection"
+        );
     }
 }
