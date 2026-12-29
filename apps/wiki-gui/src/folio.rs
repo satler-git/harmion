@@ -816,8 +816,8 @@ enum PaletteOpenMode {
     Current,
     /// A background tab in this window (row Ctrl+click); closes the palette.
     BackgroundClose,
-    /// A background tab in this window; keeps the palette open and shows the
-    /// footer notice.
+    /// A background tab in this window; keeps the palette open for the next
+    /// consecutive open.
     BackgroundKeep,
     /// A foreground tab in this window.
     NewTab,
@@ -7212,14 +7212,6 @@ impl FolioState {
         )
     }
 
-    fn palette_mode_notice(&self, mode: PaletteOpenMode) -> Option<&'static str> {
-        match mode {
-            PaletteOpenMode::BackgroundKeep => Some("新しいタブで開きました"),
-            PaletteOpenMode::SendToWindow => Some("別ウィンドウへ送りました"),
-            _ => None,
-        }
-    }
-
     /// The active page's target plus the title of its heading at `line`, used
     /// to open a palette heading jump in another tab or window.
     fn active_heading_target(&self, line: usize) -> Option<(String, String, String, String)> {
@@ -7250,9 +7242,6 @@ impl FolioState {
                 if let Some(query) = search {
                     self.open_search_hit(&id, &query);
                 }
-                if keep && let Some(notice) = self.palette_mode_notice(mode) {
-                    self.palette_notice.set(Some(notice.to_owned()));
-                }
             }
             PaletteAction::Daily { date } => {
                 let keep = self.palette_mode_keeps_open(mode);
@@ -7260,9 +7249,6 @@ impl FolioState {
                     self.close_palette();
                 }
                 self.open_daily_page(&date, mode.link_gesture());
-                if keep && let Some(notice) = self.palette_mode_notice(mode) {
-                    self.palette_notice.set(Some(notice.to_owned()));
-                }
             }
             PaletteAction::Create { title } => {
                 let keep = self.palette_mode_keeps_open(mode);
@@ -7270,9 +7256,6 @@ impl FolioState {
                     self.close_palette();
                 }
                 self.create_and_open(&title, mode.link_gesture());
-                if keep && let Some(notice) = self.palette_mode_notice(mode) {
-                    self.palette_notice.set(Some(notice.to_owned()));
-                }
             }
             PaletteAction::Settings => {
                 self.close_palette();
@@ -7334,9 +7317,6 @@ impl FolioState {
                     heading_gesture,
                     Some(&heading),
                 );
-                if keep && let Some(notice) = self.palette_mode_notice(mode) {
-                    self.palette_notice.set(Some(notice.to_owned()));
-                }
             }
         }
     }
@@ -15390,26 +15370,26 @@ fn palette_view(state: &FolioState) -> View {
         .into_view()
 }
 
+const PALETTE_HINTS: &str = "Enter 開く · Shift+Enter 背面タブ · Ctrl+Shift+Enter 前面タブ · Ctrl+Alt+Enter 別窓 · Ctrl+Enter 作成";
+
 /// The palette's bottom key-hint strip. The visible key hints match the
-/// palette's actual Enter modifiers and stay visible even when a continuous
-/// open or a failed command shows a short notice. The notice gets its own
-/// quiet line above the hint so it never replaces the shortcuts.
+/// palette's actual Enter modifiers and normally occupy the only line;
+/// consecutive opens add no confirmation notice. An empty-heading or failed
+/// command notice gets its own quiet line above the hints so it never replaces
+/// the shortcuts.
 fn palette_footer(state: &FolioState) -> View {
-    const HINTS: &str = "Enter 開く · Shift+Enter 背面タブ · Ctrl+Shift+Enter 前面タブ · Ctrl+Alt+Enter 別窓 · Ctrl+Enter 作成";
     let state = state.clone();
     dyn_view(move || {
         let mut footer = div()
             .w_full()
             .flex_none()
             .flex()
-            .flex_col()
-            .gap(3.0_f32)
             .px(16.0_f32)
             .py(8.0_f32)
             .border_t(1.0_f32)
             .border_color(HAIRLINE);
         if let Some(message) = state.palette_notice.get() {
-            footer = footer.child(
+            footer = footer.flex_col().gap(3.0_f32).child(
                 div().w_full().flex().flex_row().justify_end().child(
                     text(message)
                         .font_family(sans())
@@ -15418,10 +15398,12 @@ fn palette_footer(state: &FolioState) -> View {
                         .whitespace_nowrap(),
                 ),
             );
+        } else {
+            footer = footer.flex_row().items_center();
         }
         footer = footer.child(
             div().w_full().flex().flex_row().child(
-                text(HINTS)
+                text(PALETTE_HINTS)
                     .font_family(sans())
                     .text_size(TYPE_LABEL)
                     .text_color(TEXT_FAINT)
@@ -17813,6 +17795,40 @@ mod tests {
                 collect_node(document, root, &mut out);
             }
             out
+        })
+    }
+
+    fn collect_palette_footer_text(document: &Document, id: NodeId, out: &mut Vec<String>) {
+        let Some(node) = document.get(id) else {
+            return;
+        };
+        if !node.visible {
+            return;
+        }
+        if let NodeKind::Text(text) = &node.kind
+            && !text.text.trim().is_empty()
+        {
+            out.push(text.text.clone());
+        }
+        for &child in &node.children {
+            collect_palette_footer_text(document, child, out);
+        }
+    }
+
+    fn palette_footer_lines() -> Vec<String> {
+        with_doc(|document| {
+            let hint = document.nodes.iter().find_map(|(id, node)| {
+                matches!(&node.kind, NodeKind::Text(text) if text.text == PALETTE_HINTS)
+                    .then_some(id)
+            });
+            let Some(hint) = hint else {
+                return Vec::new();
+            };
+            let row = document.nodes[hint].parent.expect("palette hint row");
+            let footer = document.nodes[row].parent.expect("palette footer");
+            let mut lines = Vec::new();
+            collect_palette_footer_text(document, footer, &mut lines);
+            lines
         })
     }
 
@@ -25608,7 +25624,8 @@ mod tests {
         );
         assert_eq!(
             state.palette_notice.get_untracked().as_deref(),
-            Some("新しいタブで開きました")
+            None,
+            "Shift+Enter shows no confirmation notice"
         );
         assert_eq!(focused_node(), state.palette_input.get());
 
@@ -25704,7 +25721,8 @@ mod tests {
         assert_eq!(state1.palette_selected.get_untracked(), selected_before);
         assert_eq!(
             state1.palette_notice.get_untracked().as_deref(),
-            Some("別ウィンドウへ送りました")
+            None,
+            "Ctrl+Alt+Enter shows no confirmation notice"
         );
         assert_eq!(
             state1
@@ -25762,7 +25780,8 @@ mod tests {
         );
         assert_eq!(
             state.palette_notice.get_untracked().as_deref(),
-            Some("別ウィンドウへ送りました")
+            None,
+            "Ctrl+Alt+Enter shows no confirmation notice when it creates a window"
         );
         let opens = anti_webui::core::window::take_opens();
         assert_eq!(opens.len(), 1, "a new window is requested");
@@ -25773,18 +25792,22 @@ mod tests {
     }
 
     #[test]
-    fn palette_footer_keeps_key_hints_with_shift_enter_notice_and_empty_heading_notice() {
+    fn palette_footer_shows_one_hint_line_after_shift_enter_and_keeps_empty_heading_notice() {
         let source = FakeSource::new(&[("p1", "Alpha", "body")]);
         let state = FolioState::new(source, true);
         let mut ui = mount(state.clone());
-        let hints = "Enter 開く · Shift+Enter 背面タブ";
 
         shortcut_with(&mut ui, "o", Modifiers::PRIMARY.with_shift());
         let text = visible_text();
         assert!(text.contains("見出しがありません"), "{text}");
         assert!(
-            text.contains(hints),
+            text.contains(PALETTE_HINTS),
             "the key hints stay visible with the empty-heading notice: {text}"
+        );
+        assert_eq!(
+            palette_footer_lines(),
+            vec!["見出しがありません".to_owned(), PALETTE_HINTS.to_owned()],
+            "the empty-heading notice sits above the hints without hiding them"
         );
         press_named(&mut ui, NamedKey::Escape, Modifiers::default());
 
@@ -25802,19 +25825,23 @@ mod tests {
         ui.update();
         assert_eq!(
             state.palette_notice.get_untracked().as_deref(),
-            Some("新しいタブで開きました")
+            None,
+            "Shift+Enter shows no confirmation notice"
+        );
+        assert!(state.palette_open.get_untracked());
+        assert_eq!(
+            palette_footer_lines(),
+            vec![PALETTE_HINTS.to_owned()],
+            "the footer shows only the key hints on one line"
         );
         let text = visible_text();
-        assert!(text.contains("新しいタブで開きました"), "{text}");
-        assert!(
-            text.contains(hints),
-            "the confirmation notice must not replace the key hints: {text}"
-        );
+        assert!(!text.contains("新しいタブで開きました"), "{text}");
+        assert!(text.contains(PALETTE_HINTS), "{text}");
         assert!(text.contains("Ctrl+Alt+Enter 別窓"), "{text}");
     }
 
     #[test]
-    fn palette_footer_keeps_key_hints_with_ctrl_alt_enter_notice() {
+    fn palette_footer_shows_one_hint_line_after_ctrl_alt_enter() {
         let source = FakeSource::new(&[("p1", "Alpha", "a"), ("p2", "Beta", "b")]);
         let state = FolioState::new(source, true);
         let mut ui = mount(state.clone());
@@ -25838,19 +25865,22 @@ mod tests {
         );
         assert_eq!(
             state.palette_notice.get_untracked().as_deref(),
-            Some("別ウィンドウへ送りました")
+            None,
+            "Ctrl+Alt+Enter shows no confirmation notice"
         );
         assert_eq!(
             anti_webui::core::window::take_opens().len(),
             1,
             "a new window opens the page when no other window exists"
         );
-        let text = visible_text();
-        assert!(text.contains("別ウィンドウへ送りました"), "{text}");
-        assert!(
-            text.contains("Enter 開く · Shift+Enter 背面タブ"),
-            "the key hints stay visible: {text}"
+        assert_eq!(
+            palette_footer_lines(),
+            vec![PALETTE_HINTS.to_owned()],
+            "the footer shows only the key hints on one line"
         );
+        let text = visible_text();
+        assert!(!text.contains("別ウィンドウへ送りました"), "{text}");
+        assert!(text.contains(PALETTE_HINTS), "{text}");
         assert!(text.contains("Ctrl+Alt+Enter 別窓"), "{text}");
     }
 
