@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-12-25
+最終更新: 2026-12-29
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md) は入口だけを持つ。
 
@@ -81,6 +81,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-29-folio-core-drift-audit.md](records/2026-12-29-folio-core-drift-audit.md) | Folio 文書セマンティクスの core 境界ドリフト棚卸し（2026-12-29） |
 | [2026-12-27-crate2nix-packages.md](records/2026-12-27-crate2nix-packages.md) | native package を crate2nix に移行（2026-12-27） |
 | [2026-12-27-crane-package-sources.md](records/2026-12-27-crane-package-sources.md) | native package の crane 化とパッケージ単位のソース絞り込み（2026-12-27） |
 | [2026-12-27-wiki-connect-approval-ux.md](records/2026-12-27-wiki-connect-approval-ux.md) | Wiki 接続の取り下げと TUI 承認の Provider 置き換え（2026-12-27） |

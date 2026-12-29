@@ -2,7 +2,7 @@
 
 状態: 設計
 対象: Folio（Android・Desktop・Neovim・LSP）の文書セマンティクス
-最終更新: 2026-12-01
+最終更新: 2026-12-29
 正となる実装: [crates/wiki-core](../../../crates/wiki-core)、[crates/folio-ffi](../../../crates/folio-ffi)、[android/folio](../../../android/folio)
 
 ## 1. 結論
@@ -11,9 +11,11 @@
 
 2026-12-01 にこの分離を実施した。以前は `client-ffi` が `wiki-core` に依存し、Mote を含む SDK 利用アプリに文書パーサーを配っていた。
 
-2026-12-01 にブロック解析、インライン span、リンク抽出と索引、編集操作、アウトライン、セグメント分割、補完、検索、表、デイリー/テンプレートを core へ移した。Kotlin に残る文書セマンティクスはプロパティの可視性と `CodeBlock.kt` のフェンス判定だけになった。これは仕様の「解析は wiki-core に集約する」（[android-design §10](android-design.md#10-エディタ主画面)）とずれている。
+2026-12-01 にブロック解析、インライン span、リンク抽出と索引、編集操作、アウトライン、セグメント分割、補完、検索、表、デイリー/テンプレートを core へ移した。`CodeBlock.kt` のフェンス判定も、2026-12-29 時点では `wiki-core` の `isFenceLine` / `codeFenceBody` を呼ぶ。`Completion.kt` は補完の trigger / patch / ranking を FFI 経由に、`SaveRulesDaily.kt` はデイリーの開始時刻・優先順位を FFI 経由にしている。
 
-したがって答えは **「ブロック解析は core、それ以外の文書セマンティクスは Kotlin」**。この分割を直すのが本題で、以下は現状の棚卸しと移行案。
+2026-12-29 の棚卸しでは D18 / D2 / D5 / D7 / D8 / D9〜D11 / D12 / D13 を解消した。現在 Kotlin に残る文書セマンティクスは、同名リンク候補の作成順（D6）、タイトル一致判定（D14）、表の構造編集（D15）、タスク切替（D16）、リンクの別名・bare ID 解決（D3）、content type による page / snippet / attachment の区別（D4）などである。詳細と残件は [2026-12-29 の棚卸し記録](../../records/2026-12-29-folio-core-drift-audit.md)。
+
+したがって境界は **「文書セマンティクスは core、Kotlin は表示・操作・状態だけ」** とする。以下は現状の棚卸しと移行案。
 
 ## 2. いま core にあるもの
 
@@ -24,7 +26,7 @@
 | インライン Markdown の span（太字・斜体・コード・リンク・記号） | [inline.rs](../../../crates/wiki-core/src/inline.rs) | `FolioDocuments.inlineSpans` → `InlineSpan` |
 | `[[...]]` / `![[...]]` の抽出（フェンス・インラインコードを除く） | `parse_links` | `FolioDocuments.parseLinks` / `sourceLinks` |
 | 引用・箇条書き・インデント・リスト継続・行頭 Backspace | [edits.rs](../../../crates/wiki-core/src/edits.rs) | `FolioDocuments.toggleBullet` など |
-| リンク索引・タイトル/id/曖昧性・backlink・2-hop | [link_graph.rs](../../../crates/wiki-core/src/link_graph.rs) | `LinkIndex` と、索引に無い Content への正規 ID 抽出 |
+| リンク索引・タイトル/id/曖昧性・backlink・2-hop | [link_graph.rs](../../../crates/wiki-core/src/link_graph.rs) | FFI の `LinkGraphHandle` を `LinkIndex` が保持し、backlink / 2-hop を core から取る |
 | collection の条件・結果順 | [collection.rs](../../../crates/wiki-core/src/collection.rs) | ブロックの条件を Query／Subscribe に渡し、Core が返した ID 順で描く |
 | アウトライン項目・折りたたみ・上下移動 | [outline_edit.rs](../../../crates/wiki-core/src/outline_edit.rs) | `OutlineEdit` ラッパー |
 | エディタのセグメント分割・組み立て | [editor.rs](../../../crates/wiki-core/src/editor.rs) | `EditorDocument` ラッパー |
@@ -40,17 +42,24 @@ Folio の FFI は [crates/folio-ffi](../../../crates/folio-ffi) の UniFFI（文
 
 ## 3. いま Kotlin にあるもの
 
+2026-12-29 時点で、`Completion.kt` は `linkCompletion` / `applyLinkCompletion` / `rankLinkCandidates` の FFI ラッパー、`SaveRulesDaily.kt` は `dailyStartHour` / `dailyToday` / `dailyPriorityMatch` の FFI ラッパーになり、独自の trigger / patch / ranking / 優先順位フォールバックは削除した。残っているのは次のとおり。
+
 | セマンティクス | 実装 | 備考 |
 |---|---|---|
-| （なし） | | core がフェンス本文・プロパティ可視性も持つ |
+| 同名リンク候補の作成順 | `Links.kt` / `Page.kt` | `created_at` がなく、D-58 の「作成が古い順」は未実装（D6） |
+| タイトル一致判定 | `Page.kt` の `titlesMatch` | NFKC + lowercase。Desktop の exact 判定と不統一（D14） |
+| 表の構造編集 | `TableEdit.kt` | `wiki-core` の `table_edit` は FFI 未公開で、Android は末尾追加・削除を独自実装（D15） |
+| タスク切替 | `Outliner.kt` | `wiki-core` のタスク切替は FFI 未公開で、正規表現により独自実装（D16） |
+| リンクの別名・bare ID 解決 | `PageRef` / `LinkGraph` / `Page.kt` | aliases と bare 64hex Content ID の解決が未統一（D3） |
+| page / snippet / attachment の区別 | `Page.kt` / `LinkGraph` | `content_type` がなく、購読した `kind=wiki` を同じ `Page` として扱う（D4） |
 
 ## 4. ずれとして現れているもの
 
 - **引用の結合**: core の `document.rs` は連続する `>` 行を 1 つの `Quote` に結合する（テスト `consecutive_quote_lines_merge`）。読み面は 1 本の左バーで描く。エディタは行ごとに編集するため、各行の `>` を隠し、連続する行グループに 1 本の 3dp バーを `EditorTextRun` の `drawBehind` で描く（2026-12-01）。カーソル行は `>` を出す。行グループの判定は描画用の行スキャンで、core の `Quote` は読み面の正本として残る。
 - **`![[...]]`**: core は行全体なら `Embed::Page`、インラインならリンクとして扱う。エディタは再解析まで `[[...]]` の装飾として扱い、タップはページ遷移になる。2026-12-01 に「入力停止後に再解析」で緩和したが、判定は Kotlin。
-- **リンク**: 抽出と、タイトル・id 正規形・同名曖昧性・backlink・2-hop の解決を 2026-12-01 に core へ移した（[link_graph.rs](../../../crates/wiki-core/src/link_graph.rs)）。曖昧な同名の選択 UI だけが Kotlin。
-- **デイリー**: 2026-12-01 に `wiki.period` を種類、`wiki.template` をテンプレートの Content ID とする契約に変えた。`daily.rs` が `period` を優先し、旧 `template=daily` も読む。`template_id` は廃止。
-- **プロパティ**: `user.*` だけを出す規則は core の `is_visible_property`。テンプレートだけ frontmatter の `user.*` を新規ページへコピーする（本文の frontmatter は解析しない）。
+- **リンク**: 抽出と、タイトル・id 正規形・同名曖昧性・backlink・2-hop の解決を 2026-12-01 に core へ移した（[link_graph.rs](../../../crates/wiki-core/src/link_graph.rs)）。2026-12-29 に Android の埋め込み除外（D2）、2-hop の未作成ノード保持（D5）、補完の FFI 接続（D7）、リネーム時のリンク置換（D8）を解消した。別名・bare ID 解決（D3）、content type（D4）、同名候補順（D6）は残る。
+- **デイリー**: 2026-12-01 に `wiki.period` を種類、`wiki.template` をテンプレートの Content ID とする契約に変えた。`daily.rs` が `period` を優先し、旧 `template=daily` も読む。`template_id` は廃止。2026-12-29 に Android の開始時刻・優先順位・テンプレート frontmatter / now を core / FFI に統一した（D9〜D11）。開始時刻での画面自動更新タイマーは未実装。
+- **プロパティ**: `user.*` だけを出す規則は core の `is_visible_property`。Android は core を使うが、Desktop は `namespace == "user"` を直書きしている（D17）。テンプレートだけ frontmatter の `user.*` を新規ページへコピーする（本文の frontmatter は解析しない）。
 
 ## 5. 目標とする境界
 
@@ -134,7 +143,7 @@ Android の unit test は JVM で走るが、2026-12-01 に **ホスト用の `l
 - 生成物は `android/folio/build/generated/folio-core`。ビルド時に `uniffi-bindgen` が生成するので手で編集しない。
 
 - `wiki_core::inline_spans` を追加した（[inline.rs](../../../crates/wiki-core/src/inline.rs)）。太字・斜体・コード・`[[link]]` の span を core が返し、`LivePreview` は `SpanStyle` へ写すだけ、読み取り画面の `inlineText` も span から描く。Kotlin の `parseInline` と `Markdown.kt` の再実装は削除した。
-- `parse_links` を UniFFI に出し、`FolioDocuments.parseLinks` / `sourceLinks` 経由にした。`Page.parseLinks` と `OutlineEdit.linkRanges` の Kotlin 実装を削除した。`LinkIndex` のタイトル・別名解決はまだ Kotlin。
+- `parse_links` を UniFFI に出し、`FolioDocuments.parseLinks` / `sourceLinks` 経由にした。`Page.parseLinks` と `OutlineEdit.linkRanges` の Kotlin 実装を削除した。2026-12-29 時点で `LinkIndex` は FFI の `LinkGraphHandle` を保持し、タイトル・id 解決も core に移っている。別名と bare 64hex Content ID の解決はまだ未対応（D3）。
 
 - `wiki_core::edits` を追加し、引用・箇条書きのトグル、インデント／アウトデント、行頭 Backspace、リスト継続を core に移した（[edits.rs](../../../crates/wiki-core/src/edits.rs)）。Kotlin の `Outliner.kt` と `ListContinuation.kt` は `EditResult` を `TextFieldValue` に戻す薄いラッパーだけになった。
 
