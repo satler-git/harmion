@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 const JOURNAL_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000001";
 const BUDGET_ID: &str = "3f2a9c1e00000000000000000000000000000000000000000000000000000002";
@@ -271,6 +272,7 @@ pub(super) fn fixture_page(
         tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
         aliases: Vec::new(),
         attributes: Vec::new(),
+        extra: BTreeMap::new(),
         rev: 1,
         created: "2026-10-02".to_owned(),
         created_at: 0,
@@ -294,6 +296,7 @@ pub(super) fn fixture_snippet(id: &str, title: &str, body: &str) -> Content {
         tags: Vec::new(),
         aliases: Vec::new(),
         attributes: Vec::new(),
+        extra: BTreeMap::new(),
         rev: 1,
         created: "2026-10-02".to_owned(),
         created_at: 0,
@@ -643,6 +646,7 @@ pub(super) fn generic_workspace(summary: &Summary) -> Workspace {
         tags: Vec::new(),
         aliases: Vec::new(),
         attributes: summary.attributes.clone(),
+        extra: BTreeMap::new(),
         rev: summary.rev,
         created: "2026-10-20".to_owned(),
         created_at: 0,

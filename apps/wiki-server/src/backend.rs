@@ -68,6 +68,63 @@ impl NodeSavedOperation {
             SaveStatus::Conflicted
         }
     }
+
+    /// Structured conflict data for a receipt that must be surfaced as a 409
+    /// instead of being installed as a plain success.
+    pub(crate) fn conflict_data(&self, id: &str) -> Json {
+        let mut fields = Vec::new();
+        for conflict in &self.conflicts {
+            if let Some(field) = client_conflict_field(conflict)
+                && !fields.contains(&field)
+            {
+                fields.push(field);
+            }
+        }
+        let conflict_type = if self.deletion_conflict {
+            "deletion_conflict"
+        } else {
+            "revision_conflict"
+        };
+        json!({
+            "type": conflict_type,
+            "id": id,
+            "conflicts": self.conflicts,
+            "conflicts_omitted": self.conflicts_omitted,
+            "deletion_conflict": self.deletion_conflict,
+            "fields": fields,
+            "reason": "the node selected a different Content version",
+            "resolution": "re-open the Content from the node snapshot and merge manually",
+        })
+    }
+
+    pub(crate) fn conflict_error(&self, id: &str) -> RpcError {
+        let message = if self.deletion_conflict {
+            "deletion conflict"
+        } else {
+            "the node save conflicted with a newer version"
+        };
+        RpcError::conflict(message).with_data(self.conflict_data(id))
+    }
+}
+
+/// The local snapshot metadata a node metadata edit was based on. The node
+/// adapter compares the fields being overwritten against the latest node view
+/// so another device's metadata change is never silently overwritten.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct MetaBasis {
+    pub(crate) title: String,
+    pub(crate) tags: Vec<String>,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) attributes: Vec<Attribute>,
+}
+
+/// The metadata and attribute changes for one combined node Edit.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MetaUpdate<'a> {
+    pub(crate) title: Option<&'a str>,
+    pub(crate) tags: Option<&'a [String]>,
+    pub(crate) aliases: Option<&'a [String]>,
+    pub(crate) attributes: Option<&'a [Attribute]>,
 }
 
 /// The operations the store needs from a node-backed connection. Keeping this
@@ -92,20 +149,9 @@ pub(crate) trait NodeBackend: Send {
         &mut self,
         id: &str,
         expected_body: &str,
-        title: Option<&str>,
-        tags: Option<&[String]>,
-        aliases: Option<&[String]>,
+        basis: &MetaBasis,
+        update: &MetaUpdate<'_>,
     ) -> RpcResult<NodeSavedOperation>;
-    /// Replace the Content's non-wiki-mapped attributes with `attributes`.
-    fn update_attributes(
-        &mut self,
-        id: &str,
-        expected_body: &str,
-        attributes: &[Attribute],
-    ) -> RpcResult<NodeSavedOperation> {
-        let _ = (id, expected_body, attributes);
-        Err(self.write_unsupported("update_attributes"))
-    }
     fn search(&mut self, query: &str) -> RpcResult<Vec<String>>;
     fn fetch_content(&mut self, id: &str) -> RpcResult<Content>;
     /// Store one attachment original and create its Content on the node.
@@ -602,9 +648,8 @@ impl NodeAdapter {
         &mut self,
         id: &str,
         expected_body: &str,
-        title: Option<&str>,
-        tags: Option<&[String]>,
-        aliases: Option<&[String]>,
+        basis: &MetaBasis,
+        update: &MetaUpdate<'_>,
     ) -> RpcResult<NodeSavedOperation> {
         let content = parse_content_id(id)?;
         let view = self.get_view(content)?;
@@ -618,41 +663,39 @@ impl NodeAdapter {
             ));
         }
         let token = read_edit_token(&view)?;
-        let current_body_update_id = view
-            .get("body_update_id")
-            .and_then(Json::as_str)
-            .map(str::to_owned);
-        let mut fields = BTreeMap::new();
-        let mut attribute = |key: &str, value: AttributeValue| {
-            fields.insert(
-                Field::Attribute {
-                    namespace: "wiki".to_owned(),
-                    key: key.to_owned(),
-                },
-                Value::Attribute(value),
-            );
-        };
-        if let Some(title) = title {
-            attribute("title", AttributeValue::String(title.to_owned()));
+        let current_content = content_from_view(&view)
+            .ok_or_else(|| node_protocol_error("node returned a malformed content view"))?;
+        let conflict_fields = meta_conflict_fields(
+            basis,
+            &current_content,
+            update.title,
+            update.tags,
+            update.aliases,
+            update.attributes,
+        );
+        if !conflict_fields.is_empty() {
+            return Err(meta_conflict_error(id, conflict_fields));
         }
-        if let Some(tags) = tags {
-            attribute(
-                "tags",
-                AttributeValue::Array(tags.iter().cloned().map(AttributeValue::String).collect()),
-            );
+        let fields = meta_edit_fields(
+            &current_content,
+            update.title,
+            update.tags,
+            update.aliases,
+            update.attributes,
+        );
+        if fields.is_empty() {
+            return Ok(NodeSavedOperation {
+                update_id: String::new(),
+                edit_token: current_content.edit_token,
+                body_update_id: current_content.body_update_id,
+                conflicts: Vec::new(),
+                conflicts_omitted: false,
+                deletion_conflict: false,
+                updated_at: 0,
+                view: None,
+            });
         }
-        if let Some(aliases) = aliases {
-            attribute(
-                "aliases",
-                AttributeValue::Array(
-                    aliases
-                        .iter()
-                        .cloned()
-                        .map(AttributeValue::String)
-                        .collect(),
-                ),
-            );
-        }
+        let current_body_update_id = current_content.body_update_id.clone();
         let request = SaveRequest {
             request_id: RequestId(random_id().map_err(|error| {
                 RpcError::internal(format!("cannot create node request id: {error}"))
@@ -670,60 +713,6 @@ impl NodeAdapter {
             // omits its view, keep the body version from the current view so
             // the receipt still matches the subscription echo.
             saved.body_update_id = current_body_update_id;
-        }
-        Ok(saved)
-    }
-
-    /// Replace the Content's arbitrary attributes on the node. Dedicated wiki
-    /// metadata (`wiki.title`, `wiki.tags`, ...) is not part of
-    /// `Content::attributes`, so it is neither rewritten nor removed here.
-    pub fn update_attributes(
-        &mut self,
-        id: &str,
-        expected_body: &str,
-        attributes: &[Attribute],
-    ) -> RpcResult<NodeSavedOperation> {
-        let content = parse_content_id(id)?;
-        let view = self.get_view(content)?;
-        let current_body = view
-            .pointer("/content/body")
-            .and_then(Json::as_str)
-            .unwrap_or_default();
-        if current_body != expected_body {
-            return Err(RpcError::conflict(
-                "the node Content changed since this snapshot",
-            ));
-        }
-        let token = read_edit_token(&view)?;
-        let current_content = content_from_view(&view)
-            .ok_or_else(|| node_protocol_error("node returned a malformed content view"))?;
-        let fields = attribute_update_fields(&current_content.attributes, attributes);
-        if fields.is_empty() {
-            return Ok(NodeSavedOperation {
-                update_id: String::new(),
-                edit_token: current_content.edit_token,
-                body_update_id: current_content.body_update_id,
-                conflicts: Vec::new(),
-                conflicts_omitted: false,
-                deletion_conflict: false,
-                updated_at: 0,
-                view: None,
-            });
-        }
-        let request = SaveRequest {
-            request_id: RequestId(random_id().map_err(|error| {
-                RpcError::internal(format!("cannot create node request id: {error}"))
-            })?),
-            content_id: ContentId(content),
-            command: Command::Edit {
-                token: EditToken(token),
-                fields,
-            },
-        };
-        let value = self.save_request(&request)?;
-        let mut saved = saved_operation(&value)?;
-        if saved.view.is_none() {
-            saved.body_update_id = current_content.body_update_id;
         }
         Ok(saved)
     }
@@ -1019,6 +1008,162 @@ fn attribute_update_fields(current: &[Attribute], desired: &[Attribute]) -> BTre
         }
     }
     fields
+}
+
+/// Node Edit fields for one combined metadata + attributes update. Dedicated
+/// wiki metadata and arbitrary attributes are sent in the same request so a
+/// failure cannot leave the node half-updated.
+fn meta_edit_fields(
+    current: &Content,
+    title: Option<&str>,
+    tags: Option<&[String]>,
+    aliases: Option<&[String]>,
+    attributes: Option<&[Attribute]>,
+) -> BTreeMap<Field, Value> {
+    let mut fields = BTreeMap::new();
+    if let Some(attributes) = attributes {
+        fields.extend(attribute_update_fields(&current.attributes, attributes));
+    }
+    let mut attribute = |key: &str, value: AttributeValue| {
+        fields.insert(
+            Field::Attribute {
+                namespace: "wiki".to_owned(),
+                key: key.to_owned(),
+            },
+            Value::Attribute(value),
+        );
+    };
+    if let Some(title) = title
+        && current.title != title
+    {
+        attribute("title", AttributeValue::String(title.to_owned()));
+    }
+    if let Some(tags) = tags
+        && current.tags != tags
+    {
+        attribute(
+            "tags",
+            AttributeValue::Array(tags.iter().cloned().map(AttributeValue::String).collect()),
+        );
+    }
+    if let Some(aliases) = aliases
+        && current.aliases != aliases
+    {
+        attribute(
+            "aliases",
+            AttributeValue::Array(
+                aliases
+                    .iter()
+                    .cloned()
+                    .map(AttributeValue::String)
+                    .collect(),
+            ),
+        );
+    }
+    fields
+}
+
+/// The fields being overwritten whose latest node value differs from the local
+/// snapshot the update was based on.
+pub(crate) fn meta_conflict_fields(
+    basis: &MetaBasis,
+    current: &Content,
+    title: Option<&str>,
+    tags: Option<&[String]>,
+    aliases: Option<&[String]>,
+    attributes: Option<&[Attribute]>,
+) -> Vec<Json> {
+    let mut fields = Vec::new();
+    if let Some(title) = title
+        && current.title != basis.title
+    {
+        fields.push(json!({
+            "field": {"type": "title"},
+            "current": current.title,
+            "provided": title,
+        }));
+    }
+    if let Some(tags) = tags
+        && current.tags != basis.tags
+    {
+        fields.push(json!({
+            "field": {"type": "tags"},
+            "current": current.tags,
+            "provided": tags,
+        }));
+    }
+    if let Some(aliases) = aliases
+        && current.aliases != basis.aliases
+    {
+        fields.push(json!({
+            "field": {"type": "aliases"},
+            "current": current.aliases,
+            "provided": aliases,
+        }));
+    }
+    if let Some(attributes) = attributes
+        && !same_attributes(&current.attributes, &basis.attributes)
+    {
+        fields.push(json!({
+            "field": {"type": "attributes"},
+            "current": current.attributes,
+            "provided": attributes,
+        }));
+    }
+    fields
+}
+
+fn same_attributes(left: &[Attribute], right: &[Attribute]) -> bool {
+    fn values(attributes: &[Attribute]) -> BTreeMap<(&str, &str), &Json> {
+        attributes
+            .iter()
+            .map(|attribute| {
+                (
+                    (attribute.namespace.as_str(), attribute.key.as_str()),
+                    &attribute.value,
+                )
+            })
+            .collect()
+    }
+    values(left) == values(right)
+}
+
+pub(crate) fn meta_conflict_error(id: &str, fields: Vec<Json>) -> RpcError {
+    RpcError::conflict("the node Content changed since this snapshot").with_data(json!({
+        "type": "revision_conflict",
+        "id": id,
+        "fields": fields,
+        "reason": "node metadata differs from the local snapshot",
+        "resolution": "re-open the Content from the node snapshot and merge manually",
+    }))
+}
+
+/// Translate a node conflict field into the client's `fields` vocabulary.
+fn client_conflict_field(conflict: &Json) -> Option<Json> {
+    let kind = conflict.get("type").and_then(Json::as_str)?;
+    let field = match kind {
+        "body" => json!({"type": "body"}),
+        "attribute" => {
+            let namespace = conflict.get("namespace").and_then(Json::as_str);
+            let key = conflict.get("key").and_then(Json::as_str);
+            match (namespace, key) {
+                (Some("wiki"), Some("title")) => json!({"type": "title"}),
+                (Some("wiki"), Some("tags")) => json!({"type": "tags"}),
+                (Some("wiki"), Some("aliases")) => json!({"type": "aliases"}),
+                _ => json!({
+                    "type": "attribute",
+                    "namespace": namespace,
+                    "key": key,
+                }),
+            }
+        }
+        "kind" => json!({
+            "type": "kind",
+            "name": conflict.get("name").cloned().unwrap_or(Json::Null),
+        }),
+        other => json!({"type": other}),
+    };
+    Some(json!({"field": field}))
 }
 
 /// Convert a JSON attribute value into the node's typed attribute value.
@@ -1847,20 +1992,10 @@ impl NodeBackend for NodeAdapter {
         &mut self,
         id: &str,
         expected_body: &str,
-        title: Option<&str>,
-        tags: Option<&[String]>,
-        aliases: Option<&[String]>,
+        basis: &MetaBasis,
+        update: &MetaUpdate<'_>,
     ) -> RpcResult<NodeSavedOperation> {
-        NodeAdapter::update_meta(self, id, expected_body, title, tags, aliases)
-    }
-
-    fn update_attributes(
-        &mut self,
-        id: &str,
-        expected_body: &str,
-        attributes: &[Attribute],
-    ) -> RpcResult<NodeSavedOperation> {
-        NodeAdapter::update_attributes(self, id, expected_body, attributes)
+        NodeAdapter::update_meta(self, id, expected_body, basis, update)
     }
 
     fn search(&mut self, query: &str) -> RpcResult<Vec<String>> {
@@ -2152,6 +2287,162 @@ mod tests {
             key: "keep".into(),
         }));
         assert!(attribute_update_fields(&desired, &desired).is_empty());
+    }
+
+    #[test]
+    fn meta_edit_fields_combine_wiki_metadata_and_attributes_in_one_edit() {
+        let current = Content::fixture("p-meta", "page", "Old", "body\n".to_owned());
+        let mut current = current;
+        current.tags = vec!["old".into()];
+        current.aliases = vec!["old-alias".into()];
+        current.attributes = vec![
+            Attribute::new("user", "status", json!("draft")),
+            Attribute::new("user", "keep", json!(1)),
+        ];
+        let attributes = vec![
+            Attribute::new("user", "status", json!("done")),
+            Attribute::new("user", "keep", json!(1)),
+            Attribute::new("user", "new", json!("value")),
+        ];
+        let fields = meta_edit_fields(
+            &current,
+            Some("New"),
+            Some(&["new".to_owned()]),
+            Some(&["new-alias".to_owned()]),
+            Some(&attributes),
+        );
+        let wiki = |key: &str| Field::Attribute {
+            namespace: "wiki".into(),
+            key: key.into(),
+        };
+        assert_eq!(
+            fields[&wiki("title")],
+            Value::Attribute(AttributeValue::String("New".into()))
+        );
+        assert_eq!(
+            fields[&wiki("tags")],
+            Value::Attribute(AttributeValue::Array(vec![AttributeValue::String(
+                "new".into()
+            )]))
+        );
+        assert_eq!(
+            fields[&wiki("aliases")],
+            Value::Attribute(AttributeValue::Array(vec![AttributeValue::String(
+                "new-alias".into()
+            )]))
+        );
+        assert_eq!(
+            fields[&Field::Attribute {
+                namespace: "user".into(),
+                key: "status".into(),
+            }],
+            Value::Attribute(AttributeValue::String("done".into()))
+        );
+        assert_eq!(
+            fields[&Field::Attribute {
+                namespace: "user".into(),
+                key: "new".into(),
+            }],
+            Value::Attribute(AttributeValue::String("value".into()))
+        );
+        assert!(!fields.contains_key(&Field::Attribute {
+            namespace: "user".into(),
+            key: "keep".into(),
+        }));
+        assert!(
+            meta_edit_fields(
+                &current,
+                Some("Old"),
+                Some(&["old".to_owned()]),
+                Some(&["old-alias".to_owned()]),
+                Some(&current.attributes),
+            )
+            .is_empty(),
+            "unchanged fields produce an empty update"
+        );
+    }
+
+    #[test]
+    fn meta_conflict_fields_only_report_fields_being_overwritten() {
+        let basis = MetaBasis {
+            title: "Local".into(),
+            tags: vec!["local".into()],
+            aliases: vec!["local-alias".into()],
+            attributes: vec![Attribute::new("user", "status", json!("draft"))],
+        };
+        let mut current = Content::fixture("p-meta", "page", "Remote", "body\n".to_owned());
+        current.tags = vec!["remote".into()];
+        current.aliases = vec!["remote-alias".into()];
+        current.attributes = vec![Attribute::new("user", "status", json!("done"))];
+
+        assert!(
+            meta_conflict_fields(&basis, &current, None, None, None, None).is_empty(),
+            "fields that are not overwritten do not conflict"
+        );
+        let fields = meta_conflict_fields(
+            &basis,
+            &current,
+            Some("Local New"),
+            Some(&["local-new".to_owned()]),
+            Some(&["local-new-alias".to_owned()]),
+            Some(&[Attribute::new("user", "status", json!("final"))]),
+        );
+        assert_eq!(fields.len(), 4);
+        for kind in ["title", "tags", "aliases", "attributes"] {
+            assert!(
+                fields.iter().any(|field| field["field"]["type"] == kind),
+                "missing {kind}: {fields:?}"
+            );
+        }
+        let title = fields
+            .iter()
+            .find(|field| field["field"]["type"] == "title")
+            .unwrap();
+        assert_eq!(title["current"], "Remote");
+        assert_eq!(title["provided"], "Local New");
+
+        let same = MetaBasis {
+            title: current.title.clone(),
+            tags: current.tags.clone(),
+            aliases: current.aliases.clone(),
+            attributes: current.attributes.clone(),
+        };
+        assert!(
+            meta_conflict_fields(
+                &same,
+                &current,
+                Some("Local New"),
+                Some(&["local-new".to_owned()]),
+                Some(&["local-new-alias".to_owned()]),
+                Some(&[Attribute::new("user", "status", json!("final"))]),
+            )
+            .is_empty(),
+            "an unchanged basis matches the latest view"
+        );
+    }
+
+    #[test]
+    fn conflicted_operation_data_translates_node_conflict_fields() {
+        let saved = NodeSavedOperation {
+            update_id: "11".repeat(32),
+            edit_token: "22".repeat(32),
+            body_update_id: None,
+            conflicts: vec![
+                json!({"type": "body"}),
+                json!({"type": "attribute", "namespace": "wiki", "key": "title"}),
+            ],
+            conflicts_omitted: false,
+            deletion_conflict: false,
+            updated_at: 0,
+            view: None,
+        };
+        let error = saved.conflict_error("p-meta");
+        assert_eq!(error.code, 409);
+        let data = error.data.unwrap();
+        assert_eq!(data["type"], "revision_conflict");
+        let fields = data["fields"].as_array().unwrap();
+        assert!(fields.iter().any(|field| field["field"]["type"] == "body"));
+        assert!(fields.iter().any(|field| field["field"]["type"] == "title"));
     }
 
     #[test]

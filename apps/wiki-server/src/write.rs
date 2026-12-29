@@ -134,6 +134,10 @@ pub(crate) struct OperationReceipt {
     /// The node omitted the conflict list, but the write is still conflicted.
     pub(crate) conflicts_omitted: bool,
     pub(crate) deletion_conflict: bool,
+    /// The server's actual stored body for a `Saved` operation. Conflicted
+    /// operations omit it because the normal body may not be this write's body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stored_body: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

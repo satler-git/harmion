@@ -470,9 +470,8 @@ impl crate::backend::NodeBackend for CreateNode {
         &mut self,
         _id: &str,
         _expected_body: &str,
-        _title: Option<&str>,
-        _tags: Option<&[String]>,
-        _aliases: Option<&[String]>,
+        _basis: &crate::backend::MetaBasis,
+        _update: &crate::backend::MetaUpdate<'_>,
     ) -> RpcResult<NodeSavedOperation> {
         Err(RpcError::unsupported("create-node"))
     }
@@ -1787,9 +1786,8 @@ impl crate::backend::NodeBackend for AttachmentNode {
         &mut self,
         _id: &str,
         _expected_body: &str,
-        _title: Option<&str>,
-        _tags: Option<&[String]>,
-        _aliases: Option<&[String]>,
+        _basis: &crate::backend::MetaBasis,
+        _update: &crate::backend::MetaUpdate<'_>,
     ) -> RpcResult<NodeSavedOperation> {
         Err(RpcError::unsupported("attachment-node"))
     }
@@ -2143,9 +2141,8 @@ impl crate::backend::NodeBackend for StubNode {
         &mut self,
         _id: &str,
         _expected_body: &str,
-        _title: Option<&str>,
-        _tags: Option<&[String]>,
-        _aliases: Option<&[String]>,
+        _basis: &crate::backend::MetaBasis,
+        _update: &crate::backend::MetaUpdate<'_>,
     ) -> RpcResult<NodeSavedOperation> {
         Err(RpcError::unsupported("stub"))
     }
@@ -2202,8 +2199,17 @@ fn node_batch_keeps_conflict_outcome_and_metadata() {
     assert_eq!(receipt.operations[0].edit_token, request_hex(20));
     assert_eq!(receipt.operations[0].conflicts, vec![conflict]);
     assert_eq!(receipt.operations[0].updated_at, 77);
+    assert!(
+        receipt.operations[0].stored_body.is_none(),
+        "a conflicted operation does not claim a stored body"
+    );
     // The node's selected body is installed, not this write's rejected body.
     assert_eq!(state.open("p-test").unwrap().body, "other writer\n");
+    assert_eq!(
+        state.conflicts("p-test").unwrap()["type"],
+        "revision_conflict",
+        "the conflicted batch operation keeps a conflict record"
+    );
 
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let replay = state.save_batch(request).unwrap();
@@ -2234,7 +2240,580 @@ fn node_view_omitted_success_keeps_the_next_token_and_falls_back_to_update_id() 
     );
     assert_eq!(receipt.operations[0].edit_token, token);
     assert_eq!(receipt.operations[0].updated_at, 88);
+    assert_eq!(receipt.operations[0].stored_body.as_deref(), Some("mine\n"));
     let content = state.open("p-test").unwrap();
     assert_eq!(content.body, "mine\n");
     assert_eq!(content.edit_token, token);
+}
+
+#[test]
+fn node_batch_receipt_carries_the_installed_stored_body() {
+    let mut view = Content::fixture("p-test", "page", "Test", "server stored\n".to_owned());
+    view.edit_token = request_hex(0x20);
+    view.body_update_id = Some(request_hex(0x21));
+    let (mut state, _calls) = node_state(vec![NodeSavedOperation {
+        update_id: request_hex(0x22),
+        edit_token: request_hex(0x20),
+        body_update_id: Some(request_hex(0x21)),
+        conflicts: Vec::new(),
+        conflicts_omitted: false,
+        deletion_conflict: false,
+        updated_at: 55,
+        view: Some(view),
+    }]);
+    let request = body_batch(&state, request_hex(7), &[("p-test", "mine\n")]);
+    let receipt = state.save_batch(request.clone()).unwrap();
+    assert_eq!(receipt.operations[0].status, SaveStatus::Saved);
+    assert_eq!(
+        receipt.operations[0].stored_body.as_deref(),
+        Some("server stored\n"),
+        "stored_body is the installed view body, not the request body"
+    );
+    assert_eq!(state.open("p-test").unwrap().body, "server stored\n");
+    let replay = state.save_batch(request).unwrap();
+    assert_eq!(replay, receipt);
+}
+
+#[test]
+fn save_receipts_serialize_the_stored_body_for_save_and_save_batch() {
+    let state = Arc::new(Mutex::new(sample_state()));
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let token = state.lock().unwrap().open("p-test").unwrap().edit_token;
+    let single = crate::serve::dispatch(
+        &state,
+        crate::serve::Request {
+            id: 1,
+            method: "save".to_owned(),
+            params: json!({
+                "request_id": request_hex(0x41),
+                "id": "p-test",
+                "edit_token": token,
+                "body": "stored without newline",
+            }),
+        },
+        &stop,
+    );
+    assert!(single.get("error").is_none(), "{single}");
+    assert_eq!(
+        single["result"]["operations"][0]["stored_body"],
+        "stored without newline\n"
+    );
+    let replay = crate::serve::dispatch(
+        &state,
+        crate::serve::Request {
+            id: 2,
+            method: "save".to_owned(),
+            params: json!({
+                "request_id": request_hex(0x41),
+                "id": "p-test",
+                "edit_token": token,
+                "body": "stored without newline",
+            }),
+        },
+        &stop,
+    );
+    assert_eq!(replay["result"], single["result"]);
+
+    let token = state.lock().unwrap().open("p-test").unwrap().edit_token;
+    let batch = crate::serve::dispatch(
+        &state,
+        crate::serve::Request {
+            id: 3,
+            method: "save_batch".to_owned(),
+            params: json!({
+                "request_id": request_hex(0x42),
+                "operations": [{
+                    "id": "p-test",
+                    "edit_token": token,
+                    "body": "batch body",
+                }],
+            }),
+        },
+        &stop,
+    );
+    assert!(batch.get("error").is_none(), "{batch}");
+    assert_eq!(
+        batch["result"]["operations"][0]["stored_body"],
+        "batch body\n"
+    );
+}
+
+#[derive(Clone, Debug)]
+struct RecordedMetaUpdate {
+    basis: crate::backend::MetaBasis,
+    title: Option<String>,
+    tags: Option<Vec<String>>,
+    aliases: Option<Vec<String>>,
+    attributes: Option<Vec<Attribute>>,
+}
+
+struct RemoteNodeState {
+    content: Content,
+    next: u64,
+    update_meta_calls: usize,
+    save_body_calls: usize,
+    create_calls: usize,
+    recorded: Option<RecordedMetaUpdate>,
+    fail_update: Option<RpcError>,
+    save_body_conflict: bool,
+}
+
+impl RemoteNodeState {
+    fn new(content: Content) -> Self {
+        Self {
+            content,
+            next: 0,
+            update_meta_calls: 0,
+            save_body_calls: 0,
+            create_calls: 0,
+            recorded: None,
+            fail_update: None,
+            save_body_conflict: false,
+        }
+    }
+
+    fn mint(&mut self, body_changed: bool) -> (String, String) {
+        self.next += 1;
+        let update_id = request_hex(0x40 + self.next as u8);
+        let edit_token = request_hex(0x50 + self.next as u8);
+        self.content.update_id = update_id.clone();
+        self.content.edit_token = edit_token.clone();
+        if body_changed {
+            self.content.body_update_id = Some(update_id.clone());
+        }
+        self.content.updated_at = 500 + self.next as i64;
+        (update_id, edit_token)
+    }
+
+    fn saved(
+        &self,
+        update_id: String,
+        edit_token: String,
+        view: Option<Content>,
+    ) -> NodeSavedOperation {
+        NodeSavedOperation {
+            update_id,
+            edit_token,
+            body_update_id: self.content.body_update_id.clone(),
+            conflicts: Vec::new(),
+            conflicts_omitted: false,
+            deletion_conflict: false,
+            updated_at: self.content.updated_at,
+            view,
+        }
+    }
+}
+
+struct RemoteNode {
+    state: Arc<Mutex<RemoteNodeState>>,
+}
+
+impl RemoteNode {
+    fn new(content: Content) -> (Self, Arc<Mutex<RemoteNodeState>>) {
+        let state = Arc::new(Mutex::new(RemoteNodeState::new(content)));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+}
+
+impl crate::backend::NodeBackend for RemoteNode {
+    fn dir(&self) -> &Path {
+        Path::new("/tmp/remote-node")
+    }
+
+    fn save_body(
+        &mut self,
+        id: &str,
+        body: &str,
+        expected_body: &str,
+    ) -> RpcResult<NodeSavedOperation> {
+        let mut node = self.state.lock().expect("remote node lock");
+        node.save_body_calls += 1;
+        if node.content.id != id || node.content.body != expected_body {
+            return Err(RpcError::conflict("node body changed"));
+        }
+        if node.save_body_conflict {
+            let mut view = node.content.clone();
+            view.body = "selected remote body\n".to_owned();
+            view.edit_token = request_hex(0x77);
+            view.update_id = request_hex(0x78);
+            view.body_update_id = Some(request_hex(0x79));
+            view.updated_at = 900;
+            return Ok(NodeSavedOperation {
+                update_id: request_hex(0x78),
+                edit_token: request_hex(0x77),
+                body_update_id: Some(request_hex(0x79)),
+                conflicts: vec![json!({"type": "body"})],
+                conflicts_omitted: false,
+                deletion_conflict: false,
+                updated_at: 900,
+                view: Some(view),
+            });
+        }
+        node.content.body = body.to_owned();
+        let (update_id, edit_token) = node.mint(true);
+        let view = node.content.clone();
+        Ok(node.saved(update_id, edit_token, Some(view)))
+    }
+
+    fn save_edits(
+        &mut self,
+        _request_id: &str,
+        _operations: &[crate::write::SaveOperation],
+    ) -> RpcResult<Vec<NodeSavedOperation>> {
+        Err(RpcError::unsupported("remote-node"))
+    }
+
+    fn create_content(&mut self, content: &Content) -> RpcResult<Content> {
+        let mut node = self.state.lock().expect("remote node lock");
+        node.create_calls += 1;
+        node.next += 1;
+        let mut created = content.clone();
+        created.update_id = request_hex(0x60 + node.next as u8);
+        created.edit_token = request_hex(0x70 + node.next as u8);
+        created.body_update_id = Some(created.update_id.clone());
+        Ok(created)
+    }
+
+    fn delete_content(&mut self, _id: &str, _expected_body: &str) -> RpcResult<()> {
+        Err(RpcError::unsupported("remote-node"))
+    }
+
+    fn update_meta(
+        &mut self,
+        id: &str,
+        expected_body: &str,
+        basis: &crate::backend::MetaBasis,
+        update: &crate::backend::MetaUpdate<'_>,
+    ) -> RpcResult<NodeSavedOperation> {
+        let mut node = self.state.lock().expect("remote node lock");
+        node.update_meta_calls += 1;
+        node.recorded = Some(RecordedMetaUpdate {
+            basis: basis.clone(),
+            title: update.title.map(str::to_owned),
+            tags: update.tags.map(|tags| tags.to_vec()),
+            aliases: update.aliases.map(|aliases| aliases.to_vec()),
+            attributes: update.attributes.map(|attributes| attributes.to_vec()),
+        });
+        if let Some(error) = &node.fail_update {
+            return Err(error.clone());
+        }
+        if node.content.id != id || node.content.body != expected_body {
+            return Err(RpcError::conflict("node content changed"));
+        }
+        let fields = crate::backend::meta_conflict_fields(
+            basis,
+            &node.content,
+            update.title,
+            update.tags,
+            update.aliases,
+            update.attributes,
+        );
+        if !fields.is_empty() {
+            return Err(crate::backend::meta_conflict_error(id, fields));
+        }
+        if let Some(title) = update.title {
+            node.content.title = title.to_owned();
+        }
+        if let Some(tags) = update.tags {
+            node.content.tags = tags.to_vec();
+        }
+        if let Some(aliases) = update.aliases {
+            node.content.aliases = aliases.to_vec();
+        }
+        if let Some(attributes) = update.attributes {
+            node.content.attributes = attributes.to_vec();
+        }
+        let (update_id, edit_token) = node.mint(false);
+        let view = node.content.clone();
+        Ok(node.saved(update_id, edit_token, Some(view)))
+    }
+
+    fn search(&mut self, _query: &str) -> RpcResult<Vec<String>> {
+        Err(RpcError::unsupported("remote-node"))
+    }
+
+    fn fetch_content(&mut self, id: &str) -> RpcResult<Content> {
+        let node = self.state.lock().expect("remote node lock");
+        if node.content.id == id {
+            Ok(node.content.clone())
+        } else {
+            Err(RpcError::not_found("node content not found"))
+        }
+    }
+
+    fn write_unsupported(&self, method: &str) -> RpcError {
+        RpcError::unsupported(method)
+    }
+}
+
+fn remote_node_state(local: Content, remote: Content) -> (State, Arc<Mutex<RemoteNodeState>>) {
+    let (node, node_state) = RemoteNode::new(remote);
+    let state = State::with_node_for_test(
+        [(local.id.clone(), local)].into_iter().collect(),
+        Box::new(node),
+    );
+    (state, node_state)
+}
+
+fn meta_fixture() -> Content {
+    let mut content = Content::fixture("p-meta", "page", "Local", "body\n".to_owned());
+    content.tags = vec!["local".to_owned()];
+    content.aliases = vec!["local-alias".to_owned()];
+    content.attributes = vec![Attribute::new("user", "status", json!("draft"))];
+    content.edit_token = request_hex(0x01);
+    content.update_id = request_hex(0x02);
+    content.body_update_id = Some(request_hex(0x02));
+    content
+}
+
+#[test]
+fn node_update_meta_conflicts_when_another_device_changed_metadata() {
+    let local = meta_fixture();
+    let mut remote = local.clone();
+    remote.title = "Remote".to_owned();
+    remote.tags = vec!["remote".to_owned()];
+    remote.aliases = vec!["remote-alias".to_owned()];
+    remote.edit_token = request_hex(0x03);
+    let (mut state, node) = remote_node_state(local.clone(), remote.clone());
+    let error = state
+        .update_meta(
+            "p-meta",
+            Some(local.rev),
+            Some("Local New".to_owned()),
+            Some(vec!["local-new".to_owned()]),
+            Some(vec!["local-new-alias".to_owned()]),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, 409);
+    let data = error.data.expect("conflict data");
+    assert_eq!(data["type"], "revision_conflict");
+    let fields = data["fields"].as_array().unwrap();
+    for field in ["title", "tags", "aliases"] {
+        assert!(
+            fields.iter().any(|entry| entry["field"]["type"] == field),
+            "missing {field} conflict field: {data}"
+        );
+    }
+    let node = node.lock().unwrap();
+    assert_eq!(
+        node.content, remote,
+        "the remote metadata is not overwritten"
+    );
+    assert_eq!(node.update_meta_calls, 1);
+    drop(node);
+    let after = state.open("p-meta").unwrap();
+    assert_eq!(after.title, local.title);
+    assert_eq!(after.tags, local.tags);
+    assert_eq!(after.aliases, local.aliases);
+    assert_eq!(after.rev, local.rev);
+    assert_eq!(after.edit_token, local.edit_token);
+}
+
+#[test]
+fn node_update_meta_with_attributes_conflicts_when_another_device_changed_attributes() {
+    let local = meta_fixture();
+    let mut remote = local.clone();
+    remote.attributes = vec![Attribute::new("user", "status", json!("done"))];
+    remote.edit_token = request_hex(0x04);
+    let (mut state, node) = remote_node_state(local.clone(), remote.clone());
+    let error = state
+        .update_meta_with_attributes(
+            "p-meta",
+            Some(local.rev),
+            None,
+            None,
+            None,
+            Some(vec![Attribute::new("user", "status", json!("final"))]),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, 409);
+    let data = error.data.expect("conflict data");
+    assert_eq!(data["type"], "revision_conflict");
+    assert!(
+        data["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["field"]["type"] == "attributes"),
+        "{data}"
+    );
+    let node = node.lock().unwrap();
+    assert_eq!(node.content.attributes, remote.attributes);
+    assert_eq!(node.update_meta_calls, 1);
+    drop(node);
+    let after = state.open("p-meta").unwrap();
+    assert_eq!(after.attributes, local.attributes);
+    assert_eq!(after.rev, local.rev);
+}
+
+#[test]
+fn node_update_meta_with_attributes_uses_one_combined_node_edit() {
+    let local = meta_fixture();
+    let (mut state, node) = remote_node_state(local.clone(), local.clone());
+    let updated = state
+        .update_meta_with_attributes(
+            "p-meta",
+            Some(local.rev),
+            Some("New".to_owned()),
+            Some(vec!["new".to_owned()]),
+            Some(vec!["new-alias".to_owned()]),
+            Some(vec![
+                Attribute::new("user", "status", json!("done")),
+                Attribute::new("user", "due", json!("tomorrow")),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(updated.title, "New");
+    assert_eq!(updated.tags, ["new"]);
+    assert_eq!(updated.aliases, ["new-alias"]);
+    assert_eq!(updated.attributes.len(), 2);
+    assert_eq!(updated.rev, local.rev + 1);
+    let node = node.lock().unwrap();
+    assert_eq!(
+        node.update_meta_calls, 1,
+        "metadata and attributes must use one node Edit"
+    );
+    let recorded = node.recorded.as_ref().expect("recorded update");
+    assert_eq!(recorded.basis.title, "Local");
+    assert_eq!(recorded.basis.tags, ["local"]);
+    assert_eq!(recorded.basis.aliases, ["local-alias"]);
+    assert_eq!(
+        recorded.basis.attributes,
+        vec![Attribute::new("user", "status", json!("draft"))]
+    );
+    assert_eq!(recorded.title.as_deref(), Some("New"));
+    assert_eq!(recorded.tags.as_deref(), Some(&["new".to_owned()][..]));
+    assert_eq!(
+        recorded.aliases.as_deref(),
+        Some(&["new-alias".to_owned()][..])
+    );
+    assert_eq!(recorded.attributes.as_ref().unwrap().len(), 2);
+    assert_eq!(node.content.title, "New");
+    assert_eq!(node.content.attributes.len(), 2);
+    drop(node);
+    let after = state.open("p-meta").unwrap();
+    assert_eq!(after.title, "New");
+    assert_eq!(after.tags, ["new"]);
+    assert_eq!(after.aliases, ["new-alias"]);
+    assert_eq!(after.attributes, updated.attributes);
+}
+
+#[test]
+fn failed_combined_node_edit_leaves_local_metadata_unchanged() {
+    let local = meta_fixture();
+    let remote = local.clone();
+    let (mut state, node) = remote_node_state(local.clone(), remote.clone());
+    node.lock().unwrap().fail_update = Some(RpcError::new(503, "node unavailable"));
+    let before = state.open("p-meta").unwrap();
+    let error = state
+        .update_meta_with_attributes(
+            "p-meta",
+            Some(local.rev),
+            Some("New".to_owned()),
+            Some(vec!["new".to_owned()]),
+            Some(vec!["new-alias".to_owned()]),
+            Some(vec![Attribute::new("user", "status", json!("done"))]),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, 503);
+    let after = state.open("p-meta").unwrap();
+    assert_eq!(after.title, before.title);
+    assert_eq!(after.tags, before.tags);
+    assert_eq!(after.aliases, before.aliases);
+    assert_eq!(after.attributes, before.attributes);
+    assert_eq!(after.rev, before.rev);
+    assert_eq!(after.edit_token, before.edit_token);
+    assert_eq!(after.update_id, before.update_id);
+    assert_eq!(after.body_update_id, before.body_update_id);
+    assert_eq!(after.body, before.body);
+    let node = node.lock().unwrap();
+    assert_eq!(node.update_meta_calls, 1);
+    assert_eq!(
+        node.content, remote,
+        "the failed edit does not reach the node"
+    );
+}
+
+#[test]
+fn legacy_node_save_surfaces_a_conflicted_receipt_as_409() {
+    let mut local = Content::fixture("p-test", "page", "Test", "local\n".to_owned());
+    local.edit_token = request_hex(0x01);
+    local.update_id = request_hex(0x02);
+    local.body_update_id = Some(request_hex(0x02));
+    let remote = local.clone();
+    let (mut state, node) = remote_node_state(local.clone(), remote);
+    node.lock().unwrap().save_body_conflict = true;
+    let error = state
+        .save("p-test", local.rev, "mine\n".to_owned())
+        .unwrap_err();
+    assert_eq!(error.code, 409);
+    let data = error.data.expect("conflict data");
+    assert_eq!(data["type"], "revision_conflict");
+    assert_eq!(data["conflicts"][0]["type"], "body");
+    assert!(
+        data["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["field"]["type"] == "body"),
+        "{data}"
+    );
+    let after = state.open("p-test").unwrap();
+    assert_eq!(after.body, "local\n");
+    assert_eq!(after.rev, local.rev);
+    assert_eq!(after.edit_token, local.edit_token);
+    assert_eq!(
+        state.conflicts("p-test").unwrap()["type"],
+        "revision_conflict"
+    );
+    assert_eq!(node.lock().unwrap().save_body_calls, 1);
+}
+
+#[test]
+fn convert_fence_surfaces_a_conflicted_page_receipt_as_409() {
+    let mut page = Content::fixture(
+        "p-host",
+        "page",
+        "Host",
+        "!```ledger\n2026-11-16 * x\n```\n".to_owned(),
+    );
+    page.updated_at = 1;
+    page.edit_token = request_hex(0x01);
+    page.update_id = request_hex(0x02);
+    page.body_update_id = Some(request_hex(0x02));
+    let remote = page.clone();
+    let (mut state, node) = remote_node_state(page.clone(), remote);
+    node.lock().unwrap().save_body_conflict = true;
+    let error = state
+        .convert_fence("p-host", FenceSelection::Index(0), None)
+        .unwrap_err();
+    assert_eq!(error.code, 409);
+    let data = error.data.expect("partial conversion data");
+    assert_eq!(data["type"], "partial_conversion");
+    assert_eq!(data["conflicts"][0]["type"], "body");
+    assert!(
+        data["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["field"]["type"] == "body"),
+        "{data}"
+    );
+    let after = state.open("p-host").unwrap();
+    assert_eq!(after.body, page.body);
+    assert_eq!(after.rev, page.rev);
+    assert_eq!(after.edit_token, page.edit_token);
+    let snippet_id = data["snippet_id"].as_str().unwrap().to_owned();
+    assert!(
+        state.open(&snippet_id).is_ok(),
+        "the snippet created before the page conflict stays visible"
+    );
+    let node = node.lock().unwrap();
+    assert_eq!(node.create_calls, 1);
+    assert_eq!(node.save_body_calls, 1);
 }

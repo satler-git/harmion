@@ -510,6 +510,53 @@ fn save_plan_uses_the_new_contract_and_parses_the_receipt() {
 }
 
 #[test]
+fn save_receipt_keeps_the_servers_actual_stored_body() {
+    let request_id = "44".repeat(32);
+    let token = "55".repeat(32);
+    let update_id = "66".repeat(32);
+    let response = json!({
+        "request_id": request_id,
+        "sequence": 10,
+        "operations": [{
+            "id": "p1",
+            "status": "saved",
+            "rev": 2,
+            "update_id": update_id,
+            "body_update_id": update_id,
+            "edit_token": token,
+            "updated_at": 8,
+            "conflicts": [],
+            "conflicts_omitted": false,
+            "deletion_conflict": false,
+            "stored_body": "server stored body\n",
+        }]
+    });
+    let (socket, handle) = mock_save_server("stored-body", response);
+    let source = test_local_source(&socket);
+    let plan = WritePlan {
+        request_id,
+        operations: vec![crate::write::WriteOperation {
+            id: "p1".to_owned(),
+            basis: crate::write::WriteBasis {
+                edit_token: "old".to_owned(),
+                update_id: String::new(),
+                body_update_id: None,
+            },
+            body: "next body".to_owned(),
+            revision: 1,
+        }],
+    };
+    let receipt = source.save_plan(&plan).expect("receipt");
+    assert_eq!(
+        receipt.operations[0].stored_body.as_deref(),
+        Some("server stored body\n"),
+        "the server's stored body wins over the client's normalize_body result"
+    );
+    handle.join().expect("mock server");
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
 fn attachment_get_rejects_bytes_that_do_not_match_the_content_hash() {
     let (socket, handle) = mock_attachment_server("mismatch", b"actual".to_vec());
     let source = test_local_source(&socket);
