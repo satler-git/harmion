@@ -93,7 +93,7 @@ pub(crate) fn parts(error: &Error) -> (StatusCode, &'static str, Option<u32>) {
             (status, code, None)
         }
         Error::ConnectionCapacity => (StatusCode::TOO_MANY_REQUESTS, "connection_capacity", None),
-        Error::Capacity => (StatusCode::TOO_MANY_REQUESTS, "peer_capacity", None),
+        Error::Capacity { .. } => (StatusCode::TOO_MANY_REQUESTS, "peer_capacity", None),
         Error::Transport(_) | Error::Io(_) | Error::Timeout | Error::RemoteRejected { .. } => {
             (StatusCode::BAD_GATEWAY, "peer_unavailable", None)
         }

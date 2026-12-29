@@ -10,7 +10,7 @@ use crate::{
     entry::{self, HostContext, Request},
     kv::{HostError, KvHost, KvTransaction, Row},
     sql::{SqlHost, SqlTransaction, SqlValue},
-    store::WorkerStore,
+    store::{StoreCache, WorkerStore},
 };
 use harmion_domain::{ClusterId, NodeId};
 use harmion_node::{
@@ -24,6 +24,7 @@ use harmion_protocol::https_peer::{CHALLENGE_PATH, EXCHANGE_PATH, Frame, MAX_FRA
 use harmion_protocol::{LogEpoch, hex, membership::Certificate, unhex, unhex_bytes};
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use serde::Deserialize;
+use std::sync::Mutex;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
 #[wasm_bindgen(module = "host-api")]
@@ -343,11 +344,46 @@ pub(crate) fn open(
     cluster: &str,
     node: &str,
     epoch: &str,
+    schema_token: &str,
 ) -> Result<(WorkerStore<DoSqlHost>, Identity), JsValue> {
     let identity = identity(cluster, node, epoch)?;
-    let store = WorkerStore::open(DoSqlHost::new(handle.clone()), identity)
-        .map_err(|error| JsValue::from_str(&format!("open node store: {error}")))?;
-    Ok((store, identity))
+    let mut caches = SCHEMA_CACHES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = schema_cache(&mut caches, schema_token);
+    match WorkerStore::open_cached(DoSqlHost::new(handle.clone()), identity, cache) {
+        Ok(store) => Ok((store, identity)),
+        Err(error) => {
+            // A failed open (including IdentityMismatch) drops the token entry so
+            // the next request re-probes from a clean cache.
+            if let Some(index) = caches.iter().position(|(key, _)| key == schema_token) {
+                caches.remove(index);
+            }
+            Err(JsValue::from_str(&format!("open node store: {error}")))
+        }
+    }
+}
+
+const MAX_SCHEMA_CACHES: usize = 8;
+
+/// Bounded per-DO-activation cache keyed by the host-provided schema token.
+/// The host gives each Node constructor a fresh token and rotates it on
+/// identity change or a failed call, so stale entries cannot hide a repair.
+static SCHEMA_CACHES: Mutex<Vec<(String, StoreCache)>> = Mutex::new(Vec::new());
+
+fn schema_cache<'a>(caches: &'a mut Vec<(String, StoreCache)>, token: &str) -> &'a mut StoreCache {
+    if let Some(index) = caches.iter().position(|(key, _)| key == token) {
+        if index + 1 != caches.len() {
+            let entry = caches.remove(index);
+            caches.push(entry);
+        }
+    } else {
+        if caches.len() >= MAX_SCHEMA_CACHES {
+            caches.remove(0);
+        }
+        caches.push((token.to_owned(), StoreCache::new()));
+    }
+    &mut caches.last_mut().expect("cache entry was just pushed").1
 }
 
 /// Entropy from the runtime, adapted to the node error type.
@@ -379,15 +415,16 @@ pub fn peer_begin(
     has_origin: bool,
     now_micros: f64,
     body: &[u8],
+    schema_token: &str,
 ) -> Result<JsValue, JsValue> {
     if path != CHALLENGE_PATH && path != EXCHANGE_PATH {
-        return peer_response(400, Vec::new(), false);
+        return peer_response(400, Vec::new(), false, false);
     }
     if body.len() > MAX_FRAME_BYTES {
-        return peer_response(413, Vec::new(), false);
+        return peer_response(413, Vec::new(), false, false);
     }
     let Ok(frame) = Frame::decode(body) else {
-        return peer_response(400, Vec::new(), false);
+        return peer_response(400, Vec::new(), false, false);
     };
     // Cheap cluster/audience/origin checks before touching storage, so an
     // unauthenticated flood never opens the node store.
@@ -396,9 +433,9 @@ pub fn peer_begin(
         origin: origin.to_owned(),
     };
     if https_peer::check_common(&frame, local, &config.origin).is_err() {
-        return peer_response(400, Vec::new(), false);
+        return peer_response(400, Vec::new(), false, false);
     }
-    let (mut store, identity) = open(&handle, cluster, node, epoch)?;
+    let (mut store, identity) = open(&handle, cluster, node, epoch, schema_token)?;
     let signer = signer(seed)?;
     let context = HostContext {
         signer: &signer,
@@ -423,7 +460,9 @@ pub fn peer_begin(
         &mut entropy,
     );
     match outcome {
-        entry::Outcome::Response(result) => peer_response(result.status, result.body, result.data),
+        entry::Outcome::Response(result) => {
+            peer_response(result.status, result.body, result.data, result.wrote)
+        }
         entry::Outcome::Pending { signing_key } => {
             let object = Object::new();
             Reflect::set(&object, &JsValue::from_str("pending"), &JsValue::TRUE)?;
@@ -454,11 +493,12 @@ pub fn peer_dispatch(
     now_micros: f64,
     body: &[u8],
     signing_key: &str,
+    schema_token: &str,
 ) -> Result<JsValue, JsValue> {
     if path != EXCHANGE_PATH {
-        return peer_response(400, Vec::new(), false);
+        return peer_response(400, Vec::new(), false, false);
     }
-    let (mut store, identity) = open(&handle, cluster, node, epoch)?;
+    let (mut store, identity) = open(&handle, cluster, node, epoch, schema_token)?;
     let signer = signer(seed)?;
     let config = Config {
         origin: origin.to_owned(),
@@ -483,16 +523,21 @@ pub fn peer_dispatch(
         },
         signing_key,
     );
-    peer_response(result.status, result.body, result.data)
+    peer_response(result.status, result.body, result.data, result.wrote)
 }
 
-fn peer_response(status: u16, body: Vec<u8>, data: bool) -> Result<JsValue, JsValue> {
+fn peer_response(status: u16, body: Vec<u8>, data: bool, wrote: bool) -> Result<JsValue, JsValue> {
     let object = response(status, body)?;
     Reflect::set(&object, &JsValue::from_str("pending"), &JsValue::FALSE)?;
     Reflect::set(
         &object,
         &JsValue::from_str("data"),
         &JsValue::from_bool(data),
+    )?;
+    Reflect::set(
+        &object,
+        &JsValue::from_str("wrote"),
+        &JsValue::from_bool(wrote),
     )?;
     Ok(object)
 }
@@ -505,8 +550,9 @@ pub fn reclaim_staging(
     cluster: &str,
     node: &str,
     epoch: &str,
+    schema_token: &str,
 ) -> Result<JsValue, JsValue> {
-    let (mut store, _) = open(&handle, cluster, node, epoch)?;
+    let (mut store, _) = open(&handle, cluster, node, epoch, schema_token)?;
     store
         .reclaim_staging()
         .map_err(|error| JsValue::from_str(&format!("reclaim staging: {error}")))?;
@@ -526,6 +572,7 @@ pub fn admin_handle(
     operation: &str,
     expected_token: &str,
     provided_token: &str,
+    schema_token: &str,
 ) -> Result<JsValue, JsValue> {
     if !crate::bearer_matches(
         if provided_token.is_empty() {
@@ -540,7 +587,7 @@ pub fn admin_handle(
     }
     // Authenticate before opening the store: an unauthenticated request must not
     // create the schema or advance the durable identity.
-    let (mut store, _) = open(&handle, cluster, node, epoch)?;
+    let (mut store, _) = open(&handle, cluster, node, epoch, schema_token)?;
     if operation == "registration-code" {
         let signer = signer(seed)?;
         let value = store
@@ -638,8 +685,9 @@ pub fn provision(
     epoch: &str,
     seed: &str,
     manifest_json: &str,
+    schema_token: &str,
 ) -> Result<JsValue, JsValue> {
-    let (mut store, _) = open(&handle, cluster, node, epoch)?;
+    let (mut store, _) = open(&handle, cluster, node, epoch, schema_token)?;
     let signer = signer(seed)?;
     let manifest: ManifestJson = serde_json::from_str(manifest_json)
         .map_err(|error| JsValue::from_str(&format!("manifest: {error}")))?;

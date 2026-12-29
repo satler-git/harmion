@@ -145,6 +145,12 @@ async function identityFingerprint(env) {
   ).join("");
 }
 
+function schemaIdentity(env) {
+  return [env.CLUSTER, env.NODE_ID, env.EPOCH, env.SEED, env.ORIGIN]
+    .map((value) => (typeof value === "string" ? value : ""))
+    .join("|");
+}
+
 // Admin JSON times are decimal microseconds, like the native admin API.
 function micros(value) {
   const millis = Number(value);
@@ -166,6 +172,10 @@ export class Node {
     this.state = state;
     this.storage = state.storage;
     this.env = env;
+    // A fresh token per Node activation forces the next wasm open to probe the
+    // durable schema at least once; it is rotated on identity change or failure.
+    this.schemaToken = crypto.randomUUID();
+    this.schemaIdentity = schemaIdentity(this.env);
     // Every wasm call receives this Durable Object handle explicitly, so
     // handlers may interleave at awaits without swapping each other's storage.
     // Serialization still bounds concurrent work on one DO.
@@ -176,7 +186,12 @@ export class Node {
         // Reclaim attachment staging abandoned by a peer that never sent the
         // final chunk. A failure must not block activation.
         try {
-          rust.reclaim_staging(this, this.env.CLUSTER, this.env.NODE_ID, this.env.EPOCH);
+          await this.callRust(
+            rust.reclaim_staging,
+            this.env.CLUSTER,
+            this.env.NODE_ID,
+            this.env.EPOCH,
+          );
         } catch (error) {
           console.error("staging reclaim failed", error);
         }
@@ -268,6 +283,44 @@ export class Node {
     return run;
   }
 
+  rotateSchemaToken() {
+    this.schemaToken = crypto.randomUUID();
+    this.schemaIdentity = schemaIdentity(this.env);
+  }
+
+  ensureSchemaToken() {
+    if (
+      typeof this.schemaToken !== "string" ||
+      this.schemaIdentity !== schemaIdentity(this.env)
+    ) {
+      this.rotateSchemaToken();
+    }
+    return this.schemaToken;
+  }
+
+  // Every wasm export takes the DO handle first and the schema token last.
+  // A throw or a 5xx response rotates the token so the next call re-probes and
+  // can repair an inconsistent schema instead of trusting the cached store.
+  async callRust(fn, ...args) {
+    const token = this.ensureSchemaToken();
+    let result;
+    try {
+      result = await fn(this, ...args, token);
+    } catch (error) {
+      this.rotateSchemaToken();
+      throw error;
+    }
+    if (
+      result !== null &&
+      typeof result === "object" &&
+      typeof result.status === "number" &&
+      result.status >= 500
+    ) {
+      this.rotateSchemaToken();
+    }
+    return result;
+  }
+
   async handle(request, url, body) {
     if (url.pathname === "/provision") return await this.provision(request, body);
     if (url.pathname === "/internal/sync") return await this.sync(request, body);
@@ -296,8 +349,8 @@ export class Node {
         headers: { "content-type": PEER, "cache-control": "no-store" },
       });
     }
-    const result = rust.peer_begin(
-      this,
+    const result = await this.callRust(
+      rust.peer_begin,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -314,8 +367,8 @@ export class Node {
       // before the node handler runs. On a flush failure the handler is never
       // invoked; the exception becomes the response.
       await this.storage.sync();
-      const dispatched = rust.peer_dispatch(
-        this,
+      const dispatched = await this.callRust(
+        rust.peer_dispatch,
         this.env.CLUSTER,
         this.env.NODE_ID,
         this.env.EPOCH,
@@ -328,12 +381,16 @@ export class Node {
         body,
         result.signing_key,
       );
+      let inboundWrote = false;
       if (url.pathname === "/peer/v2/exchange" && dispatched.status === 200 && dispatched.data) {
-        await this.recordInbound();
+        inboundWrote = await this.recordInbound();
       }
       // The node transaction must be physically durable before the signed
-      // ACK leaves the isolate.
-      await this.storage.sync();
+      // ACK leaves the isolate. A read-only dispatch and throttled metadata
+      // write committed nothing after the challenge gate above.
+      if (dispatched.wrote || inboundWrote) {
+        await this.storage.sync();
+      }
       return new Response(dispatched.body, {
         status: dispatched.status,
         headers: { "content-type": PEER, "cache-control": "no-store" },
@@ -361,11 +418,13 @@ export class Node {
         typeof previous === "object" &&
         Number(previous.at) > now - 60000
       ) {
-        return;
+        return false;
       }
       await this.storage.put("sync/last_inbound", { at: now });
+      return true;
     } catch (error) {
       console.error("last inbound metadata failed", error);
+      return false;
     }
   }
 
@@ -445,8 +504,8 @@ export class Node {
       }
       return this.hostStatus();
     }
-    const result = rust.admin_handle(
-      this,
+    const result = await this.callRust(
+      rust.admin_handle,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -468,8 +527,8 @@ export class Node {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
     const peer = new TextDecoder().decode(body).trim();
-    const result = await rust.outbound_sync(
-      this,
+    const result = await this.callRust(
+      rust.outbound_sync,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -520,8 +579,8 @@ export class Node {
       storedSchedule && typeof storedSchedule === "object" && !Array.isArray(storedSchedule)
         ? storedSchedule
         : {};
-    const peers = await rust.outbound_peers(
-      this,
+    const peers = await this.callRust(
+      rust.outbound_peers,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -535,8 +594,8 @@ export class Node {
     }
     if (due.length === 0) return { results: [] };
     due.sort((a, b) => (schedule[a]?.last_at ?? 0) - (schedule[b]?.last_at ?? 0));
-    const results = await rust.outbound_sync_list(
-      this,
+    const results = await this.callRust(
+      rust.outbound_sync_list,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,
@@ -585,8 +644,8 @@ export class Node {
       return Response.json({ error: "already_provisioned" }, { status: 409 });
     }
     const manifest = new TextDecoder().decode(body);
-    rust.provision(
-      this,
+    await this.callRust(
+      rust.provision,
       this.env.CLUSTER,
       this.env.NODE_ID,
       this.env.EPOCH,

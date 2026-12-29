@@ -74,7 +74,9 @@ async fn search_errors_map_to_their_documented_http_status() {
 
 #[tokio::test]
 async fn capacity_is_reported_as_a_retryable_peer_error() {
-    let response = failure(Error::Capacity);
+    let response = failure(Error::Capacity {
+        retry_after_ms: 1_000,
+    });
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes.as_ref(), br#"{"error":"peer_capacity"}"#);

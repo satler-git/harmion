@@ -3,7 +3,9 @@
 //! The test host plays the Durable Object boundary: one synchronous transaction
 //! and a physical sync gate. It is a native test double, not a Cloudflare
 //! deployment.
-use harmion_domain::{ClusterId, NodeId};
+use harmion_domain::{
+    Action as UpdateAction, Change, ClusterId, ContentId, Field, NodeId, Update, UpdateId, Value,
+};
 use harmion_node::{
     Error,
     https_peer::Config,
@@ -18,8 +20,8 @@ use harmion_protocol::{
     membership::{Action, Binding, Certificate, Member, Statement},
 };
 use harmion_worker::{
-    HostContext, MemoryKv, Request, SqlHost, SqlTransaction, SqlValue, WorkerChallenges,
-    WorkerStore, entry,
+    HostContext, MemoryKv, Request, SqlHost, SqlTransaction, SqlValue, StoreCache,
+    WorkerChallenges, WorkerStore, entry,
 };
 use rusqlite::{Connection, TransactionBehavior, types::Value as SqliteValue};
 use std::path::{Path, PathBuf};
@@ -71,6 +73,9 @@ struct RusqliteHost {
     syncs: usize,
     /// Counts schema DDL statements, so a reopen can prove it runs none.
     ddl: std::rc::Rc<std::cell::Cell<usize>>,
+    /// Counts SQL reads and writes so a page transaction's cost is observable.
+    reads: std::rc::Rc<std::cell::Cell<usize>>,
+    writes: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl RusqliteHost {
@@ -83,17 +88,29 @@ impl RusqliteHost {
             connection,
             syncs: 0,
             ddl: std::rc::Rc::new(std::cell::Cell::new(0)),
+            reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+            writes: std::rc::Rc::new(std::cell::Cell::new(0)),
         }
     }
 
     fn ddl_counter(&self) -> std::rc::Rc<std::cell::Cell<usize>> {
         self.ddl.clone()
     }
+
+    fn read_counter(&self) -> std::rc::Rc<std::cell::Cell<usize>> {
+        self.reads.clone()
+    }
+
+    fn write_counter(&self) -> std::rc::Rc<std::cell::Cell<usize>> {
+        self.writes.clone()
+    }
 }
 
 struct RusqliteTransaction<'a> {
     transaction: &'a rusqlite::Transaction<'a>,
     ddl: std::rc::Rc<std::cell::Cell<usize>>,
+    reads: std::rc::Rc<std::cell::Cell<usize>>,
+    writes: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 fn to_sqlite(value: &SqlValue) -> SqliteValue {
@@ -112,6 +129,7 @@ impl SqlTransaction for RusqliteTransaction<'_> {
         params: &[SqlValue],
     ) -> Result<usize, harmion_worker::HostError> {
         let params: Vec<SqliteValue> = params.iter().map(to_sqlite).collect();
+        self.writes.set(self.writes.get() + 1);
         if sql.trim_start().starts_with("CREATE") {
             self.ddl.set(self.ddl.get() + 1);
         }
@@ -128,6 +146,7 @@ impl SqlTransaction for RusqliteTransaction<'_> {
         params: &[SqlValue],
     ) -> Result<Vec<Vec<SqlValue>>, harmion_worker::HostError> {
         let params: Vec<SqliteValue> = params.iter().map(to_sqlite).collect();
+        self.reads.set(self.reads.get() + 1);
         let mut statement = self
             .transaction
             .prepare(sql)
@@ -175,6 +194,8 @@ impl SqlHost for RusqliteHost {
             let mut sql = RusqliteTransaction {
                 transaction: &transaction,
                 ddl: self.ddl.clone(),
+                reads: self.reads.clone(),
+                writes: self.writes.clone(),
             };
             f(&mut sql)?
         };
@@ -207,6 +228,69 @@ fn record() -> Record {
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect();
     Record::from_bytes(&bytes).unwrap()
+}
+
+fn create_record(content: u8, update: u8, body: &str) -> Record {
+    let update_id = UpdateId([update; 32]);
+    let update = Update {
+        format_version: 1,
+        cluster_id: CLUSTER,
+        content_id: ContentId([content; 32]),
+        root_id: update_id,
+        update_id,
+        author_node_id: node(3),
+        edited_at: i64::from(update),
+        action: UpdateAction::Create,
+        basis: Default::default(),
+        changes: [(
+            Field::Body,
+            Change {
+                value: Value::Body(body.to_owned()),
+                replaces: Default::default(),
+            },
+        )]
+        .into(),
+    };
+    Record::from_update(update).unwrap()
+}
+
+fn edit_record(content: u8, update: u8, body: &str, root_update: u8) -> Record {
+    let root_id = UpdateId([root_update; 32]);
+    let update_id = UpdateId([update; 32]);
+    let update = Update {
+        format_version: 1,
+        cluster_id: CLUSTER,
+        content_id: ContentId([content; 32]),
+        root_id,
+        update_id,
+        author_node_id: node(3),
+        edited_at: i64::from(update),
+        action: UpdateAction::Edit,
+        basis: [root_id].into(),
+        changes: [(
+            Field::Body,
+            Change {
+                value: Value::Body(body.to_owned()),
+                replaces: [root_id].into(),
+            },
+        )]
+        .into(),
+    };
+    Record::from_update(update).unwrap()
+}
+
+fn temp_path(label: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "harmion-worker-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    path
 }
 
 struct Test {
@@ -376,6 +460,95 @@ impl Test {
         })
         .unwrap();
         self.exchange_raw(inner, PayloadClass::Data, 1_000_000)
+    }
+    /// Runs challenge + exchange and returns the phase-two dispatch response
+    /// directly, so its `wrote` flag is observable.
+    fn dispatch_response(&mut self, command: PeerCommand, now: i64) -> entry::Response {
+        let inner = encode_peer_request(&PeerRequest {
+            cluster: CLUSTER,
+            node: node(3),
+            command: command.clone(),
+        })
+        .unwrap();
+        self.nonce[0] = self.nonce[0].wrapping_add(1);
+        let nonce = self.nonce;
+        let request = self
+            .client
+            .sign_challenge_request(
+                common(3, 2),
+                nonce,
+                Commitment::from_request(&inner).unwrap(),
+            )
+            .unwrap();
+        let (status, body) = self.call(
+            harmion_protocol::https_peer::CHALLENGE_PATH,
+            &request.encode().unwrap(),
+            now,
+        );
+        assert_eq!(status, 200);
+        let challenge = Frame::decode(&body).unwrap();
+        let Body::Challenge {
+            challenge_request_hash,
+            client_nonce,
+            generation,
+            challenge_nonce,
+            ..
+        } = &challenge.body
+        else {
+            panic!("challenge")
+        };
+        let exchange = self
+            .client
+            .sign_exchange(
+                common(3, 2),
+                ExchangeContext {
+                    challenge_request_hash: *challenge_request_hash,
+                    challenge_hash: challenge.hash().unwrap(),
+                    client_nonce: *client_nonce,
+                    generation: *generation,
+                    challenge_nonce: *challenge_nonce,
+                },
+                Self::class(&command),
+                inner,
+            )
+            .unwrap();
+        let bytes = exchange.encode().unwrap();
+        let config = config();
+        let context = HostContext {
+            signer: &self.server,
+            config: &config,
+            local: identity(),
+            now,
+        };
+        let outcome = entry::begin(
+            &mut self.store,
+            &mut self.challenges,
+            &context,
+            Request {
+                method: "POST",
+                path: harmion_protocol::https_peer::EXCHANGE_PATH,
+                host: Some(HOST),
+                has_origin: false,
+                body: &bytes,
+            },
+            &mut entropy(),
+        );
+        let signing_key = match outcome {
+            entry::Outcome::Pending { signing_key } => signing_key,
+            entry::Outcome::Response(response) => panic!("expected pending, {}", response.status),
+        };
+        entry::dispatch(
+            &mut self.store,
+            &context,
+            Request {
+                method: "POST",
+                path: harmion_protocol::https_peer::EXCHANGE_PATH,
+                host: Some(HOST),
+                has_origin: false,
+                body: &bytes,
+            },
+            signing_key,
+        )
     }
 }
 impl Drop for Test {
@@ -1064,4 +1237,396 @@ fn abandoned_attachment_staging_is_reclaimed_after_its_ttl() {
         .unwrap();
     assert_eq!(stamps, 0, "completing the transfer clears its stamp");
     let _ = std::fs::remove_dir_all(&test.path);
+}
+
+#[test]
+fn accept_and_stats_sql_statement_budget() {
+    let path = temp_path("sql-counts");
+    let db = path.join("do.db");
+    let host = RusqliteHost::open(&db);
+    let reads = host.read_counter();
+    let writes = host.write_counter();
+    let mut store = WorkerStore::open(host, identity()).unwrap();
+    let snapshot =
+        |reads: &std::rc::Rc<std::cell::Cell<usize>>,
+         writes: &std::rc::Rc<std::cell::Cell<usize>>| { (reads.get(), writes.get()) };
+    let delta = |before: (usize, usize),
+                 reads: &std::rc::Rc<std::cell::Cell<usize>>,
+                 writes: &std::rc::Rc<std::cell::Cell<usize>>| {
+        (reads.get() - before.0, writes.get() - before.1)
+    };
+
+    // One-time stats backfill: one meta lookup, one count scan, and one
+    // multi-row flush at finish.
+    let before = snapshot(&reads, &writes);
+    store.transaction(|tx| tx.replica_stats()).unwrap();
+    assert_eq!(delta(before, &reads, &writes), (3, 1));
+
+    // One new Content/record: duplicate prefetch, content graph, one high-water
+    // read, stats load, two inserts, and one stats flush.
+    let before = snapshot(&reads, &writes);
+    store
+        .transaction(|tx| harmion_node::storage::accept_records(tx, &[create_record(1, 1, "a")]))
+        .unwrap();
+    assert_eq!(delta(before, &reads, &writes), (4, 3));
+
+    // A duplicate record only runs the batched duplicate lookup.
+    let before = snapshot(&reads, &writes);
+    store
+        .transaction(|tx| harmion_node::storage::accept_records(tx, &[create_record(1, 1, "a")]))
+        .unwrap();
+    assert_eq!(delta(before, &reads, &writes), (1, 0));
+
+    let before = snapshot(&reads, &writes);
+    store
+        .transaction(|tx| harmion_node::storage::accept_records(tx, &[create_record(2, 2, "b")]))
+        .unwrap();
+    assert_eq!(delta(before, &reads, &writes), (4, 3));
+
+    // Steady stats read: one meta lookup plus the membership high-water.
+    let before = snapshot(&reads, &writes);
+    store.transaction(|tx| tx.replica_stats()).unwrap();
+    assert_eq!(delta(before, &reads, &writes), (2, 0));
+
+    // Two records in one transaction share the stats load, high-water read,
+    // batched duplicate prefetch, and final stats flush.
+    let before = snapshot(&reads, &writes);
+    store
+        .transaction(|tx| {
+            harmion_node::storage::accept_records(
+                tx,
+                &[create_record(3, 3, "c"), create_record(4, 4, "d")],
+            )
+        })
+        .unwrap();
+    assert_eq!(delta(before, &reads, &writes), (5, 5));
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn cached_open_skips_probe_only_for_the_same_identity() {
+    let path = temp_path("cache");
+    let db = path.join("do.db");
+    let identity = identity();
+    let other = Identity {
+        node: node(9),
+        ..identity
+    };
+    let mut cache = StoreCache::new();
+
+    // A cold activation probes and initializes the schema.
+    let host = RusqliteHost::open(&db);
+    let reads = host.read_counter();
+    let ddl = host.ddl_counter();
+    {
+        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+        assert_eq!(cache.cached_identity(), Some(identity));
+    }
+    assert!(reads.get() > 0, "a cold cache probes");
+    assert!(ddl.get() > 0, "a cold cache initializes an absent schema");
+
+    // Repeated cached opens for the same identity touch the durable store not at all.
+    for _ in 0..3 {
+        let host = RusqliteHost::open(&db);
+        let reads = host.read_counter();
+        let writes = host.write_counter();
+        let ddl = host.ddl_counter();
+        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+        assert_eq!(reads.get(), 0, "a cache hit skips the schema probe");
+        assert_eq!(writes.get(), 0, "a cache hit runs no DDL");
+        assert_eq!(ddl.get(), 0);
+    }
+
+    // A different identity misses the cache, probes, and fails closed.
+    let host = RusqliteHost::open(&db);
+    let reads = host.read_counter();
+    let result = WorkerStore::open_cached(host, other, &mut cache);
+    assert!(matches!(result, Err(Error::IdentityMismatch)));
+    assert!(reads.get() > 0, "an identity change re-probes");
+    assert_eq!(
+        cache.cached_identity(),
+        None,
+        "the failed open clears the cache"
+    );
+
+    // The cleared cache probes again for the configured identity, and explicit
+    // invalidation forces another probe even after a successful open.
+    let host = RusqliteHost::open(&db);
+    let reads = host.read_counter();
+    {
+        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+    }
+    assert!(reads.get() > 0, "a cleared cache re-probes");
+    cache.invalidate();
+    assert_eq!(cache.cached_identity(), None);
+    let host = RusqliteHost::open(&db);
+    let reads = host.read_counter();
+    {
+        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+    }
+    assert!(reads.get() > 0, "an invalidated cache re-probes");
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn store_cache_reprobes_and_repairs_after_a_schema_change() {
+    let path = temp_path("cache-repair");
+    let db = path.join("do.db");
+    let identity = identity();
+    let mut cache = StoreCache::new();
+    {
+        let host = RusqliteHost::open(&db);
+        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+    }
+
+    // A DO restart (new cache) probes even though the schema is already current.
+    let mut restarted = StoreCache::new();
+    let host = RusqliteHost::open(&db);
+    let reads = host.read_counter();
+    let ddl = host.ddl_counter();
+    {
+        let _store = WorkerStore::open_cached(host, identity, &mut restarted).unwrap();
+    }
+    assert!(reads.get() > 0, "a cold activation probes");
+    assert_eq!(ddl.get(), 0, "a current schema runs no DDL");
+
+    let corrupt = |db: &Path| {
+        let connection = Connection::open(db).unwrap();
+        connection.execute("DROP TABLE kv", []).unwrap();
+        connection
+            .execute("DELETE FROM meta WHERE key='schema_version'", [])
+            .unwrap();
+    };
+    corrupt(&db);
+
+    // While the token's cached store is still ready, it skips the probe. This
+    // is why the host rotates the token on failure and restart.
+    let host = RusqliteHost::open(&db);
+    let reads = host.read_counter();
+    let ddl = host.ddl_counter();
+    {
+        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+    }
+    assert_eq!(reads.get(), 0);
+    assert_eq!(ddl.get(), 0);
+
+    // Rotating/invalidating the cache re-probes and repairs the drifted schema.
+    cache.invalidate();
+    let host = RusqliteHost::open(&db);
+    let reads = host.read_counter();
+    let ddl = host.ddl_counter();
+    {
+        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+    }
+    assert!(reads.get() > 0);
+    assert!(
+        ddl.get() > 0,
+        "an invalidated cache repairs an outdated schema"
+    );
+    {
+        let connection = Connection::open(&db).unwrap();
+        let present: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='kv'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(present, 1);
+        let version: Vec<u8> = connection
+            .query_row(
+                "SELECT value FROM meta WHERE key='schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 1i64.to_be_bytes().to_vec());
+    }
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn dispatch_reports_wrote_only_for_mutating_commands() {
+    let mut t = Test::new();
+    let now = 1_000_000;
+    for command in [
+        PeerCommand::Status,
+        PeerCommand::Cursor {
+            epoch: identity().epoch,
+        },
+        PeerCommand::Page {
+            epoch: identity().epoch,
+            after: 0,
+            high: 0,
+        },
+        PeerCommand::MembershipStatus,
+        PeerCommand::MembershipCursor {
+            epoch: identity().epoch,
+        },
+        PeerCommand::MembershipPage {
+            epoch: identity().epoch,
+            after: 0,
+            high: 0,
+        },
+        PeerCommand::OriginalOffer(vec![[0; 32]]),
+        PeerCommand::OriginalList { after: None },
+        PeerCommand::OriginalChunk {
+            hash: [0; 32],
+            part: 0,
+        },
+    ] {
+        let response = t.dispatch_response(command, now);
+        assert_eq!(response.status, 200);
+        assert!(
+            !response.wrote,
+            "read-only command must not request a flush"
+        );
+    }
+
+    let put = t.dispatch_response(
+        PeerCommand::OriginalPut {
+            hash: [0; 32],
+            size: 1,
+            part: 0,
+            bytes: vec![1],
+        },
+        now,
+    );
+    assert_eq!(put.status, 200);
+    assert!(put.wrote);
+
+    let page = Page {
+        epoch: LogEpoch([3; 32]),
+        after: 0,
+        through: 1,
+        high: 1,
+        entries: vec![LogEntry {
+            seq: 1,
+            record: create_record(1, 1, "hello"),
+        }],
+    };
+    let accepted = t.dispatch_response(PeerCommand::Accept(page), now);
+    assert_eq!(accepted.status, 200);
+    assert!(accepted.wrote);
+}
+
+#[test]
+fn accept_records_detects_id_mismatch_and_skips_identical_duplicates() {
+    let path = temp_path("accept-dups");
+    let db = path.join("do.db");
+    let mut store = WorkerStore::open(RusqliteHost::open(&db), identity()).unwrap();
+    let first = create_record(7, 7, "alpha");
+    let twin = create_record(7, 7, "alpha");
+
+    // An identical duplicate inside one page is inserted once.
+    let inserted = store
+        .transaction(|tx| harmion_node::storage::accept_records(tx, &[first.clone(), twin]))
+        .unwrap();
+    assert_eq!(inserted, 1);
+
+    // Replaying it against durable state is skipped.
+    let inserted = store
+        .transaction(|tx| harmion_node::storage::accept_records(tx, std::slice::from_ref(&first)))
+        .unwrap();
+    assert_eq!(inserted, 0);
+
+    // The same Update ID with different bytes is an IdMismatch.
+    let result = store.transaction(|tx| {
+        harmion_node::storage::accept_records(tx, &[create_record(7, 7, "beta")])
+    });
+    assert!(matches!(
+        result,
+        Err(Error::RecordRejected {
+            update_id,
+            reason: harmion_domain::Error::IdMismatch,
+        }) if update_id == UpdateId([7; 32])
+    ));
+
+    // The same mismatch inside one page is caught by the local map and rolls
+    // the whole transaction back.
+    let page = [create_record(8, 8, "gamma"), create_record(8, 8, "delta")];
+    let result = store.transaction(|tx| harmion_node::storage::accept_records(tx, &page));
+    assert!(matches!(
+        result,
+        Err(Error::RecordRejected {
+            update_id,
+            reason: harmion_domain::Error::IdMismatch,
+        }) if update_id == UpdateId([8; 32])
+    ));
+    let stats = store.transaction(|tx| tx.replica_stats()).unwrap().unwrap();
+    assert_eq!(stats.contents, 1);
+    assert_eq!(stats.accepted_updates, 1);
+    assert_eq!(stats.record_bytes, first.bytes().len() as u64);
+    assert_eq!(store.transaction(|tx| tx.accepted_high()).unwrap(), 1);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn replica_stats_stay_exact_across_transactions_and_reopen() {
+    let path = temp_path("stats");
+    let db = path.join("do.db");
+    let records = [
+        create_record(10, 10, "a"),
+        edit_record(10, 11, "bb", 10),
+        create_record(12, 12, "ccc"),
+    ];
+    let expected_bytes: u64 = records
+        .iter()
+        .map(|record| record.bytes().len() as u64)
+        .sum();
+    let mut store = WorkerStore::open(RusqliteHost::open(&db), identity()).unwrap();
+
+    store
+        .transaction(|tx| harmion_node::storage::accept_records(tx, &records[..1]))
+        .unwrap();
+    let first = store.transaction(|tx| tx.replica_stats()).unwrap().unwrap();
+    assert_eq!(first.contents, 1);
+    assert_eq!(first.accepted_updates, 1);
+    assert_eq!(first.record_bytes, records[0].bytes().len() as u64);
+
+    // The edit shares the first Content; the third record introduces another.
+    store
+        .transaction(|tx| harmion_node::storage::accept_records(tx, &records[1..]))
+        .unwrap();
+    let all = store.transaction(|tx| tx.replica_stats()).unwrap().unwrap();
+    assert_eq!(all.contents, 2);
+    assert_eq!(all.accepted_updates, 3);
+    assert_eq!(all.record_bytes, expected_bytes);
+    assert_eq!(store.transaction(|tx| tx.accepted_high()).unwrap(), 3);
+
+    // A mid-page error after an in-memory append leaves the stored counters and
+    // log untouched: the whole page transaction rolls back.
+    let before = all;
+    let page = [create_record(20, 20, "x"), edit_record(20, 21, "y", 99)];
+    let result = store.transaction(|tx| harmion_node::storage::accept_records(tx, &page));
+    assert!(result.is_err());
+    let after = store.transaction(|tx| tx.replica_stats()).unwrap().unwrap();
+    assert_eq!(after, before);
+    assert_eq!(store.transaction(|tx| tx.accepted_high()).unwrap(), 3);
+
+    // Reopening from disk sees the exact aggregated values.
+    drop(store);
+    let mut reopened = WorkerStore::open(RusqliteHost::open(&db), identity()).unwrap();
+    let persisted = reopened
+        .transaction(|tx| tx.replica_stats())
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted, before);
+    // A second page for the same Content does not increase `contents`.
+    reopened
+        .transaction(|tx| {
+            harmion_node::storage::accept_records(tx, &[edit_record(10, 13, "final", 10)])
+        })
+        .unwrap();
+    let extended = reopened
+        .transaction(|tx| tx.replica_stats())
+        .unwrap()
+        .unwrap();
+    assert_eq!(extended.contents, 2);
+    assert_eq!(extended.accepted_updates, 4);
+    assert_eq!(
+        extended.record_bytes,
+        expected_bytes + edit_record(10, 13, "final", 10).bytes().len() as u64
+    );
+    let _ = std::fs::remove_dir_all(&path);
 }

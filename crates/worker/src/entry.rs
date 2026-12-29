@@ -14,7 +14,7 @@ use harmion_node::{
     storage::{Identity, Store},
 };
 use harmion_protocol::{
-    encode_peer_response,
+    PeerCommand, encode_peer_response,
     https_peer::{
         Body, CHALLENGE_PATH, EXCHANGE_PATH, ErrorCode, Frame, MAX_FRAME_BYTES, PayloadClass,
         ResponseContext, ResponseResult,
@@ -22,6 +22,13 @@ use harmion_protocol::{
 };
 
 pub const CONTENT_TYPE: &str = "application/vnd.harmion.https-peer-v2";
+
+#[derive(Clone, Copy)]
+enum ActiveMember {
+    Active,
+    Denied,
+    Unavailable,
+}
 
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
@@ -48,6 +55,9 @@ pub struct Response {
     /// True when the exchange carried a data-class command, so the host can
     /// distinguish data receipt from membership-only control traffic.
     pub data: bool,
+    /// True when the node handler ran a mutating command and succeeded, so the
+    /// host must flush the node transaction before releasing the ACK.
+    pub wrote: bool,
 }
 
 impl Response {
@@ -56,18 +66,32 @@ impl Response {
             status,
             body: Vec::new(),
             data: false,
+            wrote: false,
         }
     }
-    fn frame(outcome: &harmion_node::https_peer::PeerV2Response, data: bool) -> Self {
+    fn frame(outcome: &harmion_node::https_peer::PeerV2Response, data: bool, wrote: bool) -> Self {
         match outcome.encode() {
             Ok(body) => Self {
                 status: outcome.http_status(),
                 body,
                 data,
+                wrote,
             },
-            Err(_) => Self::empty(500),
+            Err(_) => Self {
+                status: 500,
+                body: Vec::new(),
+                data: false,
+                wrote,
+            },
         }
     }
+}
+
+fn mutates_node(command: &PeerCommand) -> bool {
+    matches!(
+        command,
+        PeerCommand::Accept(_) | PeerCommand::MembershipAccept(_) | PeerCommand::OriginalPut { .. }
+    )
 }
 
 fn authority(origin: &str) -> Option<String> {
@@ -142,25 +166,41 @@ pub fn begin<S: Store, C: ChallengeStore + ?Sized>(
         return Outcome::Response(Response::empty(400));
     }
     let requester = frame.common.sender;
-    let pin: Option<KnownIdentity> = match node.transaction(|tx| tx.known_peer_identity(requester))
-    {
-        Ok(pin) => pin,
-        Err(_) => return Outcome::Response(Response::empty(503)),
-    };
+    // The durable pin and the current membership state are read in one
+    // transaction. The signature is still verified before either result is
+    // trusted, preserving the previous error ordering.
+    let (pin, active): (Option<KnownIdentity>, Option<ActiveMember>) =
+        match node.transaction(|tx| {
+            let pin = tx.known_peer_identity(requester)?;
+            let Some(_) = pin else {
+                return Ok((None, None));
+            };
+            let active = if is_data {
+                Some(match membership_state::active_member(tx, requester) {
+                    Ok(_) => ActiveMember::Active,
+                    Err(harmion_node::Error::Storage(_) | harmion_node::Error::CorruptLog) => {
+                        ActiveMember::Unavailable
+                    }
+                    Err(_) => ActiveMember::Denied,
+                })
+            } else {
+                None
+            };
+            Ok((pin, active))
+        }) {
+            Ok(result) => result,
+            Err(_) => return Outcome::Response(Response::empty(503)),
+        };
     let Some(pin) = pin else {
         return Outcome::Response(Response::empty(403));
     };
     if https_peer::verify_frame(&frame, &pin.signing_key).is_err() {
         return Outcome::Response(Response::empty(403));
     }
-    if is_data {
-        match node.transaction(|tx| membership_state::active_member(tx, requester).map(|_| ())) {
-            Ok(()) => {}
-            Err(harmion_node::Error::Storage(_) | harmion_node::Error::CorruptLog) => {
-                return Outcome::Response(Response::empty(503));
-            }
-            Err(_) => return Outcome::Response(Response::empty(403)),
-        }
+    match active {
+        None | Some(ActiveMember::Active) => {}
+        Some(ActiveMember::Unavailable) => return Outcome::Response(Response::empty(503)),
+        Some(ActiveMember::Denied) => return Outcome::Response(Response::empty(403)),
     }
     let session = https_peer::Session {
         signer,
@@ -172,7 +212,7 @@ pub fn begin<S: Store, C: ChallengeStore + ?Sized>(
     if request.path == CHALLENGE_PATH {
         return Outcome::Response(
             match https_peer::issue_challenge(challenges, &session, &frame, random) {
-                Ok(outcome) => Response::frame(&outcome, false),
+                Ok(outcome) => Response::frame(&outcome, false, false),
                 Err(error) => Response::empty(status_for(&error)),
             },
         );
@@ -182,7 +222,7 @@ pub fn begin<S: Store, C: ChallengeStore + ?Sized>(
             signing_key: pin.signing_key,
         },
         Ok(ExchangeOutcome::Rejected(rejected)) => {
-            Outcome::Response(Response::frame(&rejected, false))
+            Outcome::Response(Response::frame(&rejected, false, false))
         }
         Err(error) => Outcome::Response(Response::empty(status_for(&error))),
     }
@@ -232,6 +272,7 @@ pub fn dispatch<S: Store>(
     let Ok(inner) = harmion_protocol::decode_peer_request(inner_bytes) else {
         return Response::empty(400);
     };
+    let mutates = mutates_node(&inner.command);
     let consumed = ConsumedExchange {
         context: ResponseContext {
             exchange_hash,
@@ -253,12 +294,18 @@ pub fn dispatch<S: Store>(
     };
     let key = PeerKey::SignedHttps(signing_key);
     // The node handler owns its own transaction; the challenge was already consumed.
-    let dispatched = membership::handle(node, &key, &consumed.request)
-        .and_then(|reply| Ok(encode_peer_response(&reply)?));
+    let handled = membership::handle(node, &key, &consumed.request);
+    let wrote = mutates && handled.is_ok();
+    let dispatched = handled.and_then(|reply| Ok(encode_peer_response(&reply)?));
     let data = is_data && dispatched.is_ok();
     match https_peer::complete_exchange(&session, &consumed, dispatched) {
-        Ok(outcome) => Response::frame(&outcome, data),
-        Err(_) => Response::empty(500),
+        Ok(outcome) => Response::frame(&outcome, data, wrote),
+        Err(_) => Response {
+            status: 500,
+            body: Vec::new(),
+            data: false,
+            wrote,
+        },
     }
 }
 

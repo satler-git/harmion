@@ -1,5 +1,5 @@
 use super::{
-    failures::{failure_code, is_reachability, retrying_of},
+    failures::{failure_code, is_reachability, retry_delay, retrying_of},
     policy::{SyncControl, SyncGate, SyncTrigger},
     schedule::{AUTO_SYNC_DEADLINE, SyncSchedule, restore_due_micros},
     state::SchedulerState,
@@ -166,7 +166,12 @@ impl Scheduler {
             };
             let triggers = control.take();
             let trigger = triggers.last().copied();
-            if trigger.is_some_and(|trigger| trigger != SyncTrigger::Periodic) {
+            // A manual round is already run in full by the caller; queuing a
+            // recovery wave after it would repeat the same peer round two
+            // seconds later for no new data.
+            if trigger.is_some_and(|trigger| {
+                !matches!(trigger, SyncTrigger::Periodic | SyncTrigger::Manual)
+            }) {
                 schedule.request_recovery(Instant::now());
             }
             if triggers.contains(&SyncTrigger::LocalSave) {
@@ -255,7 +260,7 @@ impl Scheduler {
                                     (previous.saturating_add(1), Some(code))
                                 }
                             };
-                            let delay = base.saturating_mul(1u32 << failed.min(5)).min(Duration::from_secs(3600));
+                            let delay = retry_delay(base, failed, code);
                             let jitter = u16::from_be_bytes(
                                 SystemHost.random_bytes().map(|bytes| [bytes[0], bytes[1]]).unwrap_or([0, 0]),
                             ) as u64 % 1000;

@@ -22,4 +22,4 @@ pub use challenge::WorkerChallenges;
 pub use entry::{CONTENT_TYPE, HostContext, Request, Response, handle, is_signed_error};
 pub use kv::{HostError, KvHost, KvTransaction, MemoryKv};
 pub use sql::{SqlHost, SqlTransaction, SqlValue};
-pub use store::WorkerStore;
+pub use store::{StoreCache, WorkerStore};

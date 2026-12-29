@@ -1,3 +1,4 @@
+use super::failures::retry_delay;
 use super::is_reachability;
 use super::policy::{BlockReason, PolicyGate, SyncControl, SyncGate, SyncTrigger};
 use super::schedule::{MAX_BACKOFF_MICROS, SyncSchedule, restore_due_micros, retry_due_micros};
@@ -47,6 +48,62 @@ fn only_reachability_codes_are_unreachable() {
     ] {
         assert!(!is_reachability(code), "{code}");
     }
+}
+
+#[test]
+fn capacity_uses_a_short_bounded_backoff() {
+    let base = Duration::from_secs(1800);
+    assert_eq!(
+        retry_delay(base, 1, Some("capacity")),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        retry_delay(base, 2, Some("capacity")),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        retry_delay(base, 3, Some("capacity")),
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        retry_delay(base, 4, Some("capacity")),
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        retry_delay(base, 9, Some("capacity")),
+        Duration::from_secs(120)
+    );
+    // Ordinary reachability keeps the exponential interval backoff.
+    assert_eq!(
+        retry_delay(base, 1, Some("timeout")),
+        Duration::from_secs(3600)
+    );
+}
+
+#[test]
+fn restored_capacity_failure_waits_only_a_minute() {
+    let now_micros = 10_000_000i64;
+    let interval = 30 * 60 * 1_000_000i64;
+    let failure = harmion_node::sync_status::Failure {
+        attempted_at: now_micros,
+        code: "capacity".into(),
+    };
+    assert_eq!(
+        retry_due_micros(Some(&failure), None, interval, now_micros),
+        Some(now_micros + 60_000_000)
+    );
+    assert_eq!(
+        restore_due_micros(Some(&failure), interval, now_micros),
+        Some(now_micros + 60_000_000)
+    );
+    let timeout = harmion_node::sync_status::Failure {
+        attempted_at: now_micros,
+        code: "timeout".into(),
+    };
+    assert_eq!(
+        restore_due_micros(Some(&timeout), interval, now_micros),
+        Some(now_micros + 3600 * 1_000_000)
+    );
 }
 
 #[test]

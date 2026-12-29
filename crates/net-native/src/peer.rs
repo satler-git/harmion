@@ -14,7 +14,7 @@ use harmion_protocol::*;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use std::{convert::Infallible, future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
@@ -258,10 +258,59 @@ pub async fn exchange(
     peer: &Peer,
     command: PeerCommand,
 ) -> Result<PeerReply, Error> {
-    timeout(DEADLINE, async {
+    let mut session = TlsSession::new(identity, local, peer)?;
+    session.run(command).await
+}
+
+/// One reusable HTTP/1.1 connection to a pinned peer. The connection task owns
+/// the socket; dropping this value aborts it and closes the connection.
+struct HttpConnection {
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HttpConnection {
+    fn usable(&self) -> bool {
+        !self.sender.is_closed() && self.sender.is_ready()
+    }
+}
+
+impl Drop for HttpConnection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Connection-reuse scope for one synchronization round against one pinned
+/// peer. Reconnects only when the previous connection is closed; dropping the
+/// session closes the connection so no idle socket survives the round.
+pub struct TlsSession {
+    local: Identity,
+    peer: Peer,
+    endpoint: SocketAddr,
+    pinned: Vec<u8>,
+    config: Arc<rustls::ClientConfig>,
+    connection: Option<HttpConnection>,
+}
+
+impl TlsSession {
+    pub fn new(identity: &TlsIdentity, local: Identity, peer: &Peer) -> Result<Self, Error> {
         let endpoint: SocketAddr = peer.endpoint.parse().map_err(transport)?;
-        let tcp = TcpStream::connect(endpoint).await?;
-        let tls = TlsConnector::from(Arc::new(identity.peer_client_config(peer)?))
+        let pinned = peer.key.tls_certificate()?.to_vec();
+        let config = Arc::new(identity.peer_client_config(peer)?);
+        Ok(Self {
+            local,
+            peer: peer.clone(),
+            endpoint,
+            pinned,
+            config,
+            connection: None,
+        })
+    }
+
+    async fn connect(&self) -> Result<HttpConnection, Error> {
+        let tcp = TcpStream::connect(self.endpoint).await?;
+        let tls = TlsConnector::from(self.config.clone())
             .connect(SERVER_NAME.try_into().map_err(transport)?, tcp)
             .await
             .map_err(transport)?;
@@ -271,23 +320,35 @@ pub async fn exchange(
             .peer_certificates()
             .and_then(|c| c.first())
             .map(|c| c.as_ref())
-            != Some(peer.key.tls_certificate()?)
+            != Some(self.pinned.as_slice())
         {
             return Err(Error::InvalidResponse);
         }
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(transport)?;
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let result = timeout(DEADLINE, connection).await;
             crate::trace_connection(
                 "outgoing peer HTTPS",
                 result.map(|result| result.map_err(transport)),
             );
         });
+        Ok(HttpConnection { sender, task })
+    }
+
+    async fn exchange_command(&mut self, command: PeerCommand) -> Result<PeerReply, Error> {
+        if self
+            .connection
+            .as_ref()
+            .is_none_or(|connection| !connection.usable())
+        {
+            self.connection = None;
+            self.connection = Some(self.connect().await?);
+        }
         let bytes = encode_peer_request(&PeerRequest {
-            cluster: local.cluster,
-            node: local.node,
+            cluster: self.local.cluster,
+            node: self.local.node,
             command,
         })?;
         let request = Request::post("/peer/v1")
@@ -295,26 +356,56 @@ pub async fn exchange(
             .header("content-type", "application/vnd.harmion.peer-v1")
             .body(Full::new(Bytes::from(bytes)))
             .map_err(transport)?;
-        let response = sender.send_request(request).await.map_err(transport)?;
+        let sender = &mut self
+            .connection
+            .as_mut()
+            .expect("connection established")
+            .sender;
+        let response = match sender.send_request(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                self.connection = None;
+                return Err(transport(error));
+            }
+        };
         if response.status() != StatusCode::OK {
+            self.connection = None;
             return Err(Error::Transport(format!("peer HTTP {}", response.status())));
         }
-        let body = Limited::new(response.into_body(), MAX_PEER_BYTES)
+        let body = match Limited::new(response.into_body(), MAX_PEER_BYTES)
             .collect()
             .await
-            .map_err(transport)?
-            .to_bytes();
+        {
+            Ok(body) => body.to_bytes(),
+            Err(error) => {
+                self.connection = None;
+                return Err(transport(error));
+            }
+        };
         let response = decode_peer_response(&body)?;
-        if response.cluster != local.cluster || response.node != peer.node {
+        if response.cluster != self.local.cluster || response.node != self.peer.node {
             return Err(Error::InvalidResponse);
         }
         if let PeerReply::Rejected { update_id, reason } = response.reply {
             return Err(Error::RemoteRejected { update_id, reason });
         }
         Ok(response.reply)
-    })
-    .await
-    .map_err(|_| Error::Timeout)?
+    }
+
+    async fn run(&mut self, command: PeerCommand) -> Result<PeerReply, Error> {
+        timeout(DEADLINE, self.exchange_command(command))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+}
+
+impl crate::sync::PeerSession for TlsSession {
+    fn exchange(
+        &mut self,
+        command: PeerCommand,
+    ) -> impl Future<Output = Result<PeerReply, Error>> + Send {
+        self.run(command)
+    }
 }
 
 pub use crate::sync::SyncReport;
@@ -329,6 +420,9 @@ impl crate::sync::PeerTransport for HttpsTransport<'_> {
         command: PeerCommand,
     ) -> Result<PeerReply, Error> {
         exchange(self.0, local, peer, command).await
+    }
+    fn session(&self, local: Identity, peer: Peer) -> Result<impl crate::sync::PeerSession, Error> {
+        TlsSession::new(self.0, local, &peer)
     }
 }
 pub async fn sync_once<S: Store + Send + 'static>(

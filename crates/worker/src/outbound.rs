@@ -684,8 +684,10 @@ mod fetch_transport {
         cluster: String,
         node: String,
         epoch: String,
+        schema_token: String,
     ) -> Result<JsValue, JsValue> {
-        let (mut store, _) = crate::do_bridge::open(&handle, &cluster, &node, &epoch)?;
+        let (mut store, _) =
+            crate::do_bridge::open(&handle, &cluster, &node, &epoch, &schema_token)?;
         let peers = store
             .transaction(|tx| {
                 let mut result = Vec::new();
@@ -719,8 +721,10 @@ mod fetch_transport {
         seed: String,
         allow_internal: bool,
         peers: String,
+        schema_token: String,
     ) -> Result<JsValue, JsValue> {
-        let (mut store, local) = crate::do_bridge::open(&handle, &cluster, &node, &epoch)?;
+        let (mut store, local) =
+            crate::do_bridge::open(&handle, &cluster, &node, &epoch, &schema_token)?;
         let signer = MembershipSigner::from_bytes(
             &harmion_protocol::unhex::<32>(&seed)
                 .map_err(|error| JsValue::from_str(&error.to_string()))?,
@@ -774,8 +778,10 @@ mod fetch_transport {
         seed: String,
         peer: String,
         allow_internal: bool,
+        schema_token: String,
     ) -> Result<JsValue, JsValue> {
-        let (mut store, local) = crate::do_bridge::open(&handle, &cluster, &node, &epoch)?;
+        let (mut store, local) =
+            crate::do_bridge::open(&handle, &cluster, &node, &epoch, &schema_token)?;
         let signer = MembershipSigner::from_bytes(
             &harmion_protocol::unhex::<32>(&seed).map_err(|e| JsValue::from_str(&e.to_string()))?,
         );

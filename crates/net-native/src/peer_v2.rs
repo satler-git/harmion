@@ -26,7 +26,11 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
-use std::{sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
@@ -320,13 +324,59 @@ fn finish(status: StatusCode, bytes: Vec<u8>) -> Response<Full<Bytes>> {
     response(status, Bytes::from(bytes))
 }
 
+type ConfigKey = (String, Vec<Vec<u8>>);
+
+/// Trust anchors are owner configuration, so one built `ClientConfig` can serve
+/// every round against the same origin and root set. Bounded to keep a
+/// long-lived host from accumulating stale root sets.
+static CLIENT_CONFIGS: Mutex<Vec<(ConfigKey, Arc<ClientConfig>)>> = Mutex::new(Vec::new());
+
+fn client_config(origin: &str, extra_roots: &[Vec<u8>]) -> Result<Arc<ClientConfig>, Error> {
+    let key = (origin.to_owned(), extra_roots.to_vec());
+    {
+        let cache = CLIENT_CONFIGS
+            .lock()
+            .map_err(|_| Error::Transport("client config cache poisoned".into()))?;
+        if let Some((_, config)) = cache.iter().find(|(cached, _)| cached == &key) {
+            return Ok(config.clone());
+        }
+    }
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in extra_roots {
+        roots
+            .add(CertificateDer::from(der.clone()))
+            .map_err(transport)?;
+    }
+    let config = Arc::new(
+        ClientConfig::builder_with_provider(crate::crypto_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(transport)?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let mut cache = CLIENT_CONFIGS
+        .lock()
+        .map_err(|_| Error::Transport("client config cache poisoned".into()))?;
+    if let Some((_, existing)) = cache.iter().find(|(cached, _)| cached == &key) {
+        return Ok(existing.clone());
+    }
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push((key, config.clone()));
+    Ok(config)
+}
+
 /// Outbound signed-HTTPS transport to one owner-approved origin.
+#[derive(Clone)]
 pub struct SignedHttpsClient {
     origin: String,
     authority: String,
     server_name: rustls::pki_types::ServerName<'static>,
+    port: u16,
     signer: Arc<MembershipSigner>,
-    config: ClientConfig,
+    config: Arc<ClientConfig>,
 }
 
 impl SignedHttpsClient {
@@ -341,23 +391,16 @@ impl SignedHttpsClient {
         validate_origin(&origin)?;
         let parsed = url::Url::parse(&origin).map_err(transport)?;
         let host = parsed.host_str().ok_or(Error::InvalidResponse)?.to_owned();
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        for der in extra_roots {
-            roots
-                .add(CertificateDer::from(der.clone()))
-                .map_err(transport)?;
-        }
-        let config = ClientConfig::builder_with_provider(crate::crypto_provider().into())
-            .with_safe_default_protocol_versions()
-            .map_err(transport)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let port = parsed
+            .port_or_known_default()
+            .ok_or(Error::InvalidResponse)?;
+        let config = client_config(&origin, extra_roots)?;
         let server_name = host.clone().try_into().map_err(transport)?;
         Ok(Self {
             authority: authority(&origin)?,
             origin,
             server_name,
+            port,
             signer,
             config,
         })
@@ -367,36 +410,75 @@ impl SignedHttpsClient {
         &self.origin
     }
 
-    async fn post(&self, path: &str, body: Vec<u8>) -> Result<(StatusCode, Bytes), Error> {
-        let port = url::Url::parse(&self.origin)
-            .map_err(transport)?
-            .port_or_known_default()
-            .ok_or(Error::InvalidResponse)?;
+    async fn connect(&self) -> Result<ClientConnection, Error> {
         let host = self.server_name.to_str().into_owned();
-        let tcp = TcpStream::connect((host.as_ref(), port)).await?;
-        let tls = TlsConnector::from(Arc::new(self.config.clone()))
+        let tcp = TcpStream::connect((host.as_ref(), self.port)).await?;
+        let tls = TlsConnector::from(self.config.clone())
             .connect(self.server_name.clone(), tcp)
             .await
             .map_err(transport)?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(transport)?;
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let _ = connection.await;
         });
-        let request = Request::post(path)
-            .header("host", &self.authority)
-            .header("content-type", CONTENT_TYPE)
-            .body(Full::new(Bytes::from(body)))
-            .map_err(transport)?;
-        let response = sender.send_request(request).await.map_err(transport)?;
-        let status = response.status();
-        let body = Limited::new(response.into_body(), MAX_FRAME_BYTES)
-            .collect()
-            .await
-            .map_err(transport)?
-            .to_bytes();
-        Ok((status, body))
+        Ok(ClientConnection { sender, task })
+    }
+
+    /// POST on the session's keep-alive connection. A reused connection that
+    /// was closed while idle is reconnected once only when the request is safe
+    /// to repeat (a challenge request); an exchange is never resent blindly
+    /// because its outcome may be unknown.
+    async fn post(
+        &self,
+        connection: &mut Option<ClientConnection>,
+        path: &str,
+        body: &[u8],
+        repeat_if_stale: bool,
+    ) -> Result<(StatusCode, Bytes), Error> {
+        let mut retried_stale = false;
+        loop {
+            let reused = match connection.as_ref() {
+                Some(connection) if connection.usable() => true,
+                Some(_) => {
+                    *connection = None;
+                    false
+                }
+                None => false,
+            };
+            if connection.is_none() {
+                *connection = Some(self.connect().await?);
+            }
+            let request = Request::post(path)
+                .header("host", &self.authority)
+                .header("content-type", CONTENT_TYPE)
+                .body(Full::new(Bytes::from(body.to_vec())))
+                .map_err(transport)?;
+            let attempt = async {
+                let sender = &mut connection.as_mut().expect("connection established").sender;
+                let response = sender.send_request(request).await.map_err(transport)?;
+                let status = response.status();
+                let body = Limited::new(response.into_body(), MAX_FRAME_BYTES)
+                    .collect()
+                    .await
+                    .map_err(transport)?
+                    .to_bytes();
+                Ok::<_, Error>((status, body))
+            }
+            .await;
+            match attempt {
+                Ok(result) => return Ok(result),
+                Err(error) => {
+                    *connection = None;
+                    if reused && repeat_if_stale && !retried_stale {
+                        retried_stale = true;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
     }
 
     /// Challenge first, verify the server proof, then upload the exchange. Only
@@ -407,140 +489,222 @@ impl SignedHttpsClient {
         peer: &Peer,
         command: PeerCommand,
     ) -> Result<PeerReply, Error> {
+        let mut session = SignedHttpsSession::new(self.clone(), local, peer)?;
+        session.run(command).await
+    }
+}
+
+/// One reusable HTTP/1.1 connection. Dropping it aborts the connection task,
+/// closing the TLS socket at the end of the round.
+struct ClientConnection {
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ClientConnection {
+    fn usable(&self) -> bool {
+        !self.sender.is_closed() && self.sender.is_ready()
+    }
+}
+
+impl Drop for ClientConnection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Connection-reuse scope for one synchronization round against one signed
+/// HTTPS peer. The client configuration is shared, but the connection and
+/// credentials are bound to that peer's origin and node identity.
+pub struct SignedHttpsSession {
+    client: SignedHttpsClient,
+    local: Identity,
+    peer: Peer,
+    server_key: [u8; 32],
+    connection: Option<ClientConnection>,
+}
+
+impl SignedHttpsSession {
+    pub fn new(client: SignedHttpsClient, local: Identity, peer: &Peer) -> Result<Self, Error> {
         let PeerKey::SignedHttps(server_key) = &peer.key else {
             return Err(Error::Node(harmion_node::Error::IdentityMismatch));
         };
-        if peer.endpoint != self.origin || peer.node == local.node {
+        if peer.endpoint != client.origin || peer.node == local.node {
             return Err(Error::Node(harmion_node::Error::IdentityMismatch));
         }
-        let server_key = *server_key;
-        timeout(DEADLINE, async move {
-            let request = encode_peer_request(&PeerRequest {
-                cluster: local.cluster,
-                node: local.node,
-                command: command.clone(),
-            })?;
-            let commitment = Commitment::from_request(&request)?;
-            let nonce = random_nonce()?;
-            let common = Common {
-                cluster: local.cluster,
-                sender: local.node,
-                audience: peer.node,
-                origin: self.origin.clone(),
-            };
-            let challenge_request =
-                self.signer
-                    .sign_challenge_request(common.clone(), nonce, commitment.clone())?;
-            let (status, body) = self
-                .post(CHALLENGE_PATH, challenge_request.encode()?)
-                .await?;
-            // A challenge-route error is signed but never a success.
-            if status != StatusCode::OK {
-                let frame = Frame::decode(&body).ok();
-                if let Some(frame) = frame {
-                    https_peer::verify_frame(&frame, &server_key)
-                        .map_err(|_| Error::InvalidResponse)?;
-                    if let Body::ChallengeError { error, .. } = &frame.body
-                        && error.code == ErrorCode::Capacity
-                    {
-                        return Err(Error::Capacity);
-                    }
-                }
-                return Err(Error::InvalidResponse);
-            }
-            let challenge = Frame::decode(&body)?;
-            https_peer::verify_frame(&challenge, &server_key)
-                .map_err(|_| Error::Node(harmion_node::Error::InvalidSignature))?;
-            let expected = Common {
-                cluster: local.cluster,
-                sender: peer.node,
-                audience: local.node,
-                origin: self.origin.clone(),
-            };
-            if challenge.common != expected {
-                return Err(Error::InvalidResponse);
-            }
-            let Body::Challenge {
-                challenge_request_hash,
-                client_nonce,
-                generation,
-                challenge_nonce,
-                ttl_ms,
-                commitment: echoed,
-            } = &challenge.body
-            else {
-                return Err(Error::InvalidResponse);
-            };
-            if *ttl_ms == 0
-                || *challenge_request_hash != challenge_request.hash()?
-                || *client_nonce != nonce
-                || *echoed != commitment
-            {
-                return Err(Error::InvalidResponse);
-            }
-            let context = ExchangeContext {
-                challenge_request_hash: *challenge_request_hash,
-                challenge_hash: challenge.hash()?,
-                client_nonce: nonce,
-                generation: *generation,
-                challenge_nonce: *challenge_nonce,
-            };
-            let class = match &command {
-                PeerCommand::MembershipStatus
-                | PeerCommand::MembershipCursor { .. }
-                | PeerCommand::MembershipPage { .. }
-                | PeerCommand::MembershipAccept(_) => PayloadClass::Evidence,
-                _ => PayloadClass::Data,
-            };
-            let exchange = self
-                .signer
-                .sign_exchange(common, context.clone(), class, request)?;
-            let exchange_hash = exchange.hash()?;
-            let (status, body) = self.post(EXCHANGE_PATH, exchange.encode()?).await?;
-            let frame = Frame::decode(&body).map_err(|_| Error::InvalidResponse)?;
-            https_peer::verify_frame(&frame, &server_key)
-                .map_err(|_| Error::Node(harmion_node::Error::InvalidSignature))?;
-            let Body::Response {
-                context: bound,
-                result,
-            } = &frame.body
-            else {
-                return Err(Error::InvalidResponse);
-            };
-            let expected_status = match result {
-                ResponseResult::Peer(_) => 200,
-                ResponseResult::Error(error) => error.code.http_status(),
-            };
-            if bound.exchange_hash != exchange_hash
-                || bound.challenge_hash != context.challenge_hash
-                || bound.client_nonce != nonce
-                || bound.generation != context.generation
-                || bound.challenge_nonce != context.challenge_nonce
-                || status.as_u16() != expected_status
-            {
-                return Err(Error::InvalidResponse);
-            }
-            match result {
-                ResponseResult::Peer(bytes) => {
-                    let reply = decode_peer_response(bytes)?;
-                    if reply.cluster != local.cluster || reply.node != peer.node {
-                        return Err(Error::InvalidResponse);
-                    }
-                    if let PeerReply::Rejected { update_id, reason } = reply.reply {
-                        return Err(Error::RemoteRejected { update_id, reason });
-                    }
-                    Ok(reply.reply)
-                }
-                ResponseResult::Error(error) => Err(match error.code {
-                    ErrorCode::NotAuthorized => Error::Node(harmion_node::Error::Unauthenticated),
-                    ErrorCode::ChallengeUnavailable | ErrorCode::BindingMismatch => {
-                        Error::InvalidResponse
-                    }
-                    _ => Error::Transport(format!("signed peer error {:?}", error.code)),
-                }),
-            }
+        Ok(Self {
+            client,
+            local,
+            peer: peer.clone(),
+            server_key: *server_key,
+            connection: None,
         })
-        .await
-        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn exchange_command(&mut self, command: PeerCommand) -> Result<PeerReply, Error> {
+        let local = self.local;
+        let peer = &self.peer;
+        let server_key = self.server_key;
+        let origin = self.client.origin.clone();
+        let request = encode_peer_request(&PeerRequest {
+            cluster: local.cluster,
+            node: local.node,
+            command: command.clone(),
+        })?;
+        let commitment = Commitment::from_request(&request)?;
+        let nonce = random_nonce()?;
+        let common = Common {
+            cluster: local.cluster,
+            sender: local.node,
+            audience: peer.node,
+            origin: origin.clone(),
+        };
+        let challenge_request =
+            self.client
+                .signer
+                .sign_challenge_request(common.clone(), nonce, commitment.clone())?;
+        let (status, body) = self
+            .client
+            .post(
+                &mut self.connection,
+                CHALLENGE_PATH,
+                &challenge_request.encode()?,
+                true,
+            )
+            .await?;
+        // A challenge-route error is signed but never a success.
+        if status != StatusCode::OK {
+            let frame = Frame::decode(&body).ok();
+            if let Some(frame) = frame {
+                https_peer::verify_frame(&frame, &server_key)
+                    .map_err(|_| Error::InvalidResponse)?;
+                if let Body::ChallengeError { error, .. } = &frame.body
+                    && error.code == ErrorCode::Capacity
+                {
+                    return Err(Error::Capacity {
+                        retry_after_ms: error.retry_after_ms,
+                    });
+                }
+            }
+            return Err(Error::InvalidResponse);
+        }
+        let challenge = Frame::decode(&body)?;
+        https_peer::verify_frame(&challenge, &server_key)
+            .map_err(|_| Error::Node(harmion_node::Error::InvalidSignature))?;
+        let expected = Common {
+            cluster: local.cluster,
+            sender: peer.node,
+            audience: local.node,
+            origin: origin.clone(),
+        };
+        if challenge.common != expected {
+            return Err(Error::InvalidResponse);
+        }
+        let Body::Challenge {
+            challenge_request_hash,
+            client_nonce,
+            generation,
+            challenge_nonce,
+            ttl_ms,
+            commitment: echoed,
+        } = &challenge.body
+        else {
+            return Err(Error::InvalidResponse);
+        };
+        if *ttl_ms == 0
+            || *challenge_request_hash != challenge_request.hash()?
+            || *client_nonce != nonce
+            || *echoed != commitment
+        {
+            return Err(Error::InvalidResponse);
+        }
+        let context = ExchangeContext {
+            challenge_request_hash: *challenge_request_hash,
+            challenge_hash: challenge.hash()?,
+            client_nonce: nonce,
+            generation: *generation,
+            challenge_nonce: *challenge_nonce,
+        };
+        let class = match &command {
+            PeerCommand::MembershipStatus
+            | PeerCommand::MembershipCursor { .. }
+            | PeerCommand::MembershipPage { .. }
+            | PeerCommand::MembershipAccept(_) => PayloadClass::Evidence,
+            _ => PayloadClass::Data,
+        };
+        let exchange = self
+            .client
+            .signer
+            .sign_exchange(common, context.clone(), class, request)?;
+        let exchange_hash = exchange.hash()?;
+        let (status, body) = self
+            .client
+            .post(
+                &mut self.connection,
+                EXCHANGE_PATH,
+                &exchange.encode()?,
+                false,
+            )
+            .await?;
+        let frame = Frame::decode(&body).map_err(|_| Error::InvalidResponse)?;
+        https_peer::verify_frame(&frame, &server_key)
+            .map_err(|_| Error::Node(harmion_node::Error::InvalidSignature))?;
+        let Body::Response {
+            context: bound,
+            result,
+        } = &frame.body
+        else {
+            return Err(Error::InvalidResponse);
+        };
+        let expected_status = match result {
+            ResponseResult::Peer(_) => 200,
+            ResponseResult::Error(error) => error.code.http_status(),
+        };
+        if bound.exchange_hash != exchange_hash
+            || bound.challenge_hash != context.challenge_hash
+            || bound.client_nonce != nonce
+            || bound.generation != context.generation
+            || bound.challenge_nonce != context.challenge_nonce
+            || status.as_u16() != expected_status
+        {
+            return Err(Error::InvalidResponse);
+        }
+        match result {
+            ResponseResult::Peer(bytes) => {
+                let reply = decode_peer_response(bytes)?;
+                if reply.cluster != local.cluster || reply.node != peer.node {
+                    return Err(Error::InvalidResponse);
+                }
+                if let PeerReply::Rejected { update_id, reason } = reply.reply {
+                    return Err(Error::RemoteRejected { update_id, reason });
+                }
+                Ok(reply.reply)
+            }
+            ResponseResult::Error(error) => Err(match error.code {
+                ErrorCode::NotAuthorized => Error::Node(harmion_node::Error::Unauthenticated),
+                ErrorCode::ChallengeUnavailable | ErrorCode::BindingMismatch => {
+                    Error::InvalidResponse
+                }
+                ErrorCode::Capacity => Error::Capacity {
+                    retry_after_ms: error.retry_after_ms,
+                },
+                _ => Error::Transport(format!("signed peer error {:?}", error.code)),
+            }),
+        }
+    }
+
+    async fn run(&mut self, command: PeerCommand) -> Result<PeerReply, Error> {
+        timeout(DEADLINE, self.exchange_command(command))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+}
+
+impl crate::sync::PeerSession for SignedHttpsSession {
+    fn exchange(
+        &mut self,
+        command: PeerCommand,
+    ) -> impl Future<Output = Result<PeerReply, Error>> + Send {
+        self.run(command)
     }
 }

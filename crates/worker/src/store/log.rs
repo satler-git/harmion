@@ -6,6 +6,7 @@ use harmion_node::Error;
 use harmion_protocol::{
     LogEntry, MAX_PAGE_ENTRIES, MAX_PAGE_RECORD_BYTES, MAX_RECORD_BYTES, Record,
 };
+use std::collections::BTreeMap;
 
 impl WorkerTransaction<'_> {
     pub(super) fn entries(&mut self) -> Result<Vec<LogEntry>, Error> {
@@ -34,10 +35,21 @@ impl WorkerTransaction<'_> {
         {
             return Err(Error::CorruptLog);
         }
+        if !entries.is_empty() {
+            self.content_known.insert(content, true);
+        } else if through.is_none() {
+            // The full history is empty, so a later append creates this Content.
+            self.content_known.insert(content, false);
+        }
         Ok(entries)
     }
     pub(super) fn accepted_high(&mut self) -> Result<u64, Error> {
-        self.high("accept_log")
+        if let Some(high) = self.accepted_high {
+            return Ok(high);
+        }
+        let high = self.high("accept_log")?;
+        self.accepted_high = Some(high);
+        Ok(high)
     }
     pub(super) fn accepted_page(&mut self, after: u64, high: u64) -> Result<Vec<LogEntry>, Error> {
         let mut entries = self.read_records(
@@ -74,6 +86,29 @@ impl WorkerTransaction<'_> {
         )?;
         Ok(entries.pop().map(|entry| entry.record))
     }
+    pub(super) fn accepted_records(
+        &mut self,
+        ids: &[UpdateId],
+    ) -> Result<Vec<Option<Record>>, Error> {
+        // Keep the IN list well below SQLite's bound-parameter limit even if a
+        // caller passes more IDs than one replication page.
+        const CHUNK: usize = 64;
+        let mut found: BTreeMap<UpdateId, Record> = BTreeMap::new();
+        for chunk in ids.chunks(CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT seq,update_id,bytes,digest FROM accept_log WHERE update_id IN ({placeholders})"
+            );
+            let params: Vec<SqlValue> = chunk
+                .iter()
+                .map(|id| SqlValue::Blob(id.0.to_vec()))
+                .collect();
+            for entry in self.read_records(&sql, &params)? {
+                found.insert(entry.record.update().update_id, entry.record);
+            }
+        }
+        Ok(ids.iter().map(|id| found.get(id).cloned()).collect())
+    }
     pub(super) fn accepted_sequence(&mut self, id: UpdateId) -> Result<Option<u64>, Error> {
         let mut rows = self
             .sql
@@ -98,17 +133,15 @@ impl WorkerTransaction<'_> {
         }
     }
     pub(super) fn append(&mut self, record: &Record) -> Result<u64, Error> {
+        // Backfill must observe the log before this append's inserts, so a
+        // missing counter cannot count the same record twice.
         self.ensure_stats()?;
-        let content = record.update().content_id.0.to_vec();
-        let new_content = self
-            .sql
-            .query(
-                "SELECT 1 FROM content_records WHERE content=? LIMIT 1",
-                &[SqlValue::Blob(content.clone())],
-            )
-            .map_err(host_error)?
-            .is_empty();
-        let sequence = self.high("accept_log")? + 1;
+        let content_id = record.update().content_id;
+        let new_content = !self.content_exists(content_id)?;
+        let sequence = self
+            .accepted_high()?
+            .checked_add(1)
+            .ok_or(Error::CorruptLog)?;
         self.sql
             .execute(
                 "INSERT INTO accept_log(seq,update_id,bytes,digest) VALUES(?,?,?,?)",
@@ -123,10 +156,12 @@ impl WorkerTransaction<'_> {
         self.sql
             .execute(
                 "INSERT INTO content_records(content,seq) VALUES(?,?)",
-                &[SqlValue::Blob(content), blob_u64(sequence)],
+                &[SqlValue::Blob(content_id.0.to_vec()), blob_u64(sequence)],
             )
             .map_err(host_error)?;
+        self.content_known.insert(content_id, true);
         self.record_append(new_content, record.bytes().len())?;
+        self.accepted_high = Some(sequence);
         Ok(sequence)
     }
     pub(super) fn put_search_projection(

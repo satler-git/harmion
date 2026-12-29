@@ -140,6 +140,9 @@ impl Transaction for WorkerTransaction<'_> {
     fn accepted_record(&mut self, id: UpdateId) -> Result<Option<Record>, Error> {
         WorkerTransaction::accepted_record(self, id)
     }
+    fn accepted_records(&mut self, ids: &[UpdateId]) -> Result<Vec<Option<Record>>, Error> {
+        WorkerTransaction::accepted_records(self, ids)
+    }
     fn accepted_sequence(&mut self, id: UpdateId) -> Result<Option<u64>, Error> {
         WorkerTransaction::accepted_sequence(self, id)
     }

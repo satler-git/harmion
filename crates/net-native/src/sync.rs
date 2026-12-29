@@ -22,18 +22,28 @@ pub const DEFAULT_SYNC_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_ORIGINAL_FETCHES_PER_ROUND: usize = 256;
 const ORIGINAL_ROUND_BUDGET: Duration = Duration::from_secs(60);
 
-/// Bounds one exchange. Background rounds use a shorter budget than a manual
-/// round so an offline peer cannot hold a scheduled sync for the full 30s.
-pub(crate) async fn exchange_within<T: PeerTransport + ?Sized>(
-    transport: &T,
-    deadline: Duration,
+/// A connection-reuse scope for one synchronization round against one peer.
+/// Implementations keep any connection private to this session, discard it on
+/// an error, and close it on drop.
+pub trait PeerSession: Send {
+    fn exchange(
+        &mut self,
+        command: PeerCommand,
+    ) -> impl Future<Output = Result<PeerReply, Error>> + Send;
+}
+
+struct DirectSession<'a, T: PeerTransport + ?Sized> {
+    transport: &'a T,
     local: Identity,
-    peer: &Peer,
-    command: PeerCommand,
-) -> Result<PeerReply, Error> {
-    match tokio::time::timeout(deadline, transport.exchange(local, peer, command)).await {
-        Ok(reply) => reply,
-        Err(_) => Err(Error::Timeout),
+    peer: Peer,
+}
+
+impl<T: PeerTransport + ?Sized> PeerSession for DirectSession<'_, T> {
+    fn exchange(
+        &mut self,
+        command: PeerCommand,
+    ) -> impl Future<Output = Result<PeerReply, Error>> + Send {
+        self.transport.exchange(self.local, &self.peer, command)
     }
 }
 
@@ -48,6 +58,60 @@ pub trait PeerTransport: Send + Sync {
         peer: &Peer,
         command: PeerCommand,
     ) -> impl Future<Output = Result<PeerReply, Error>> + Send;
+
+    /// Opens a round-scoped session. The default opens one connection per
+    /// exchange for simple test transports; real transports reuse one
+    /// connection across the round and close it when the session drops.
+    fn session(&self, local: Identity, peer: Peer) -> Result<impl PeerSession, Error> {
+        Ok(DirectSession {
+            transport: self,
+            local,
+            peer,
+        })
+    }
+}
+
+/// Bounds one exchange. Background rounds use a shorter budget than a manual
+/// round so an offline peer cannot hold a scheduled sync for the full 30s.
+pub(crate) async fn session_exchange_within(
+    session: &mut (impl PeerSession + ?Sized),
+    deadline: Duration,
+    command: PeerCommand,
+) -> Result<PeerReply, Error> {
+    match tokio::time::timeout(deadline, session.exchange(command)).await {
+        Ok(reply) => reply,
+        Err(_) => Err(Error::Timeout),
+    }
+}
+
+/// Capacity answers are a temporary rate limit, not a lost round. Retry a
+/// bounded number of times, honouring the server's `retry_after_ms` with a
+/// per-wait and total-wait cap, and keep the current cursor intact.
+pub(crate) const MAX_CAPACITY_RETRIES: u32 = 3;
+pub(crate) const MAX_CAPACITY_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_CAPACITY_TOTAL_WAIT: Duration = Duration::from_secs(10);
+
+pub(crate) async fn session_exchange_retrying(
+    session: &mut (impl PeerSession + ?Sized),
+    deadline: Duration,
+    command: &PeerCommand,
+) -> Result<PeerReply, Error> {
+    let mut retries = 0u32;
+    let mut waited = Duration::ZERO;
+    loop {
+        match session_exchange_within(session, deadline, command.clone()).await {
+            Err(Error::Capacity { retry_after_ms }) if retries < MAX_CAPACITY_RETRIES => {
+                let wait = Duration::from_millis(u64::from(retry_after_ms)).min(MAX_CAPACITY_WAIT);
+                if wait >= deadline || waited.saturating_add(wait) > MAX_CAPACITY_TOTAL_WAIT {
+                    return Err(Error::Capacity { retry_after_ms });
+                }
+                waited = waited.saturating_add(wait);
+                retries += 1;
+                tokio::time::sleep(wait).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,10 +123,8 @@ pub struct SyncReport {
 }
 
 async fn check_remote_cursor(
-    transport: &(impl PeerTransport + ?Sized),
+    session: &mut (impl PeerSession + ?Sized),
     deadline: Duration,
-    local: Identity,
-    peer: &Peer,
     epoch: LogEpoch,
     cursor: u64,
     frozen_high: u64,
@@ -72,7 +134,7 @@ async fn check_remote_cursor(
     }
     // Another inbound transfer can finish beyond this round's frozen high.
     // Distinguish that from a sender rolling its log back without changing epoch.
-    match exchange_within(transport, deadline, local, peer, PeerCommand::Status).await? {
+    match session_exchange_retrying(session, deadline, &PeerCommand::Status).await? {
         PeerReply::Status {
             epoch: current_epoch,
             high,
@@ -131,7 +193,7 @@ fn failure_code(error: &Error) -> &'static str {
     use harmion_node::Error as N;
     match error {
         Error::Timeout => "timeout",
-        Error::Capacity => "capacity",
+        Error::Capacity { .. } => "capacity",
         Error::Io(_) | Error::Transport(_) => "transport_error",
         Error::InvalidResponse => "invalid_response",
         Error::RemoteRejected { .. } | Error::Node(N::RecordRejected { .. }) => "record_rejected",
@@ -164,8 +226,11 @@ async fn sync_round<S: Store + Send + 'static>(
             })
         })
         .await?;
+    let mut carried = None;
     if let Some((identity, peer)) = control {
-        crate::membership_sync::exchange(store, transport, identity, &peer, deadline).await?;
+        let mut session = transport.session(identity, peer.clone())?;
+        crate::membership_sync::exchange(store, &mut session, identity, &peer, deadline).await?;
+        carried = Some((identity, peer, session));
     }
     let (local, peer, local_high) = store
         .run(move |s| {
@@ -178,22 +243,26 @@ async fn sync_round<S: Store + Send + 'static>(
             })
         })
         .await?;
+    let mut session = match carried {
+        Some((identity, carried_peer, session)) if identity == local && carried_peer == peer => {
+            session
+        }
+        _ => transport.session(local, peer.clone())?,
+    };
     let PeerReply::Status {
         epoch,
         high: remote_high,
-    } = exchange_within(transport, deadline, local, &peer, PeerCommand::Status).await?
+    } = session_exchange_retrying(&mut session, deadline, &PeerCommand::Status).await?
     else {
         return Err(Error::InvalidResponse);
     };
     let PeerReply::Cursor {
         epoch: echoed,
         through: mut upload,
-    } = exchange_within(
-        transport,
+    } = session_exchange_retrying(
+        &mut session,
         deadline,
-        local,
-        &peer,
-        PeerCommand::Cursor { epoch: local.epoch },
+        &PeerCommand::Cursor { epoch: local.epoch },
     )
     .await?
     else {
@@ -213,16 +282,7 @@ async fn sync_round<S: Store + Send + 'static>(
             })
         })
         .await?;
-    check_remote_cursor(
-        transport,
-        deadline,
-        local,
-        &peer,
-        epoch,
-        download,
-        remote_high,
-    )
-    .await?;
+    check_remote_cursor(&mut session, deadline, epoch, download, remote_high).await?;
     let mut report = SyncReport {
         local_high,
         remote_high,
@@ -240,7 +300,7 @@ async fn sync_round<S: Store + Send + 'static>(
                 .await?;
             let through = page.through;
             let count = page.entries.len() as u64;
-            match exchange_within(transport, deadline, local, &peer, PeerCommand::Accept(page))
+            match session_exchange_retrying(&mut session, deadline, &PeerCommand::Accept(page))
                 .await?
             {
                 PeerReply::Ack {
@@ -268,18 +328,13 @@ async fn sync_round<S: Store + Send + 'static>(
             store
                 .run(move |s| s.transaction(|tx| membership::active_peer(tx, node).map(|_| ())))
                 .await?;
-            let PeerReply::Page(page) = exchange_within(
-                transport,
-                deadline,
-                local,
-                &peer,
-                PeerCommand::Page {
-                    epoch,
-                    after: download,
-                    high: remote_high,
-                },
-            )
-            .await?
+            let command = PeerCommand::Page {
+                epoch,
+                after: download,
+                high: remote_high,
+            };
+            let PeerReply::Page(page) =
+                session_exchange_retrying(&mut session, deadline, &command).await?
             else {
                 return Err(Error::InvalidResponse);
             };
@@ -305,16 +360,8 @@ async fn sync_round<S: Store + Send + 'static>(
                 Err(Error::Node(harmion_node::Error::CursorMismatch { current }))
                     if current > download =>
                 {
-                    check_remote_cursor(
-                        transport,
-                        deadline,
-                        local,
-                        &peer,
-                        epoch,
-                        current,
-                        remote_high,
-                    )
-                    .await?;
+                    check_remote_cursor(&mut session, deadline, epoch, current, remote_high)
+                        .await?;
                     download = current;
                 }
                 Err(error) => return Err(error),
@@ -336,7 +383,8 @@ async fn sync_round<S: Store + Send + 'static>(
             break;
         }
         let PeerReply::OriginalList(items) =
-            original_exchange(transport, local, &peer, PeerCommand::OriginalList { after }).await?
+            session_exchange_retrying(&mut session, deadline, &PeerCommand::OriginalList { after })
+                .await?
         else {
             return Err(Error::InvalidResponse);
         };
@@ -352,7 +400,16 @@ async fn sync_round<S: Store + Send + 'static>(
                 .run(move |s| s.transaction(|tx| tx.has_original(&hash)))
                 .await?
             {
-                fetch_original(store, transport, node, hash, size as usize).await?;
+                fetch_original_with_session(
+                    store,
+                    &mut session,
+                    &peer,
+                    node,
+                    hash,
+                    size as usize,
+                    deadline,
+                )
+                .await?;
                 fetched += 1;
                 if fetched >= MAX_ORIGINAL_FETCHES_PER_ROUND {
                     break;
@@ -382,11 +439,10 @@ async fn sync_round<S: Store + Send + 'static>(
         if offered.is_empty() {
             break;
         }
-        let PeerReply::OriginalNeeded(needed) = original_exchange(
-            transport,
-            local,
-            &peer,
-            PeerCommand::OriginalOffer(offered.iter().map(|(hash, _)| *hash).collect()),
+        let PeerReply::OriginalNeeded(needed) = session_exchange_retrying(
+            &mut session,
+            deadline,
+            &PeerCommand::OriginalOffer(offered.iter().map(|(hash, _)| *hash).collect()),
         )
         .await?
         else {
@@ -407,11 +463,10 @@ async fn sync_round<S: Store + Send + 'static>(
                         })
                     })
                     .await?;
-                if original_exchange(
-                    transport,
-                    local,
-                    &peer,
-                    PeerCommand::OriginalPut {
+                if session_exchange_retrying(
+                    &mut session,
+                    deadline,
+                    &PeerCommand::OriginalPut {
                         hash,
                         size,
                         part,
@@ -471,13 +526,36 @@ pub async fn fetch_original<S: Store + Send + 'static>(
     hash: [u8; 32],
     size: usize,
 ) -> Result<bool, Error> {
+    let (local, peer) = store
+        .run(move |s| s.transaction(|tx| Ok((tx.identity(), membership::active_peer(tx, node)?))))
+        .await?;
+    let mut session = transport.session(local, peer.clone())?;
+    fetch_original_with_session(
+        store,
+        &mut session,
+        &peer,
+        node,
+        hash,
+        size,
+        DEFAULT_SYNC_DEADLINE,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_original_with_session<S: Store + Send + 'static>(
+    store: &SharedStore<S>,
+    session: &mut (impl PeerSession + ?Sized),
+    peer: &Peer,
+    node: NodeId,
+    hash: [u8; 32],
+    size: usize,
+    deadline: Duration,
+) -> Result<bool, Error> {
     use harmion_node::attachments;
     if size > attachments::MAX_ORIGINAL_BYTES {
         return Err(Error::InvalidResponse);
     }
-    let (local, peer) = store
-        .run(move |s| s.transaction(|tx| Ok((tx.identity(), membership::active_peer(tx, node)?))))
-        .await?;
     let stream = harmion_node::storage::OriginalStream {
         peer: node,
         pulling: true,
@@ -487,11 +565,10 @@ pub async fn fetch_original<S: Store + Send + 'static>(
         .await?;
     let count = size.div_ceil(ORIGINAL_CHUNK_BYTES).max(1) as u32;
     for part in (if next < count { next } else { 0 })..count {
-        let reply = original_exchange(
-            transport,
-            local,
-            &peer,
-            PeerCommand::OriginalChunk { hash, part },
+        let reply = session_exchange_retrying(
+            session,
+            deadline,
+            &PeerCommand::OriginalChunk { hash, part },
         )
         .await?;
         let chunk = match reply {
@@ -515,23 +592,4 @@ pub async fn fetch_original<S: Store + Send + 'static>(
         }
     }
     Ok(true)
-}
-
-/// The signed transport's challenge limiter refills between attempts. Keep the
-/// current inventory page and chunk in hand during a short capacity backoff.
-async fn original_exchange(
-    transport: &(impl PeerTransport + ?Sized),
-    local: Identity,
-    peer: &Peer,
-    command: PeerCommand,
-) -> Result<PeerReply, Error> {
-    for attempt in 0..=3 {
-        match transport.exchange(local, peer, command.clone()).await {
-            Err(Error::Capacity) if attempt < 3 => {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await
-            }
-            result => return result,
-        }
-    }
-    unreachable!()
 }

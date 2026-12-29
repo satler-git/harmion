@@ -185,6 +185,15 @@ pub trait Transaction: crate::oauth::Storage {
     /// Ordered prefix of (after, high] within the replication count and byte budgets.
     fn accepted_page(&mut self, after: u64, high: u64) -> Result<Vec<LogEntry>, Error>;
     fn accepted_record(&mut self, id: UpdateId) -> Result<Option<Record>, Error>;
+    /// Prefetches accepted records for `ids`, returning one result per input in
+    /// the same order. The default queries each ID; adapters may batch them.
+    fn accepted_records(&mut self, ids: &[UpdateId]) -> Result<Vec<Option<Record>>, Error> {
+        let mut records = Vec::with_capacity(ids.len());
+        for id in ids {
+            records.push(self.accepted_record(*id)?);
+        }
+        Ok(records)
+    }
     fn accepted_sequence(&mut self, id: UpdateId) -> Result<Option<u64>, Error>;
     /// Count records, not sequence distance: local acceptance logs may have holes.
     fn accepted_count_after(&mut self, after: u64) -> Result<u64, Error>;
@@ -482,11 +491,24 @@ fn graph_from_entries(cluster: ClusterId, entries: Vec<LogEntry>) -> Result<Grap
 /// and any associated cursor/request result writes in one Store::transaction.
 /// App authentication/authorization must be added by application use cases.
 pub fn accept_records(tx: &mut dyn Transaction, records: &[Record]) -> Result<usize, Error> {
+    let ids: Vec<UpdateId> = records
+        .iter()
+        .map(|record| record.update().update_id)
+        .collect();
+    // Prefetch the duplicates in one call, then track records seen in this page:
+    // an identical repeat is skipped and a different record with the same ID is
+    // still an IdMismatch even before the earlier append is queried back.
+    let mut known: BTreeMap<UpdateId, Record> = BTreeMap::new();
+    for (id, existing) in ids.iter().copied().zip(tx.accepted_records(&ids)?) {
+        if let Some(existing) = existing {
+            known.entry(id).or_insert(existing);
+        }
+    }
     let mut graphs = BTreeMap::new();
     let mut inserted = 0;
     for record in records {
         let update = record.update();
-        if let Some(existing) = tx.accepted_record(update.update_id)? {
+        if let Some(existing) = known.get(&update.update_id) {
             if existing.bytes() != record.bytes() {
                 return Err(Error::RecordRejected {
                     update_id: update.update_id,
@@ -515,6 +537,7 @@ pub fn accept_records(tx: &mut dyn Transaction, records: &[Record]) -> Result<us
             });
         }
         tx.append(record)?;
+        known.insert(update.update_id, record.clone());
         inserted += 1;
     }
     for (content, graph) in graphs {

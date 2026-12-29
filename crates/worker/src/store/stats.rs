@@ -1,6 +1,6 @@
-use super::codec::{host_error, nonnegative};
-use super::transaction::WorkerTransaction;
-use crate::sql::SqlTransaction;
+use super::codec::{host_error, nonnegative, position, text};
+use super::transaction::{StatsCache, WorkerTransaction};
+use crate::sql::{SqlTransaction, SqlValue};
 use harmion_node::{Error, storage::ReplicaStats};
 
 /// Incremental aggregates kept in `meta`, so `/overview` does not rescan the
@@ -32,19 +32,52 @@ fn compute_counts(sql: &mut dyn SqlTransaction) -> Result<(u64, u64, u64), Error
 }
 
 impl WorkerTransaction<'_> {
-    /// Backfills the counters once for a store created by an older build. On
-    /// the normal path this is three indexed meta reads and no table scan.
+    /// Loads all three counters with one indexed meta read. A store created by
+    /// an older build is backfilled once; the flush happens at transaction
+    /// finish together with any appends made in this transaction.
     pub(super) fn ensure_stats(&mut self) -> Result<(), Error> {
-        if self.get_u64(STATS_CONTENTS)?.is_some()
-            && self.get_u64(STATS_ACCEPTED)?.is_some()
-            && self.get_u64(STATS_BYTES)?.is_some()
-        {
+        if self.stats.is_some() {
+            return Ok(());
+        }
+        let rows = self
+            .sql
+            .query(
+                "SELECT key,value FROM meta WHERE key IN (?,?,?)",
+                &[
+                    SqlValue::Text(STATS_CONTENTS.into()),
+                    SqlValue::Text(STATS_ACCEPTED.into()),
+                    SqlValue::Text(STATS_BYTES.into()),
+                ],
+            )
+            .map_err(host_error)?;
+        let mut contents = None;
+        let mut accepted = None;
+        let mut bytes = None;
+        for row in rows {
+            let key = text(&row, 0)?;
+            let value = position(&row, 1)?;
+            match key.as_str() {
+                STATS_CONTENTS => contents = Some(value),
+                STATS_ACCEPTED => accepted = Some(value),
+                STATS_BYTES => bytes = Some(value),
+                _ => {}
+            }
+        }
+        if let (Some(contents), Some(accepted), Some(bytes)) = (contents, accepted, bytes) {
+            self.stats = Some(StatsCache {
+                contents,
+                accepted,
+                bytes,
+            });
             return Ok(());
         }
         let (contents, accepted, bytes) = compute_counts(self.sql)?;
-        self.put_u64(STATS_CONTENTS, contents)?;
-        self.put_u64(STATS_ACCEPTED, accepted)?;
-        self.put_u64(STATS_BYTES, bytes)?;
+        self.stats = Some(StatsCache {
+            contents,
+            accepted,
+            bytes,
+        });
+        self.stats_dirty = true;
         Ok(())
     }
 
@@ -53,22 +86,51 @@ impl WorkerTransaction<'_> {
         new_content: bool,
         record_bytes: usize,
     ) -> Result<(), Error> {
-        let contents = self.get_u64(STATS_CONTENTS)?.ok_or(Error::CorruptLog)?
-            + if new_content { 1 } else { 0 };
-        let accepted = self.get_u64(STATS_ACCEPTED)?.ok_or(Error::CorruptLog)? + 1;
-        let bytes = self.get_u64(STATS_BYTES)?.ok_or(Error::CorruptLog)? + record_bytes as u64;
-        self.put_u64(STATS_CONTENTS, contents)?;
-        self.put_u64(STATS_ACCEPTED, accepted)?;
-        self.put_u64(STATS_BYTES, bytes)?;
+        self.ensure_stats()?;
+        let stats = self.stats.as_mut().ok_or(Error::CorruptLog)?;
+        if new_content {
+            stats.contents = stats.contents.checked_add(1).ok_or(Error::CorruptLog)?;
+        }
+        stats.accepted = stats.accepted.checked_add(1).ok_or(Error::CorruptLog)?;
+        stats.bytes = stats
+            .bytes
+            .checked_add(record_bytes as u64)
+            .ok_or(Error::CorruptLog)?;
+        self.stats_dirty = true;
+        Ok(())
+    }
+
+    /// Flushes all three counters with one multi-row UPSERT. Called before the
+    /// host commits an otherwise successful transaction.
+    pub(super) fn finish(&mut self) -> Result<(), Error> {
+        if !self.stats_dirty {
+            return Ok(());
+        }
+        let stats = self.stats.ok_or(Error::CorruptLog)?;
+        self.sql
+            .execute(
+                "INSERT INTO meta(key,value) VALUES(?,?),(?,?),(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                &[
+                    SqlValue::Text(STATS_CONTENTS.into()),
+                    SqlValue::Blob(stats.contents.to_be_bytes().to_vec()),
+                    SqlValue::Text(STATS_ACCEPTED.into()),
+                    SqlValue::Blob(stats.accepted.to_be_bytes().to_vec()),
+                    SqlValue::Text(STATS_BYTES.into()),
+                    SqlValue::Blob(stats.bytes.to_be_bytes().to_vec()),
+                ],
+            )
+            .map_err(host_error)?;
+        self.stats_dirty = false;
         Ok(())
     }
 
     pub(super) fn replica_stats(&mut self) -> Result<Option<ReplicaStats>, Error> {
         self.ensure_stats()?;
+        let stats = *self.stats.as_ref().ok_or(Error::CorruptLog)?;
         Ok(Some(ReplicaStats {
-            contents: self.get_u64(STATS_CONTENTS)?.ok_or(Error::CorruptLog)?,
-            accepted_updates: self.get_u64(STATS_ACCEPTED)?.ok_or(Error::CorruptLog)?,
-            record_bytes: self.get_u64(STATS_BYTES)?.ok_or(Error::CorruptLog)?,
+            contents: stats.contents,
+            accepted_updates: stats.accepted,
+            record_bytes: stats.bytes,
             membership_high: self.high("membership_log")?,
         }))
     }

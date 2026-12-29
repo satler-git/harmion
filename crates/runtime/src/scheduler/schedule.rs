@@ -25,6 +25,23 @@ pub(super) const MAX_BACKOFF_MICROS: i64 = 60 * 60 * 1_000_000;
 /// from silently becoming 60 minutes.
 const AUTO_DUE_GRACE_MICROS: i64 = 5 * 60 * 1_000_000;
 
+/// Maximum concurrent outgoing rounds, matching the scheduler's slot count.
+pub(crate) const MAX_ROUNDS: usize = 4;
+
+/// A capacity (429) failure is a temporary rate-limit answer, not an offline
+/// peer. After bounded in-round retries are exhausted, retry sooner than the
+/// full reachability backoff.
+const CAPACITY_COOLDOWN_MICROS: i64 = 60 * 1_000_000;
+
+fn failure_cooldown(code: &str, interval_micros: i64) -> i64 {
+    let reachability = interval_micros.saturating_mul(2).min(MAX_BACKOFF_MICROS);
+    if code == "capacity" {
+        reachability.min(CAPACITY_COOLDOWN_MICROS)
+    } else {
+        reachability
+    }
+}
+
 /// The latest attempt's failure code, retained so status can tell ordinary
 /// reachability failures from failures that need attention.
 pub(super) struct Retry {
@@ -45,9 +62,10 @@ pub(crate) fn retry_due_micros(
     interval_micros: i64,
     now_micros: i64,
 ) -> Option<i64> {
-    let cooldown = interval_micros.saturating_mul(2).min(MAX_BACKOFF_MICROS);
     let due = if let Some(failure) = failure.filter(|failure| is_reachability(&failure.code)) {
-        failure.attempted_at.saturating_add(cooldown)
+        failure
+            .attempted_at
+            .saturating_add(failure_cooldown(&failure.code, interval_micros))
     } else {
         observation?.succeeded_at.saturating_add(interval_micros)
     };
@@ -73,7 +91,7 @@ pub(crate) fn restore_due_micros(
     now_micros: i64,
 ) -> Option<i64> {
     let failure = failure.filter(|failure| is_reachability(&failure.code))?;
-    let cooldown = interval_micros.saturating_mul(2).min(MAX_BACKOFF_MICROS);
+    let cooldown = failure_cooldown(&failure.code, interval_micros);
     // A clock that moved backwards can leave a timestamp in the future. Never
     // skip a peer for longer than the backoff cap, and never build an `Instant`
     // far enough ahead to overflow.
@@ -180,7 +198,6 @@ impl SyncSchedule {
         saved: bool,
         now: Instant,
     ) -> Vec<NodeId> {
-        const MAX_ROUNDS: usize = 4;
         self.retries.retain(|node, _| peers.contains(node));
         self.pending_saves.retain(|node| peers.contains(node));
         self.pending_recovery.retain(|node| peers.contains(node));

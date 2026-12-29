@@ -28,8 +28,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     Transport(String),
     /// The peer's signed-HTTPS replica is at its provisional challenge/rate
-    /// capacity; retrying after a delay is appropriate.
-    Capacity,
+    /// capacity; retrying after `retry_after_ms` is appropriate.
+    Capacity {
+        retry_after_ms: u32,
+    },
     /// The local `connect-start` rate budget is exhausted; retrying after a
     /// delay is appropriate.
     ConnectionCapacity,
@@ -103,16 +105,23 @@ impl sync::PeerTransport for NativeTransport {
         peer: &harmion_node::membership::Peer,
         command: harmion_protocol::PeerCommand,
     ) -> Result<harmion_protocol::PeerReply, Error> {
+        let mut session = self.session(local, peer.clone())?;
+        sync::PeerSession::exchange(&mut session, command).await
+    }
+    fn session(
+        &self,
+        local: harmion_node::storage::Identity,
+        peer: harmion_node::membership::Peer,
+    ) -> Result<impl sync::PeerSession, Error> {
         match peer.key {
-            harmion_node::membership::PeerKey::TlsCertificate(_) => {
-                peer::exchange(&self.tls, local, peer, command).await
-            }
+            harmion_node::membership::PeerKey::TlsCertificate(_) => Ok(NativeSession::Tls(
+                peer::TlsSession::new(&self.tls, local, &peer)?,
+            )),
             harmion_node::membership::PeerKey::Iroh(_) => {
-                self.iroh
-                    .as_ref()
-                    .ok_or(Error::InvalidResponse)?
-                    .exchange(local, peer, command)
-                    .await
+                let iroh = self.iroh.as_ref().ok_or(Error::InvalidResponse)?;
+                Ok(NativeSession::Iroh(iroh_peer::IrohSession::new(
+                    iroh, local, &peer,
+                )?))
             }
             harmion_node::membership::PeerKey::SignedHttps(_) => {
                 let signer = self
@@ -124,8 +133,31 @@ impl sync::PeerTransport for NativeTransport {
                     signer,
                     &self.signed_https_roots,
                 )?;
-                client.exchange(local, peer, command).await
+                Ok(NativeSession::SignedHttps(
+                    peer_v2::SignedHttpsSession::new(client, local, &peer)?,
+                ))
             }
+        }
+    }
+}
+
+/// Per-round transport selected for one peer. Every variant owns only its own
+/// connection scope and closes it when the round ends.
+pub enum NativeSession {
+    Tls(peer::TlsSession),
+    Iroh(iroh_peer::IrohSession),
+    SignedHttps(peer_v2::SignedHttpsSession),
+}
+
+impl sync::PeerSession for NativeSession {
+    async fn exchange(
+        &mut self,
+        command: harmion_protocol::PeerCommand,
+    ) -> Result<harmion_protocol::PeerReply, Error> {
+        match self {
+            Self::Tls(session) => sync::PeerSession::exchange(session, command).await,
+            Self::Iroh(session) => sync::PeerSession::exchange(session, command).await,
+            Self::SignedHttps(session) => sync::PeerSession::exchange(session, command).await,
         }
     }
 }

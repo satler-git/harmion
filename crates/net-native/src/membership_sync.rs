@@ -1,7 +1,7 @@
 //! Exchange signed control records before attempting data synchronization.
 use crate::{
     Error, SharedStore,
-    sync::{PeerTransport, exchange_within},
+    sync::{PeerSession, session_exchange_retrying},
 };
 use harmion_node::{
     membership::Peer,
@@ -12,7 +12,7 @@ use harmion_protocol::{PeerCommand, PeerReply};
 
 pub async fn exchange<S: Store + Send + 'static>(
     store: &SharedStore<S>,
-    transport: &(impl PeerTransport + ?Sized),
+    session: &mut (impl PeerSession + ?Sized),
     local: Identity,
     peer: &Peer,
     deadline: std::time::Duration,
@@ -21,26 +21,17 @@ pub async fn exchange<S: Store + Send + 'static>(
     let PeerReply::Status {
         epoch,
         high: remote_high,
-    } = exchange_within(
-        transport,
-        deadline,
-        local,
-        peer,
-        PeerCommand::MembershipStatus,
-    )
-    .await?
+    } = session_exchange_retrying(session, deadline, &PeerCommand::MembershipStatus).await?
     else {
         return Err(Error::InvalidResponse);
     };
     let PeerReply::Cursor {
         epoch: echoed,
         through: mut upload,
-    } = exchange_within(
-        transport,
+    } = session_exchange_retrying(
+        session,
         deadline,
-        local,
-        peer,
-        PeerCommand::MembershipCursor { epoch: local.epoch },
+        &PeerCommand::MembershipCursor { epoch: local.epoch },
     )
     .await?
     else {
@@ -54,15 +45,7 @@ pub async fn exchange<S: Store + Send + 'static>(
         .run(move |s| s.transaction(|tx| tx.membership_cursor(node, epoch)))
         .await?;
     if download > remote_high {
-        match exchange_within(
-            transport,
-            deadline,
-            local,
-            peer,
-            PeerCommand::MembershipStatus,
-        )
-        .await?
-        {
+        match session_exchange_retrying(session, deadline, &PeerCommand::MembershipStatus).await? {
             PeerReply::Status {
                 epoch: current,
                 high,
@@ -78,14 +61,8 @@ pub async fn exchange<S: Store + Send + 'static>(
                 })
                 .await?;
             let through = page.through;
-            match exchange_within(
-                transport,
-                deadline,
-                local,
-                peer,
-                PeerCommand::MembershipAccept(page),
-            )
-            .await?
+            match session_exchange_retrying(session, deadline, &PeerCommand::MembershipAccept(page))
+                .await?
             {
                 PeerReply::Ack {
                     epoch,
@@ -103,18 +80,13 @@ pub async fn exchange<S: Store + Send + 'static>(
             }
         }
         if download < remote_high {
-            let PeerReply::MembershipPage(page) = exchange_within(
-                transport,
-                deadline,
-                local,
-                peer,
-                PeerCommand::MembershipPage {
-                    epoch,
-                    after: download,
-                    high: remote_high,
-                },
-            )
-            .await?
+            let command = PeerCommand::MembershipPage {
+                epoch,
+                after: download,
+                high: remote_high,
+            };
+            let PeerReply::MembershipPage(page) =
+                session_exchange_retrying(session, deadline, &command).await?
             else {
                 return Err(Error::InvalidResponse);
             };
@@ -143,12 +115,10 @@ pub async fn exchange<S: Store + Send + 'static>(
                 Err(Error::Node(harmion_node::Error::CursorMismatch { current }))
                     if current > download =>
                 {
-                    match exchange_within(
-                        transport,
+                    match session_exchange_retrying(
+                        session,
                         deadline,
-                        local,
-                        peer,
-                        PeerCommand::MembershipStatus,
+                        &PeerCommand::MembershipStatus,
                     )
                     .await?
                     {

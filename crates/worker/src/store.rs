@@ -29,6 +29,39 @@ use transaction::WorkerTransaction;
 
 const UNSUPPORTED: &str = "not supported by the peer-only Worker store";
 
+/// Remembers one durable store whose schema was successfully probed or
+/// initialized for an exact identity. A cached open for the same identity skips
+/// the read-only probe and all DDL; an identity change, a cache miss, an open
+/// error, or an explicit invalidation forces a fresh probe (and fails closed on
+/// `IdentityMismatch`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreCache {
+    ready: bool,
+    identity: Option<Identity>,
+}
+
+impl StoreCache {
+    pub const fn new() -> Self {
+        Self {
+            ready: false,
+            identity: None,
+        }
+    }
+
+    /// Forget the cached state so the next open probes the durable schema again.
+    pub fn invalidate(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn is_ready(&self, identity: Identity) -> bool {
+        self.ready && self.identity == Some(identity)
+    }
+
+    pub fn cached_identity(&self) -> Option<Identity> {
+        if self.ready { self.identity } else { None }
+    }
+}
+
 pub struct WorkerStore<H: SqlHost> {
     host: H,
     identity: Identity,
@@ -46,6 +79,27 @@ impl<H: SqlHost> WorkerStore<H> {
             schema::State::Outdated => initialize(&mut host, identity)?,
         }
         Ok(Self { host, identity })
+    }
+
+    /// Opens the store through a caller-owned cache. A hit for the same identity
+    /// skips the schema probe and DDL; a miss, identity change, or any error
+    /// clears the cache and re-verifies through [`WorkerStore::open`].
+    pub fn open_cached(host: H, identity: Identity, cache: &mut StoreCache) -> Result<Self, Error> {
+        if cache.is_ready(identity) {
+            return Ok(Self { host, identity });
+        }
+        cache.invalidate();
+        match Self::open(host, identity) {
+            Ok(store) => {
+                cache.identity = Some(identity);
+                cache.ready = true;
+                Ok(store)
+            }
+            Err(error) => {
+                cache.invalidate();
+                Err(error)
+            }
+        }
     }
 
     /// Physical durability gate. The host must call it after a committed
@@ -115,14 +169,19 @@ impl<H: SqlHost> Store for WorkerStore<H> {
         let identity = self.identity;
         let mut failure = None;
         let outcome = self.host.transaction(|sql| {
-            let mut transaction = WorkerTransaction { sql, identity };
-            match f(&mut transaction) {
-                Ok(value) => Ok(Some(value)),
+            let mut transaction = WorkerTransaction::new(sql, identity);
+            let value = match f(&mut transaction) {
+                Ok(value) => value,
                 Err(error) => {
                     failure = Some(error);
-                    Err(host_error_msg("node transaction failed"))
+                    return Err(host_error_msg("node transaction failed"));
                 }
+            };
+            if let Err(error) = transaction.finish() {
+                failure = Some(error);
+                return Err(host_error_msg("node transaction failed"));
             }
+            Ok(Some(value))
         });
         match outcome {
             Ok(Some(value)) => Ok(value),

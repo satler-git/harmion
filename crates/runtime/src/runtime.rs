@@ -532,54 +532,100 @@ impl NodeRuntime {
                 })
             })
             .await?;
-        self.control.request(trigger);
+        if !manual {
+            self.control.request(trigger);
+        }
         let deadline = if manual {
             scheduler::MANUAL_SYNC_DEADLINE
         } else {
             scheduler::AUTO_SYNC_DEADLINE
         };
-        let mut summary = SyncReportSummary::default();
-        for node in peers {
-            // A manual round is the owner-confirmed path that ignores the host
-            // policy (docs/apps/node/design.md). Background rounds re-check the
-            // gate for every peer so a policy change stops the sweep (SR-2).
-            if !manual && let Err(reason) = self.gate.permit() {
-                return Err(Error::SyncBlocked(reason.code));
+        // A manual round syncs every peer concurrently so one offline peer
+        // cannot delay the others for its full timeout. The scheduler already
+        // bounds background work to the same number of slots. Per-peer
+        // serialization remains in `sync_once_within`'s round lock.
+        let mut outcomes: Vec<Option<PeerSyncOutcome>> = peers.iter().map(|_| None).collect();
+        let mut pending = peers.into_iter().enumerate();
+        let mut tasks: JoinSet<(
+            usize,
+            NodeId,
+            std::result::Result<sync::SyncReport, harmion_net_native::Error>,
+        )> = JoinSet::new();
+        let mut uploaded = 0u64;
+        let mut downloaded = 0u64;
+        loop {
+            while tasks.len() < scheduler::MAX_ROUNDS {
+                let Some((index, node)) = pending.next() else {
+                    break;
+                };
+                // A manual round is the owner-confirmed path that ignores the
+                // host policy (docs/apps/node/design.md). Background rounds
+                // re-check the gate for every peer so a policy change stops
+                // the sweep (SR-2).
+                if !manual && let Err(reason) = self.gate.permit() {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    return Err(Error::SyncBlocked(reason.code));
+                }
+                let store = self.store.clone();
+                let transport = self.transport.clone();
+                tasks.spawn(async move {
+                    let result = std::panic::AssertUnwindSafe(sync::sync_once_within(
+                        &store,
+                        transport.as_ref(),
+                        node,
+                        deadline,
+                    ))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(harmion_net_native::Error::Transport(
+                            "sync task panicked".into(),
+                        ))
+                    });
+                    (index, node, result)
+                });
             }
-            let result =
-                sync::sync_once_within(&self.store, self.transport.as_ref(), node, deadline).await;
-            match result {
+            let Some(joined) = tasks.join_next().await else {
+                break;
+            };
+            let (index, node, result) =
+                joined.map_err(|error| Error::Start(format!("sync task failed: {error}")))?;
+            let outcome = match result {
                 Ok(report) => {
-                    summary.uploaded = summary.uploaded.saturating_add(report.uploaded);
-                    summary.downloaded = summary.downloaded.saturating_add(report.downloaded);
-                    summary.peers.push(PeerSyncOutcome {
+                    uploaded = uploaded.saturating_add(report.uploaded);
+                    downloaded = downloaded.saturating_add(report.downloaded);
+                    PeerSyncOutcome {
                         node: hex(&node.0),
                         uploaded: Some(report.uploaded),
                         downloaded: Some(report.downloaded),
                         error: None,
-                    });
+                    }
                 }
                 Err(harmion_net_native::Error::Node(
                     harmion_node::Error::PeerRetired | harmion_node::Error::MembershipConflict,
-                )) => {
-                    summary.peers.push(PeerSyncOutcome {
-                        node: hex(&node.0),
-                        uploaded: None,
-                        downloaded: None,
-                        error: Some("membership".into()),
-                    });
-                }
-                Err(error) => {
-                    summary.peers.push(PeerSyncOutcome {
-                        node: hex(&node.0),
-                        uploaded: None,
-                        downloaded: None,
-                        error: Some(scheduler::failure_code(&error).to_owned()),
-                    });
-                }
+                )) => PeerSyncOutcome {
+                    node: hex(&node.0),
+                    uploaded: None,
+                    downloaded: None,
+                    error: Some("membership".into()),
+                },
+                Err(error) => PeerSyncOutcome {
+                    node: hex(&node.0),
+                    uploaded: None,
+                    downloaded: None,
+                    error: Some(scheduler::failure_code(&error).to_owned()),
+                },
+            };
+            if let Some(slot) = outcomes.get_mut(index) {
+                *slot = Some(outcome);
             }
         }
-        Ok(summary)
+        Ok(SyncReportSummary {
+            peers: outcomes.into_iter().flatten().collect(),
+            uploaded,
+            downloaded,
+        })
     }
     /// Full status for the management UI. Reads membership and peers synchronously
     /// through the store mutex; no network I/O.
