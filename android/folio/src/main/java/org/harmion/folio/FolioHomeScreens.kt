@@ -157,20 +157,7 @@ internal fun AllPagesScreen(
     var sort by rememberSaveable { mutableStateOf(AllPagesSort.Updated) }
     val pages =
         remember(state.pages, state.index, sort) {
-            val visible = state.pages.filter { it.isNormalPage }
-            when (sort) {
-                AllPagesSort.Updated -> visible
-                AllPagesSort.Links ->
-                    visible.sortedWith(
-                        compareByDescending<Page> {
-                            state.index.linksOf(it.id).size + state.index.backlinks(it.id).size
-                        }.thenByDescending { it.updatedAt }.thenBy { it.id },
-                    )
-                AllPagesSort.Orphans ->
-                    visible
-                        .filter { state.index.backlinks(it.id).isEmpty() }
-                        .sortedWith(compareBy<Page> { it.updatedAt }.thenBy { it.id })
-            }
+            orderedPages(state.pages, sort, state.index)
         }
     Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
             Row(
@@ -408,4 +395,30 @@ internal enum class AllPagesSort(@StringRes val label: Int) {
     Updated(R.string.action_sort_updated),
     Links(R.string.action_sort_links),
     Orphans(R.string.action_sort_orphans),
+}
+
+/**
+ * Orders the normal pages for the All Pages screen. Link and orphan sorting
+ * read only the counts precomputed with the index; no UniFFI call runs during
+ * composition or inside a comparator (H-5).
+ */
+internal fun orderedPages(
+    pages: List<Page>,
+    sort: AllPagesSort,
+    index: LinkIndex,
+): List<Page> {
+    val visible = pages.filter { it.isNormalPage }
+    return when (sort) {
+        AllPagesSort.Updated -> visible
+        AllPagesSort.Links ->
+            visible.sortedWith(
+                compareByDescending<Page> { index.linkTotal(it.id) }
+                    .thenByDescending { it.updatedAt }
+                    .thenBy { it.id },
+            )
+        AllPagesSort.Orphans ->
+            visible
+                .filter { index.backlinkCount(it.id) == 0 }
+                .sortedWith(compareBy<Page> { it.updatedAt }.thenBy { it.id })
+    }
 }

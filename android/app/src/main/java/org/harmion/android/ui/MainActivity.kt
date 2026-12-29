@@ -45,6 +45,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.journeyapps.barcodescanner.ScanContract
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.harmion.android.HarmionApplication
@@ -53,6 +54,7 @@ import org.harmion.android.core.PolicyEvaluator
 import org.harmion.android.core.RuntimeSettings
 import org.harmion.android.core.RuntimeSnapshot
 import org.harmion.android.core.runCatchingCancellable
+import org.harmion.android.core.widgetDisplayState
 import androidx.glance.appwidget.updateAll
 import org.harmion.android.widget.HarmionWidget
 import org.harmion.android.ui.theme.HarmionTheme
@@ -230,17 +232,18 @@ private fun MainScaffold(
     LaunchedEffect(syncCount) {
         if (syncCount > 0) runCatchingCancellable { controller.syncNow(force = true) }
     }
-    LaunchedEffect(snapshot) {
-        val running = snapshot?.running == true
-        val status =
-            when {
-                !running -> "停止中"
-                snapshot.syncBlockedCode != null -> "同期待機"
-                !snapshot.inflight.isNullOrEmpty() -> "同期中"
-                else -> "稼働中"
-            }
-        RuntimeSettings.writeWidgetState(context, status, snapshot?.peers ?: 0)
-        runCatchingCancellable { HarmionWidget().updateAll(context) }
+    val widgetState = snapshot.widgetDisplayState()
+    // Key the effect on only what the widget shows. LaunchedEffect cancels the
+    // previous update job, so a stream of snapshots cannot stack launches.
+    LaunchedEffect(widgetState) {
+        RuntimeSettings.writeWidgetState(context, widgetState.status, widgetState.peers)
+        try {
+            HarmionWidget().updateAll(context)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            // A widget refresh failure must not break the screen.
+        }
     }
 
     if (conflicts.route != null) {

@@ -9,6 +9,8 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 
 /** Tokens plus the node they belong to. */
@@ -31,6 +33,39 @@ internal data class PendingApproval(
     val createdAtMillis: Long,
 )
 
+/** Small persistence seam so the token cache can be tested without Android. */
+internal interface TokenStorage {
+    fun get(key: String): String?
+
+    /** Writes synchronously; returns whether the write completed successfully. */
+    fun put(key: String, value: String): Boolean
+
+    fun remove(key: String): Boolean
+}
+
+/**
+ * App-private SharedPreferences storage. Every write commits synchronously on an
+ * IO thread: a refresh-token rotation must survive a process kill immediately
+ * instead of living only in an in-memory `apply()` queue.
+ */
+private class SharedPreferencesTokenStorage(context: Context) : TokenStorage {
+    private val application = context.applicationContext ?: context
+    private val preferences =
+        application.getSharedPreferences("org.harmion.sdk.tokens", Context.MODE_PRIVATE)
+
+    override fun get(key: String): String? = preferences.getString(key, null)
+
+    override fun put(key: String, value: String): Boolean =
+        runBlocking(Dispatchers.IO) {
+            preferences.edit().putString(key, value).commit()
+        }
+
+    override fun remove(key: String): Boolean =
+        runBlocking(Dispatchers.IO) {
+            preferences.edit().remove(key).commit()
+        }
+}
+
 /**
  * App-private token storage.
  *
@@ -38,69 +73,92 @@ internal data class PendingApproval(
  * Keystore key. No backup copies them: a new device must re-connect through the
  * approval flow instead of silently reusing an old authorization.
  */
-internal class TokenStore(context: Context) : CredentialStore {
-    private val preferences =
-        context.getSharedPreferences("org.harmion.sdk.tokens", Context.MODE_PRIVATE)
+internal class TokenStore internal constructor(
+    private val storage: TokenStorage,
+    private val encryptPlain: (String) -> String,
+    private val decryptPlain: (String) -> String,
+) : CredentialStore {
+    constructor(context: Context) : this(
+        SharedPreferencesTokenStorage(context),
+        { plain -> KeystoreTokenCipher.encrypt(plain) },
+        { encoded -> KeystoreTokenCipher.decrypt(encoded) },
+    )
+
     private val cacheLock = Any()
     private var cachedLoaded = false
     private var cachedEncrypted: String? = null
     private var cachedCredentials: StoredCredentials? = null
 
     override fun load(): StoredCredentials? {
-        val encrypted = preferences.getString(KEY_TOKENS, null)
+        val encrypted = storage.get(KEY_TOKENS)
         synchronized(cacheLock) {
             if (cachedLoaded && cachedEncrypted == encrypted) return cachedCredentials
         }
         if (encrypted == null) {
-            synchronized(cacheLock) {
-                if (preferences.getString(KEY_TOKENS, null) == null) {
-                    cachedLoaded = true
-                    cachedEncrypted = null
-                    cachedCredentials = null
+            // A concurrent save may have written credentials after the first
+            // read observed null. Re-read under the cache lock and decode the
+            // value we actually observe instead of returning null.
+            val observed =
+                synchronized(cacheLock) {
+                    val latest = storage.get(KEY_TOKENS)
+                    if (latest == null) {
+                        cachedLoaded = true
+                        cachedEncrypted = null
+                        cachedCredentials = null
+                        return null
+                    }
+                    if (cachedLoaded && cachedEncrypted == latest) return cachedCredentials
+                    latest
                 }
+            return decodeCredentials(observed)
+        }
+        return decodeCredentials(encrypted)
+    }
+
+    private fun decodeCredentials(encrypted: String): StoredCredentials? {
+        val loaded =
+            try {
+                decodeStored(encrypted)
+            } catch (_: Exception) {
+                // A rotated or invalidated Keystore key makes stored tokens unusable.
+                clear()
+                return null
             }
-            return null
-        }
-        val loaded = try {
-            val json = JSONObject(decrypt(encrypted))
-            StoredCredentials(
-                nodeId = json.getString("node_id"),
-                clusterId = json.getString("cluster_id"),
-                clientId = json.getString("client_id"),
-                accessToken = json.getString("access_token"),
-                refreshToken = json.getString("refresh_token"),
-                expiresAtMillis = json.getLong("expires_at"),
-                scope = json.optString("scope"),
-            )
-        } catch (error: Exception) {
-            // A rotated or invalidated Keystore key makes stored tokens unusable.
-            clear()
-            return null
-        }
         synchronized(cacheLock) {
-            // A concurrent save/clear wins over this stale decrypt.
-            if (preferences.getString(KEY_TOKENS, null) == encrypted) {
+            val current = storage.get(KEY_TOKENS)
+            if (current == encrypted) {
                 cachedLoaded = true
                 cachedEncrypted = encrypted
                 cachedCredentials = loaded
+                return loaded
+            }
+            if (current == null) {
+                cachedLoaded = true
+                cachedEncrypted = null
+                cachedCredentials = null
+                return null
             }
         }
-        return loaded
+        // Another save won while this decrypt was running; return its value.
+        return load()
+    }
+
+    private fun decodeStored(encrypted: String): StoredCredentials {
+        val json = JSONObject(decryptPlain(encrypted))
+        return StoredCredentials(
+            nodeId = json.getString("node_id"),
+            clusterId = json.getString("cluster_id"),
+            clientId = json.getString("client_id"),
+            accessToken = json.getString("access_token"),
+            refreshToken = json.getString("refresh_token"),
+            expiresAtMillis = json.getLong("expires_at"),
+            scope = json.optString("scope"),
+        )
     }
 
     override fun save(credentials: StoredCredentials) {
-        val json =
-            JSONObject()
-                .put("node_id", credentials.nodeId)
-                .put("cluster_id", credentials.clusterId)
-                .put("client_id", credentials.clientId)
-                .put("access_token", credentials.accessToken)
-                .put("refresh_token", credentials.refreshToken)
-                .put("expires_at", credentials.expiresAtMillis)
-                .put("scope", credentials.scope)
-                .toString()
-        val encoded = encrypt(json)
-        preferences.edit().putString(KEY_TOKENS, encoded).apply()
+        val encoded = encryptPlain(credentials.toJsonString())
+        storage.put(KEY_TOKENS, encoded)
         synchronized(cacheLock) {
             cachedLoaded = true
             cachedEncrypted = encoded
@@ -109,7 +167,7 @@ internal class TokenStore(context: Context) : CredentialStore {
     }
 
     override fun clear() {
-        preferences.edit().remove(KEY_TOKENS).apply()
+        storage.remove(KEY_TOKENS)
         synchronized(cacheLock) {
             cachedLoaded = true
             cachedEncrypted = null
@@ -118,9 +176,9 @@ internal class TokenStore(context: Context) : CredentialStore {
     }
 
     override fun loadPendingApproval(): PendingApproval? {
-        val encrypted = preferences.getString(KEY_PENDING, null) ?: return null
+        val encrypted = storage.get(KEY_PENDING) ?: return null
         return try {
-            val json = JSONObject(decrypt(encrypted))
+            val json = JSONObject(decryptPlain(encrypted))
             PendingApproval(
                 connectionId = json.getString("connection_id"),
                 requestSecret = json.getString("request_secret"),
@@ -143,11 +201,50 @@ internal class TokenStore(context: Context) : CredentialStore {
                 .put("cluster_id", pending.clusterId)
                 .put("created_at", pending.createdAtMillis)
                 .toString()
-        preferences.edit().putString(KEY_PENDING, encrypt(json)).apply()
+        storage.put(KEY_PENDING, encryptPlain(json))
     }
 
     override fun clearPendingApproval() {
-        preferences.edit().remove(KEY_PENDING).apply()
+        storage.remove(KEY_PENDING)
+    }
+
+    private fun StoredCredentials.toJsonString(): String =
+        JSONObject()
+            .put("node_id", nodeId)
+            .put("cluster_id", clusterId)
+            .put("client_id", clientId)
+            .put("access_token", accessToken)
+            .put("refresh_token", refreshToken)
+            .put("expires_at", expiresAtMillis)
+            .put("scope", scope)
+            .toString()
+
+    private companion object {
+        const val KEY_TOKENS = "credentials"
+        const val KEY_PENDING = "pending_approval"
+    }
+}
+
+private object KeystoreTokenCipher {
+    private const val KEYSTORE = "AndroidKeyStore"
+    private const val KEY_ALIAS = "org.harmion.sdk.tokens"
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val IV_BYTES = 12
+
+    fun encrypt(plain: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val sealed = cipher.iv + cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(sealed, Base64.NO_WRAP)
+    }
+
+    fun decrypt(encoded: String): String {
+        val sealed = Base64.decode(encoded, Base64.NO_WRAP)
+        val iv = sealed.copyOfRange(0, IV_BYTES)
+        val body = sealed.copyOfRange(IV_BYTES, sealed.size)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
+        return String(cipher.doFinal(body), Charsets.UTF_8)
     }
 
     private fun key(): SecretKey {
@@ -165,30 +262,5 @@ internal class TokenStore(context: Context) : CredentialStore {
                 .build(),
         )
         return generator.generateKey()
-    }
-
-    private fun encrypt(plain: String): String {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        val sealed = cipher.iv + cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-        return Base64.encodeToString(sealed, Base64.NO_WRAP)
-    }
-
-    private fun decrypt(encoded: String): String {
-        val sealed = Base64.decode(encoded, Base64.NO_WRAP)
-        val iv = sealed.copyOfRange(0, IV_BYTES)
-        val body = sealed.copyOfRange(IV_BYTES, sealed.size)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
-        return String(cipher.doFinal(body), Charsets.UTF_8)
-    }
-
-    private companion object {
-        const val KEYSTORE = "AndroidKeyStore"
-        const val KEY_ALIAS = "org.harmion.sdk.tokens"
-        const val TRANSFORMATION = "AES/GCM/NoPadding"
-        const val IV_BYTES = 12
-        const val KEY_TOKENS = "credentials"
-        const val KEY_PENDING = "pending_approval"
     }
 }

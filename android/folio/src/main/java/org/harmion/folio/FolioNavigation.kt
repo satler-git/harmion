@@ -510,17 +510,19 @@ internal fun FolioViewModel.syncDailyTemplateToCluster(id: String?) {
                                     )
                             val index =
                                 withContext(Dispatchers.Default) { LinkIndex(ordered) }
-                            _state.value =
-                                _state.value.copy(
+                            val current = _state.value
+                            _state.publishState(
+                                current.copy(
                                     pages = ordered,
                                     index = index,
                                     editToken =
-                                        if (_state.value.open == saved.id) {
+                                        if (current.open == saved.id) {
                                             saved.token
                                         } else {
-                                            _state.value.editToken
+                                            current.editToken
                                         },
-                                )
+                                ),
+                            )
                         }
                     }
                 }

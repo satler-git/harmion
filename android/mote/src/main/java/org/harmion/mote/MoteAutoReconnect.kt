@@ -23,3 +23,35 @@ internal object AutoReconnectPolicy {
         MoteConnection.Loading, MoteConnection.Approving -> false
     }
 }
+
+/**
+ * App foreground lifecycle for the connection transport (H-1). Backgrounding
+ * stops every long-lived job; a live connection is published as Unavailable so
+ * the existing bounded reconnect reopens it after returning to the foreground.
+ */
+internal object MoteAppLifecycle {
+    fun suspendsConnection(connection: MoteConnection): Boolean = when (connection) {
+        MoteConnection.Ready,
+        MoteConnection.Loading,
+        MoteConnection.Approving -> true
+        MoteConnection.NeedsApproval,
+        MoteConnection.Unavailable,
+        MoteConnection.Failed -> false
+    }
+
+    fun background(
+        connection: MoteConnection,
+        cancelAutoReconnect: () -> Unit,
+        cancelConnection: () -> Unit,
+        cancelSyncPoll: () -> Unit,
+    ): MoteConnection {
+        cancelAutoReconnect()
+        cancelSyncPoll()
+        cancelConnection()
+        return if (suspendsConnection(connection)) MoteConnection.Unavailable else connection
+    }
+
+    /** Foreground resumes through the bounded reconnect policy. */
+    fun resumesOnForeground(connection: MoteConnection): Boolean =
+        AutoReconnectPolicy.shouldAttempt(connection)
+}

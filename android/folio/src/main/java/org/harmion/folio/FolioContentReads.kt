@@ -118,40 +118,48 @@ internal suspend fun FolioViewModel.readCollection(
             is CollectionTerm.StringEquals -> Requests.attributeEquals(term.namespace, term.key, term.value)
         }
     }.toTypedArray())
-    suspend fun select(pages: List<Page>): CollectionResult =
-        withContext(Dispatchers.Default) { selectCollectionPages(terms, pages, ancestors) }
     if (!connected) {
         val saved = withContext(Dispatchers.IO) { Harmion.loadSaved(getApplication(), condition) }
         if (saved?.identity == identity) {
-            val pages = saved.items.values.mapNotNull(::pageFrom)
-            val result = select(pages)
+            val result =
+                withContext(Dispatchers.Default) {
+                    selectCollectionPages(terms, saved.items.values.mapNotNull(::pageFrom), ancestors)
+                }
             if (identity == cachedIdentity) emit(result)
         }
         return
     }
     val live = session ?: return
     val key = CollectionKey(live, identity, condition.toString())
-    val read = collections.getOrPut(key) {
-        CollectionRead().also { shared ->
-                    shared.job = viewModelScope.launch {
-                        try {
-                            while (isActive) {
-                                if (collectionSlots.tryAcquire()) {
-                                    val pagesById = HashMap<String, Page>()
-                                    try {
-                                        live.observeCached(condition, identity).collect { event ->
-                                            when (event) {
-                                                is CachedSubscriptionEvent.Snapshot -> {
+    fun launchRead(shared: CollectionRead) {
+        shared.job =
+            viewModelScope.launch {
+                try {
+                    while (isActive) {
+                        if (collectionSlots.tryAcquire()) {
+                            val pagesById = HashMap<String, Page>()
+                            try {
+                                live.observeCached(condition, identity).collect { event ->
+                                    // Convert and select off the main thread so a
+                                    // page storm never stalls the UI (M-8).
+                                    val next =
+                                        when (event) {
+                                            is CachedSubscriptionEvent.Snapshot ->
+                                                withContext(Dispatchers.Default) {
                                                     pagesById.clear()
                                                     for ((id, view) in event.items) {
                                                         val page = pageFrom(view)?.takeIf { it.id == id }
                                                             ?: continue
                                                         pagesById[id] = page
                                                     }
-                                                    shared.pages.value =
-                                                        Result.success(select(pagesById.values.toList()))
+                                                    selectCollectionPages(
+                                                        terms,
+                                                        pagesById.values.toList(),
+                                                        ancestors,
+                                                    )
                                                 }
-                                                is CachedSubscriptionEvent.Changes -> {
+                                            is CachedSubscriptionEvent.Changes ->
+                                                withContext(Dispatchers.Default) {
                                                     event.removedIds.forEach(pagesById::remove)
                                                     for (id in event.changedIds) {
                                                         val view = event.items[id] ?: continue
@@ -159,12 +167,16 @@ internal suspend fun FolioViewModel.readCollection(
                                                             ?: continue
                                                         pagesById[id] = page
                                                     }
-                                                    shared.pages.value =
-                                                        Result.success(select(pagesById.values.toList()))
+                                                    selectCollectionPages(
+                                                        terms,
+                                                        pagesById.values.toList(),
+                                                        ancestors,
+                                                    )
                                                 }
-                                                else -> Unit
-                                            }
+                                            else -> null
                                         }
+                                    if (next != null) shared.pages.value = Result.success(next)
+                                }
                             } catch (error: HarmionException) {
                                 if (error.code != "http_429") throw error
                             } finally {
@@ -175,8 +187,15 @@ internal suspend fun FolioViewModel.readCollection(
                         querySlots.acquire()
                         try {
                             val items = live.queryAll(condition, identity)
-                            val pages = items.mapNotNull(::pageFrom)
-                            shared.pages.value = Result.success(select(pages))
+                            val result =
+                                withContext(Dispatchers.Default) {
+                                    selectCollectionPages(
+                                        terms,
+                                        items.mapNotNull(::pageFrom),
+                                        ancestors,
+                                    )
+                                }
+                            shared.pages.value = Result.success(result)
                         } catch (error: HarmionException) {
                             if (error.code != "http_429") throw error
                         } finally {
@@ -190,6 +209,12 @@ internal suspend fun FolioViewModel.readCollection(
                     shared.pages.value = Result.failure(error)
                 }
             }
+    }
+    val read = collections.getOrPut(key) {
+        CollectionRead().also { shared ->
+            shared.live = live
+            shared.restart = { launchRead(shared) }
+            launchRead(shared)
         }
     }
     read.readers++
@@ -202,7 +227,27 @@ internal suspend fun FolioViewModel.readCollection(
     } finally {
         if (--read.readers == 0) {
             collections.remove(key)
-            read.job.cancel()
+            read.job?.cancel()
+        }
+    }
+}
+
+/** Cancels every in-flight collection subscription, keeping entries for foreground resume. */
+internal fun stopCollectionReads(reads: Collection<FolioViewModel.CollectionRead>) {
+    for (read in reads) read.job?.cancel()
+}
+
+/**
+ * Restarts only collections that still have an active reader and still belong
+ * to the current live session (H-6).
+ */
+internal fun resumeCollectionReads(
+    reads: Collection<FolioViewModel.CollectionRead>,
+    session: HarmionSession?,
+) {
+    for (read in reads) {
+        if (read.readers > 0 && read.live === session && read.job?.isActive != true) {
+            read.restart?.invoke()
         }
     }
 }

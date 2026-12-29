@@ -291,7 +291,7 @@ internal fun PageLazyList(
                     if (sort == AllPagesSort.Links) {
                         stringResource(
                             R.string.count_links,
-                            index.linksOf(page.id).size + index.backlinks(page.id).size,
+                            index.linkTotal(page.id),
                         )
                     } else {
                         null

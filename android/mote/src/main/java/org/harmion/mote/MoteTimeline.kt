@@ -48,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
@@ -70,7 +71,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.withContext
 
 internal const val CollapsedShortLines = 7
 internal const val SearchShortLines = 4
@@ -88,6 +91,45 @@ internal fun gapPadding(micros: Long?): Dp = when {
     micros < 2L * 60 * 60 * 1_000_000 -> 8.dp
     else -> 18.dp
 }
+
+/** Day groups and the same-day gap of each row, derived off the UI thread. */
+internal data class TimelineGroups(
+    val groups: List<Pair<LocalDate?, List<TimelineEntry>>>,
+    val gaps: Map<String, Long?>,
+)
+
+internal fun deriveTimelineGroups(
+    entries: List<TimelineEntry>,
+    zone: ZoneId,
+    groupByDay: Boolean,
+    timeOf: (Capture) -> Long?,
+): TimelineGroups {
+    val groups =
+        if (groupByDay) {
+            entries.asReversed().groupBy { timeOf(it.capture)?.atZone(zone)?.toLocalDate() }.toList()
+        } else {
+            listOf(null to entries.asReversed())
+        }
+    val gaps = HashMap<String, Long?>()
+    if (groupByDay) {
+        var previous: Long? = null
+        var previousDay: LocalDate? = null
+        for (entry in entries) {
+            val time = timeOf(entry.capture)
+            val day = time?.atZone(zone)?.toLocalDate()
+            gaps[entry.key] = if (time != null && previous != null && day == previousDay) time - previous else null
+            if (time != null) {
+                previous = time
+                previousDay = day
+            } else {
+                previous = null
+                previousDay = null
+            }
+        }
+    }
+    return TimelineGroups(groups, gaps)
+}
+
 @Composable
 internal fun CaptureTimeline(
     entries: List<TimelineEntry>,
@@ -129,33 +171,22 @@ internal fun CaptureTimeline(
 ) {
     val zone = ZoneId.systemDefault()
     val today = LocalDate.now(zone)
-    val groups: List<Pair<LocalDate?, List<TimelineEntry>>> = remember(entries, zone, groupByDay, timeOf) {
-        if (groupByDay) {
-            entries.asReversed().groupBy { timeOf(it.capture)?.atZone(zone)?.toLocalDate() }.toList()
-        } else {
-            listOf(null to entries.asReversed())
-        }
-    }
-    val gaps = remember(entries, zone, groupByDay, timeOf) {
-        val result = HashMap<String, Long?>()
-        if (groupByDay) {
-            var previous: Long? = null
-            var previousDay: LocalDate? = null
-            for (entry in entries) {
-                val time = timeOf(entry.capture)
-                val day = time?.atZone(zone)?.toLocalDate()
-                result[entry.key] = if (time != null && previous != null && day == previousDay) time - previous else null
-                if (time != null) {
-                    previous = time
-                    previousDay = day
-                } else {
-                    previous = null
-                    previousDay = null
+    // Grouping and gap derivation walk every row; keep it off the main thread (M-1).
+    val timelineGroups by
+        produceState(
+            initialValue = TimelineGroups(emptyList(), emptyMap()),
+            entries,
+            zone,
+            groupByDay,
+            timeOf,
+        ) {
+            value =
+                withContext(Dispatchers.Default) {
+                    deriveTimelineGroups(entries, zone, groupByDay, timeOf)
                 }
-            }
         }
-        result
-    }
+    val groups = timelineGroups.groups
+    val gaps = timelineGroups.gaps
     val latest = entries.lastOrNull()?.key
     // The timeline is recreated when the filter changes. Do not treat that first value as a
     // new arrival: only follow a capture that appears after this timeline was already shown.
