@@ -232,7 +232,11 @@ impl SubscriptionCache {
                 Err(error) => Err(error),
             };
         };
-        let result = client.subscription_next(&mut subscription).await;
+        let result = if self.needs_publish {
+            client.subscription_next_immediate(&mut subscription).await
+        } else {
+            client.subscription_next(&mut subscription).await
+        };
         match result {
             Ok(SubscriptionNotification::ResetRequired) => {
                 self.needs_publish = false;
@@ -987,6 +991,142 @@ mod tests {
         let snapshot = cache.snapshot();
         assert_eq!(snapshot.state, SubscriptionCacheState::Ready);
         assert_eq!(snapshot.contents[&ContentId([7; 32])], view("one"));
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::UnixStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            let Some(headers_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let headers_end = headers_end + 4;
+            let headers = String::from_utf8_lossy(&buffer[..headers_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if buffer.len() >= headers_end + content_length {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buffer).into_owned()
+    }
+
+    async fn fake_app_server(
+        path: PathBuf,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let request = read_http_request(&mut stream).await;
+                let index = {
+                    let mut recorded = recorded.lock().unwrap();
+                    recorded.push(request);
+                    recorded.len() - 1
+                };
+                if index > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                let body = r#"{"type":"idle"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                use tokio::io::AsyncWriteExt;
+                if stream.write_all(response.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (requests, task)
+    }
+
+    #[tokio::test]
+    async fn restored_checkpoint_confirms_immediately_then_uses_long_poll() {
+        let directory = temp_dir();
+        let socket = directory.join("app.sock");
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: checkpoint([(ContentId([7; 32]), view("one"))].into()),
+        };
+        let seed = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        write_snapshot(
+            &seed.directory,
+            &seed.path,
+            &seed.principal,
+            seed.condition_key,
+            &saved,
+        )
+        .unwrap();
+        let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let (requests, server) = fake_app_server(socket.clone()).await;
+        let client = Client {
+            transport: crate::Transport::Unix(socket),
+            credential: [1; 32],
+            token_format: protocol::TokenFormat::V1,
+        };
+        assert!(cache.subscribe(&client).await.unwrap());
+        assert!(cache.needs_publish);
+
+        let started = std::time::Instant::now();
+        let first = cache.next(&client).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        match first {
+            CacheNotification::SnapshotEnd { contents, .. } => {
+                assert_eq!(contents[&ContentId([7; 32])], view("one"));
+            }
+            _ => panic!("restored checkpoint must publish SnapshotEnd"),
+        }
+        assert!(!cache.needs_publish);
+
+        let started = std::time::Instant::now();
+        let second = cache.next(&client).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(matches!(second, CacheNotification::Idle));
+        assert!(
+            elapsed >= std::time::Duration::from_millis(200),
+            "{elapsed:?}"
+        );
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].starts_with("POST /app/v1/resume "));
+        assert!(
+            recorded[0]
+                .to_ascii_lowercase()
+                .contains("x-harmion-resume-wait: none")
+        );
+        assert!(
+            !recorded[1]
+                .to_ascii_lowercase()
+                .contains("x-harmion-resume-wait")
+        );
+        drop(recorded);
+        server.abort();
         let _ = fs::remove_dir_all(directory);
     }
 }

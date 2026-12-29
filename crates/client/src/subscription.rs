@@ -1,6 +1,6 @@
 //! App subscription cache and resume state.
 
-use crate::{Client, Error, protocol};
+use crate::{Client, Error, ResumeWait, protocol};
 use protocol::{
     domain::ContentId,
     query::{Condition, MAX_QUERY_PAGE_ITEMS, QueryRequest, encode_request},
@@ -184,6 +184,25 @@ impl Client {
         &self,
         subscription: &mut Subscription,
     ) -> Result<SubscriptionNotification, Error> {
+        self.subscription_next_with_wait(subscription, ResumeWait::Wait)
+            .await
+    }
+
+    /// Confirm a restored checkpoint immediately instead of waiting for a
+    /// change. Later polls use the normal long poll.
+    pub(crate) async fn subscription_next_immediate(
+        &self,
+        subscription: &mut Subscription,
+    ) -> Result<SubscriptionNotification, Error> {
+        self.subscription_next_with_wait(subscription, ResumeWait::None)
+            .await
+    }
+
+    async fn subscription_next_with_wait(
+        &self,
+        subscription: &mut Subscription,
+        wait: ResumeWait,
+    ) -> Result<SubscriptionNotification, Error> {
         if subscription.state == State::Ended {
             return Ok(SubscriptionNotification::ResetRequired);
         }
@@ -197,7 +216,13 @@ impl Client {
         }
         let mut request = InitialRequest(subscription, true);
         let response = self
-            .call("resume", &encode_resume(request.0.id, request.0.cursor))
+            .call_mode_with(
+                "resume",
+                &encode_resume(request.0.id, request.0.cursor),
+                None,
+                false,
+                wait,
+            )
             .await;
         let result = response.and_then(|value| request.0.apply(value));
         if matches!(&result, Err(error) if error.is_status(401)) {

@@ -347,6 +347,15 @@ async fn respond<S: Store + Send + 'static>(
             ));
         }
     };
+    let resume_wait = match crate::subscriptions::ResumeWait::from_headers(request.headers()) {
+        Ok(wait) => wait,
+        Err(()) => {
+            return Ok(response(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"invalid_request"}),
+            ));
+        }
+    };
     let limit = if operation == "original-prepare" {
         let Some(auth) = credential.clone() else {
             return Ok(failure(harmion_node::Error::Unauthenticated.into()));
@@ -452,7 +461,15 @@ async fn respond<S: Store + Send + 'static>(
             Err(err) => failure(err),
         });
     }
-    let result = dispatch(&context, credential, operation, body.to_vec(), mode).await;
+    let result = dispatch(
+        &context,
+        credential,
+        operation,
+        body.to_vec(),
+        mode,
+        resume_wait,
+    )
+    .await;
     Ok(match result {
         Ok(value) => response(StatusCode::OK, value),
         Err(error) => failure(error),
@@ -471,6 +488,7 @@ async fn dispatch<S: Store + Send + 'static>(
     operation: String,
     body: Vec<u8>,
     mode: ReadMode,
+    resume_wait: crate::subscriptions::ResumeWait,
 ) -> Result<Json, Error> {
     let store = &context.store;
     let subscriptions = context.subscriptions.clone();
@@ -491,7 +509,14 @@ async fn dispatch<S: Store + Send + 'static>(
     }
     if matches!(operation.as_str(), "subscribe" | "resume" | "unsubscribe") {
         return subscriptions
-            .handle(store, credential, &operation, &body, mode.format)
+            .handle(
+                store,
+                credential,
+                &operation,
+                &body,
+                mode.format,
+                resume_wait,
+            )
             .await;
     }
     if operation == "revoke-self" {

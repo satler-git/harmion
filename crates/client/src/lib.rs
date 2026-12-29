@@ -58,6 +58,23 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 
 const DEADLINE: Duration = Duration::from_secs(60);
+pub(crate) const RESUME_WAIT_HEADER: &str = "x-harmion-resume-wait";
+
+/// Whether a `resume` waits for a change or only confirms the current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeWait {
+    Wait,
+    None,
+}
+
+impl ResumeWait {
+    fn header_value(self) -> Option<&'static str> {
+        match self {
+            Self::Wait => None,
+            Self::None => Some("none"),
+        }
+    }
+}
 
 /// The `ring` crypto backend is kept deliberately: rustls 0.23.48 deprecated
 /// `crypto::ring::default_provider` because `ring` has no post-quantum
@@ -487,8 +504,22 @@ impl Client {
         owner: Option<&OwnerAssertion>,
         read_only: bool,
     ) -> Result<serde_json::Value, Error> {
+        self.call_mode_with(operation, body, owner, read_only, ResumeWait::Wait)
+            .await
+    }
+
+    async fn call_mode_with(
+        &self,
+        operation: &str,
+        body: &[u8],
+        owner: Option<&OwnerAssertion>,
+        read_only: bool,
+        resume_wait: ResumeWait,
+    ) -> Result<serde_json::Value, Error> {
         timeout(DEADLINE, async {
-            let (response, _connection) = self.request(operation, body, owner, read_only).await?;
+            let (response, _connection) = self
+                .request(operation, body, owner, read_only, resume_wait)
+                .await?;
             let bytes = Limited::new(response.into_body(), MAX_APP_RESPONSE_BYTES)
                 .collect()
                 .await
@@ -507,6 +538,7 @@ impl Client {
         body: &[u8],
         owner: Option<&OwnerAssertion>,
         read_only: bool,
+        resume_wait: ResumeWait,
     ) -> Result<(Response<Incoming>, Connection), Error> {
         if operation.is_empty()
             || !operation
@@ -561,6 +593,9 @@ impl Client {
                 protocol::EDIT_TOKEN_FORMAT_HEADER,
                 protocol::TokenFormat::V2.header_value(),
             );
+        }
+        if let Some(value) = resume_wait.header_value() {
+            builder = builder.header(RESUME_WAIT_HEADER, value);
         }
         let request = builder
             .body(Full::new(Bytes::copy_from_slice(body)))
@@ -631,7 +666,9 @@ impl Client {
     }
     pub async fn open_original(&self, id: protocol::domain::ContentId) -> Result<Vec<u8>, Error> {
         timeout(DEADLINE, async {
-            let (response, _connection) = self.request("original-open", &id.0, None, false).await?;
+            let (response, _connection) = self
+                .request("original-open", &id.0, None, false, ResumeWait::Wait)
+                .await?;
             Ok(
                 Limited::new(response.into_body(), protocol::MAX_ORIGINAL_BYTES)
                     .collect()

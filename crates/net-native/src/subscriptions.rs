@@ -13,6 +13,35 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+/// Header selecting whether `resume` waits for a change or answers immediately.
+pub(crate) const RESUME_WAIT_HEADER: &str = "x-harmion-resume-wait";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeWait {
+    Wait,
+    None,
+}
+
+impl ResumeWait {
+    /// The default is the bounded long poll. Duplicate or unknown values are
+    /// rejected so a caller cannot silently get a different wait contract.
+    pub(crate) fn from_headers(headers: &hyper::HeaderMap) -> Result<Self, ()> {
+        let mut values = headers.get_all(RESUME_WAIT_HEADER).iter();
+        let value = match values.next() {
+            None => return Ok(Self::Wait),
+            Some(value) => value,
+        };
+        if values.next().is_some() {
+            return Err(());
+        }
+        match value.to_str().map_err(|_| ())? {
+            "wait" => Ok(Self::Wait),
+            "none" => Ok(Self::None),
+            _ => Err(()),
+        }
+    }
+}
+
 pub(crate) struct Service {
     sessions: Mutex<Subscriptions>,
     waiters: Semaphore,
@@ -40,6 +69,7 @@ impl Service {
         method: &str,
         body: &[u8],
         format: harmion_protocol::TokenFormat,
+        wait: ResumeWait,
     ) -> Result<Value, Error> {
         let invalid = || harmion_node::Error::InvalidRequest;
         match method {
@@ -73,7 +103,7 @@ impl Service {
                 let (id, cursor) = body.split_at_checked(32).ok_or_else(invalid)?;
                 let id = SubscriptionId(id.try_into().map_err(|_| invalid())?);
                 let cursor = ResumeCursor(cursor.try_into().map_err(|_| invalid())?);
-                self.resume(store, credential, id, cursor).await
+                self.resume(store, credential, id, cursor, wait).await
             }
             _ => Err(invalid().into()),
         }
@@ -85,10 +115,16 @@ impl Service {
         credential: Credential,
         id: SubscriptionId,
         cursor: ResumeCursor,
+        wait: ResumeWait,
     ) -> Result<Value, Error> {
-        let mut changes = store.changes.subscribe();
+        let waiting = wait == ResumeWait::Wait;
+        let mut changes = waiting.then(|| store.changes.subscribe());
         let deadline = Instant::now() + Duration::from_secs(20);
-        let slot = self.waiters.try_acquire().ok();
+        let slot = if waiting {
+            self.waiters.try_acquire().ok()
+        } else {
+            None
+        };
         loop {
             let service = self.clone();
             let credential = credential.clone();
@@ -102,9 +138,12 @@ impl Service {
             if let Some(event) = event {
                 return Ok(event_json(&event));
             }
-            if slot.is_none() || Instant::now() >= deadline {
+            if !waiting || slot.is_none() || Instant::now() >= deadline {
                 return Ok(json!({"type":"idle"}));
             }
+            let Some(changes) = changes.as_mut() else {
+                return Ok(json!({"type":"idle"}));
+            };
             let _ = timeout_at(deadline, changes.changed()).await;
         }
     }

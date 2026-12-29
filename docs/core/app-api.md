@@ -160,10 +160,10 @@ SDKは通知を適用してから対応カーソルを保存する。購読キ�
 - `POST /app/v1/subscribe` は、ページ候補数32の HQU v1 開始要求を受け取り、`snapshot_begin` を返す。開始時に固定結果と、変更追跡を開始する位置を同じトランザクションで取得する。
 - `POST /app/v1/resume` の本文は購読 ID の32バイトと、直前に適用したカーソルの32バイトを順に並べる。JSON 応答の `type` に通知名が入り、購読 ID、カーソル、Content ID は16進。初回は `snapshot_chunk` の `items` を受け取り、`snapshot_end` 後に通常のキャッシュとして使える。
 - 変更通知は `changes` の `upserts`、`removes`、`sequence`、`cursor` で表す。順序番号は購読内で増加する符号なし整数を10進文字列で表す。同じ購読の `resume` は直列に呼び出し、受け取った変更を適用してから次のカーソルを使う。応答を失った場合は、最後に適用したカーソルから最新状態を取り直せる。
-- 変更がなければ最大20秒待つ。待機枠が埋まっている場合や期限までに変更がない場合は `idle` を返す。`POST /app/v1/unsubscribe` は購読 ID の32バイトを受け取り、呼び出し元の購読を終了する。
+- 変更がなければ最大20秒待つ。待機枠が埋まっている場合や期限までに変更がない場合は `idle` を返す。要求ヘッダー `x-harmion-resume-wait: none` を付けると、変更がないことを確認した時点で待たずに `idle` を返す。省略または `wait` は従来どおり最大20秒待つ。値は `none` または `wait`（既定）で、重複ヘッダー・不正値は HTTP 400。待機だけを切り替え、認証・カーソル・grant・失効の検査と、未配信の変更・`snapshot_chunk`・`snapshot_end` を即座に返す挙動は同じ。`POST /app/v1/unsubscribe` は購読 ID の32バイトを受け取り、呼び出し元の購読を終了する。
 - 購読の状態はノードプロセス内に保持する。再起動、期限経過、grantの変更、保持範囲を外れたカーソルでは `reset_required`。資格情報の失効は HTTP 401。初回取得の期限と完了後の無通信期限は最大5分。アプリごとに同時購読16、購読ごとの可視 Content 10万、ノードの変更履歴4096件が上限（ノード全体の同時購読数はアプリ数×16。AU-29）。
 - Rust SDK は `subscribe`、`subscription_next`、`unsubscribe` を提供する。初回取得中のキャッシュは仮状態として保持し、完了時に公開する。`checkpoint` は適用済みのカーソルとキャッシュを一緒に取得する。初回取得中に通信が失敗・中断した場合は、新しい購読で取り直す。[SDKの購読](../../crates/client/src/subscription.rs)
-- Rust SDK の永続キャッシュは、認可主体と購読条件ごとに最後の完全な `snapshot_end` と適用済みカーソルを一体で保存する。再開は保存したカーソルを使い、`reset_required` の間は以前の完全な集合を残したまま新規取得を仮状態で組み立てる。初期取得の中断では保存済み集合を置き換えない。Android SDK は `cacheOpen`、`cacheSubscribe`、`cacheNext`、`cacheClose` を通じてアプリの `noBackupFilesDir` と現在の認可主体を渡し、保存済み・未取得・取得済み0件を区別して公開する。[永続キャッシュ](../../crates/client/src/subscription_cache.rs)・[Android SDK](../../android/sdk/src/main/java/org/harmion/sdk/Session.kt)
+- Rust SDK の永続キャッシュは、認可主体と購読条件ごとに最後の完全な `snapshot_end` と適用済みカーソルを一体で保存する。再開は保存したカーソルを使い、保存チェックポイント復元後の初回確認だけ `x-harmion-resume-wait: none` で即座に確認し、以後は通常の待機を使う。`reset_required` の間は以前の完全な集合を残したまま新規取得を仮状態で組み立てる。初期取得の中断では保存済み集合を置き換えない。Android SDK は `cacheOpen`、`cacheSubscribe`、`cacheNext`、`cacheClose` を通じてアプリの `noBackupFilesDir` と現在の認可主体を渡し、保存済み・未取得・取得済み0件を区別して公開する。[永続キャッシュ](../../crates/client/src/subscription_cache.rs)・[Android SDK](../../android/sdk/src/main/java/org/harmion/sdk/Session.kt)
 
 ## 4. その他のAPI
 
