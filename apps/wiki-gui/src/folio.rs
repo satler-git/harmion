@@ -384,6 +384,11 @@ struct DocumentBuffer {
     /// The committed content type of this Content, used to restore a tab's kind
     /// when a loaded buffer is opened in a window that has no tab for it yet.
     saved_kind: RefCell<String>,
+    saved_tags: RefCell<Vec<String>>,
+    saved_aliases: RefCell<Vec<String>>,
+    saved_format: RefCell<Option<String>>,
+    saved_language: RefCell<Option<String>>,
+    saved_extra: RefCell<BTreeMap<String, serde_json::Value>>,
     rev: Cell<u64>,
     dirty: Cell<bool>,
     loaded: Cell<bool>,
@@ -405,6 +410,9 @@ struct DocumentBuffer {
     /// basis refresh finish. Keeping it here serializes title and body writes
     /// against one revision instead of racing them into a self-conflict.
     pending_title: RefCell<Option<PendingTitle>>,
+    /// The heading rollback waiting for a retry or a conflict reload after a
+    /// title metadata update failed.
+    heading_rollback: RefCell<Option<HeadingRollback>>,
     /// Set while `update_meta` for the title is in flight. A title change that
     /// arrives during that call joins the same pending queue instead of using
     /// the revision the response is about to return.
@@ -488,6 +496,11 @@ impl DocumentBuffer {
             saved_body: RefCell::new(String::new()),
             saved_title: RefCell::new(String::new()),
             saved_kind: RefCell::new(String::new()),
+            saved_tags: RefCell::new(Vec::new()),
+            saved_aliases: RefCell::new(Vec::new()),
+            saved_format: RefCell::new(None),
+            saved_language: RefCell::new(None),
+            saved_extra: RefCell::new(BTreeMap::new()),
             rev: Cell::new(0),
             dirty: Cell::new(false),
             loaded: Cell::new(false),
@@ -498,6 +511,7 @@ impl DocumentBuffer {
             title_draft: signal(String::new()),
             title_error: signal(None),
             pending_title: RefCell::new(None),
+            heading_rollback: RefCell::new(None),
             title_in_flight: Cell::new(false),
             save_generation: Cell::new(0),
             basis: RefCell::new(WriteBasis::default()),
@@ -518,6 +532,18 @@ impl DocumentBuffer {
             retry_stopped: Cell::new(false),
             deleted: Cell::new(false),
         }
+    }
+
+    /// Records the committed metadata of a Content so the own-echo fallback
+    /// can tell this GUI's write from another device's metadata change.
+    fn set_saved_metadata(&self, content: &Content) {
+        *self.saved_title.borrow_mut() = content.title.clone();
+        *self.saved_kind.borrow_mut() = content.content_type.clone();
+        *self.saved_tags.borrow_mut() = content.tags.clone();
+        *self.saved_aliases.borrow_mut() = content.aliases.clone();
+        *self.saved_format.borrow_mut() = content.format.clone();
+        *self.saved_language.borrow_mut() = content.language.clone();
+        *self.saved_extra.borrow_mut() = content.extra.clone();
     }
 
     /// Whether this buffer's reactive owner is still alive. Timers and
@@ -1316,6 +1342,18 @@ struct PendingTitle {
     heading_title: Option<String>,
 }
 
+/// A leading `# <title>` heading that a failed metadata rename wrote into the
+/// body. The title update failed, so the body must be returned to the
+/// committed title instead of leaving the heading and title permanently
+/// different.
+#[derive(Clone)]
+struct HeadingRollback {
+    /// The title that the failed rename wrote into the heading.
+    written_title: String,
+    /// The committed title the heading has to show again.
+    restore_title: String,
+}
+
 #[derive(Clone)]
 pub(crate) struct FolioState {
     core: Rc<FolioCore>,
@@ -2096,6 +2134,13 @@ impl FolioState {
             let Some(buffer) = self.buffer(id) else {
                 continue;
             };
+            if buffer.deleted.get() && buffer.dirty.get() {
+                // A deleted Content can no longer be saved, but its draft must
+                // not be discarded silently by closing its tab or window. Keep
+                // it so Ctrl+Shift+T can reopen the tab with the text intact.
+                pinned.insert(id.clone());
+                continue;
+            }
             if buffer.dirty.get() && !self.flush_buffer(id) {
                 pinned.insert(id.clone());
                 continue;
@@ -2296,8 +2341,7 @@ impl FolioState {
                         *buffer.saved_body.borrow_mut() = workspace.page.body.clone();
                     }
                     if title_clean {
-                        *buffer.saved_title.borrow_mut() = workspace.page.title.clone();
-                        *buffer.saved_kind.borrow_mut() = workspace.page.content_type.clone();
+                        buffer.set_saved_metadata(&workspace.page);
                         buffer.title_draft.set(workspace.page.title.clone());
                     }
                 }
@@ -2455,8 +2499,7 @@ impl FolioState {
             .basis_needs_check
             .set(self.source.status() != Source::Server || page.edit_token.is_empty());
         *buffer.saved_body.borrow_mut() = page.body.clone();
-        *buffer.saved_title.borrow_mut() = page.title.clone();
-        *buffer.saved_kind.borrow_mut() = page.content_type.clone();
+        buffer.set_saved_metadata(&page);
         buffer.rev.set(page.rev);
         buffer.dirty.set(false);
         buffer.deleted.set(false);
@@ -2522,12 +2565,17 @@ impl FolioState {
             };
             // Any edit or save generation advance while the read waited means
             // the user kept typing after the composition settled. Installing
-            // the old read would erase that text, so drop the held update.
-            if buffer.dirty.get() || buffer.save_generation.get() != pending.generation {
+            // the old read would erase that text, so drop the held update. A
+            // conflict reload intentionally replaces a draft that was already
+            // dirty before the composition started, so only a generation
+            // change invalidates it.
+            let generation_changed = buffer.save_generation.get() != pending.generation;
+            if generation_changed || (!pending.reload && buffer.dirty.get()) {
                 return;
             }
             state.install_workspace(&id, pending.workspace, pending.reload);
             if pending.reload {
+                state.reconcile_heading_rollback(&id);
                 state.release_buffer_if_unused(&id);
             }
         });
@@ -3245,11 +3293,15 @@ impl FolioState {
     /// metadata before the write log can call it an own echo.
     fn is_own_saved_content(&self, id: &str, content: &Content) -> bool {
         if content.update_id.is_empty()
-            && !self.buffer(id).is_none_or(|buffer| {
-                content.title == *buffer.saved_title.borrow()
-                    && content.content_type == *buffer.saved_kind.borrow()
-                    && content.attributes == buffer.info.get_untracked().attributes
-            })
+            && let Some(buffer) = self.buffer(id)
+            && !(content.title == *buffer.saved_title.borrow()
+                && content.content_type == *buffer.saved_kind.borrow()
+                && content.attributes == buffer.info.get_untracked().attributes
+                && content.tags == *buffer.saved_tags.borrow()
+                && content.aliases == *buffer.saved_aliases.borrow()
+                && content.format == *buffer.saved_format.borrow()
+                && content.language == *buffer.saved_language.borrow()
+                && content.extra == *buffer.saved_extra.borrow())
         {
             return false;
         }
@@ -3534,11 +3586,14 @@ impl FolioState {
         if buffer.dirty.get() {
             let title_draft = buffer.title_draft.get_untracked();
             let old_title = buffer.saved_title.borrow().clone();
-            if title_draft == old_title {
-                *buffer.saved_title.borrow_mut() = content.title.clone();
+            let title_dirty = title_draft != old_title;
+            buffer.set_saved_metadata(content);
+            if title_dirty {
+                *buffer.saved_title.borrow_mut() = old_title;
+                buffer.title_draft.set(title_draft);
+            } else {
                 buffer.title_draft.set(content.title.clone());
             }
-            *buffer.saved_kind.borrow_mut() = content.content_type.clone();
             let conflict = Conflict {
                 fields: vec![ConflictField::Body],
                 current_rev: content.rev,
@@ -3988,6 +4043,18 @@ impl FolioState {
             buffer.rev.set(operation.rev);
             buffer.conflict.set(None);
             *buffer.saved_body.borrow_mut() = stored.clone();
+            let clear_rollback =
+                buffer
+                    .heading_rollback
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|rollback| {
+                        leading_title_heading(&stored).as_deref()
+                            != Some(rollback.written_title.as_str())
+                    });
+            if clear_rollback {
+                buffer.heading_rollback.borrow_mut().take();
+            }
             buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
             self.update_summary_after_save(id, &stored, &operation);
             self.embed_revs
@@ -4027,8 +4094,13 @@ impl FolioState {
                 body_update_id: operation.body_update_id.clone(),
             };
             buffer.basis_needs_check.set(false);
-            buffer.rev.set(operation.rev);
-            buffer.dirty.set(true);
+            // Keep the draft's base revision so a reload can still accept the
+            // server's current revision. Only the explicit overwrite advances
+            // it through the conflict's `current_rev`.
+            buffer.dirty.set(!bodies_match(
+                &buffer.saved_body.borrow(),
+                &buffer.text.get_untracked(),
+            ));
             self.note_conflict(id, &operation.conflict());
             self.status.set(self.source.status());
         }
@@ -4339,7 +4411,7 @@ impl FolioState {
     /// loop and the UI retry timer, keep the dirty draft, and stop automatic
     /// sending until an explicit retry.
     fn stop_retrying(&self) {
-        let ids: Vec<String> = self
+        let mut ids: Vec<String> = self
             .buffers
             .borrow()
             .iter()
@@ -4350,20 +4422,26 @@ impl FolioState {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        for id in self.pending_basis.borrow().keys() {
+            if !ids.iter().any(|seen| seen == id) {
+                ids.push(id.clone());
+            }
+        }
         let mut changed = false;
         for id in ids {
+            if let Some(pending) = self.writes.borrow_mut().remove(&id) {
+                self.save_runner.cancel_plan(&pending.plan.request_id);
+            }
+            self.pending_basis.borrow_mut().remove(&id);
             let Some(buffer) = self.buffer(&id) else {
+                self.apply_deferred_after_write(&id);
                 continue;
             };
             let token = buffer.schedule_token.get().wrapping_add(1);
             buffer.schedule_token.set(token);
             buffer.retry_stopped.set(true);
             buffer.retry_delay_ms.set(AUTOSAVE_DELAY_MS);
-            if let Some(pending) = self.writes.borrow_mut().remove(&id) {
-                self.save_runner.cancel_plan(&pending.plan.request_id);
-            }
             *buffer.pending_write.borrow_mut() = None;
-            self.pending_basis.borrow_mut().remove(&id);
             if let Some(mut problem) = buffer.save_problem.get_untracked() {
                 problem.stopped = true;
                 buffer.save_problem.set(Some(problem));
@@ -4392,6 +4470,9 @@ impl FolioState {
             if buffer.dirty.get() && buffer.save_error.get_untracked().is_none() {
                 buffer.save_error.set(Some("保存できません".to_owned()));
             }
+            // The cancelled write/basis no longer blocks a deferred
+            // subscription change; applying it now keeps the cursor moving.
+            self.apply_deferred_after_write(&id);
             changed = true;
         }
         if changed {
@@ -4534,6 +4615,60 @@ impl FolioState {
         self.clear_save_problem(id);
     }
 
+    /// Whether a server read differs from the local committed body and
+    /// metadata. A conflict reload may install a read at the same revision the
+    /// draft was based on when its content actually changed.
+    fn workspace_differs_from_saved(&self, buffer: &DocumentBuffer, page: &Content) -> bool {
+        !bodies_match(&buffer.saved_body.borrow(), &page.body)
+            || page.title != *buffer.saved_title.borrow()
+            || page.content_type != *buffer.saved_kind.borrow()
+            || page.tags != *buffer.saved_tags.borrow()
+            || page.aliases != *buffer.saved_aliases.borrow()
+            || page.format != *buffer.saved_format.borrow()
+            || page.language != *buffer.saved_language.borrow()
+            || page.attributes != buffer.info.get_untracked().attributes
+            || page.extra != *buffer.saved_extra.borrow()
+    }
+
+    /// Restores the leading heading that a failed metadata rename changed. The
+    /// local edit is marked dirty so a non-conflicted buffer saves it back; a
+    /// conflicted buffer keeps the rollback until its reload or overwrite.
+    fn apply_heading_rollback(&self, id: &str) -> bool {
+        let Some(buffer) = self.buffer(id) else {
+            return false;
+        };
+        let Some(rollback) = buffer.heading_rollback.borrow().clone() else {
+            return false;
+        };
+        let body = buffer.text.get_untracked();
+        let Some(restored) =
+            sync_title_heading(&body, &rollback.written_title, &rollback.restore_title)
+        else {
+            // The heading no longer shows the failed title, so there is
+            // nothing left to reconcile.
+            buffer.heading_rollback.borrow_mut().take();
+            return false;
+        };
+        buffer.text.set(restored.clone());
+        self.on_buffer_change(id, &restored);
+        true
+    }
+
+    /// Applies a pending heading rollback after a conflict reload installed the
+    /// server copy, and saves the corrected heading so the server and the
+    /// committed title stay consistent.
+    fn reconcile_heading_rollback(&self, id: &str) {
+        if self
+            .buffer(id)
+            .is_none_or(|buffer| buffer.heading_rollback.borrow().is_none())
+        {
+            return;
+        }
+        if self.apply_heading_rollback(id) {
+            self.save_document_inner(id, false);
+        }
+    }
+
     /// The "読み直す" action: replaces the local draft with the server's copy
     /// after an explicit click (never silently), then clears the conflict and
     /// lets autosave resume.
@@ -4548,10 +4683,20 @@ impl FolioState {
             return;
         };
         let base = buffer.conflict_base_rev.get();
+        let conflict_current_rev = buffer
+            .conflict
+            .get_untracked()
+            .map_or(0, |conflict| conflict.current_rev);
         match self.source.workspace(id) {
             Ok(workspace) => {
                 let rev = workspace.page.rev;
-                if rev <= base {
+                let newer = rev > base;
+                let rollback_pending = buffer.heading_rollback.borrow().is_some();
+                let changed_at_current = rev >= conflict_current_rev
+                    && rev >= base
+                    && (rollback_pending
+                        || self.workspace_differs_from_saved(&buffer, &workspace.page));
+                if !newer && !changed_at_current {
                     eprintln!(
                         "wiki-gui: reload after conflict for {id} returned revision {} (not newer than {base})",
                         rev
@@ -4579,6 +4724,7 @@ impl FolioState {
                 // reloaded revision; otherwise another tab keeps rendering the
                 // pre-conflict revision.
                 self.install_workspace(id, workspace, true);
+                self.reconcile_heading_rollback(id);
                 self.status.set(self.source.status());
                 self.release_buffer_if_unused(id);
             }
@@ -4623,13 +4769,6 @@ impl FolioState {
         // overwritten with the text the user reverted to. A title-only conflict
         // must not clobber the body the other device may have changed.
         let body_overwritten = buffer.dirty.get() || conflict_fields.contains(&ConflictField::Body);
-        if body_overwritten {
-            self.save_document_inner(id, true);
-            if buffer.conflict.get_untracked().is_some() || buffer.dirty.get() {
-                // The body did not go through; the conflict and the draft stay.
-                return;
-            }
-        }
         // A conflicting title draft is committed through the same path. A
         // body-only conflict on an embed-only buffer has no tab, so compare
         // against the buffer's committed title and only retry the title when
@@ -4637,7 +4776,26 @@ impl FolioState {
         let draft = buffer.title_draft.get_untracked();
         let committed = buffer.saved_title.borrow().clone();
         let title_conflict = conflict_fields.contains(&ConflictField::Title);
-        if draft != committed || title_conflict {
+        let title_needed = draft != committed || title_conflict;
+        if body_overwritten {
+            if title_needed {
+                // The body write may complete asynchronously. Queue the title
+                // retry so the receipt's pump continues it instead of losing
+                // it when this call returns with the body still in flight.
+                *buffer.pending_title.borrow_mut() = Some(PendingTitle {
+                    title: draft.clone(),
+                    heading_old_body: None,
+                    heading_title: None,
+                });
+            }
+            self.save_document_inner(id, true);
+            // When the body is still in flight, or it failed/conflicted, the
+            // queued title retry was left to `continue_pending_titles` or
+            // cleared by the failure path. A synchronous success already
+            // applied it inside the pump.
+            return;
+        }
+        if title_needed {
             self.commit_title_inner(id, &draft, true);
         }
     }
@@ -5566,8 +5724,7 @@ impl FolioState {
                 });
                 let buffer = self.buffer_for(&content.id);
                 *buffer.saved_body.borrow_mut() = content.body.clone();
-                *buffer.saved_title.borrow_mut() = content.title.clone();
-                *buffer.saved_kind.borrow_mut() = content.content_type.clone();
+                buffer.set_saved_metadata(&content);
                 buffer.rev.set(content.rev);
                 buffer.dirty.set(false);
                 buffer.save_error.set(None);
@@ -8090,9 +8247,11 @@ impl FolioState {
             return;
         }
 
+        let mut heading_rewritten = false;
         if title_changed {
             let body = buffer.text.get_untracked();
             if let Some(renamed) = sync_title_heading(&body, &current, title) {
+                heading_rewritten = true;
                 // One undoable step: the signal feeds the editor's history, and
                 // the normal save path owns the revision.
                 buffer.text.set(renamed.clone());
@@ -8144,7 +8303,7 @@ impl FolioState {
             });
             return;
         }
-        self.apply_title_update(id, title, current, title_changed);
+        self.apply_title_update(id, title, current, title_changed, heading_rewritten);
     }
 
     /// Restores the body heading after a failed heading save, cancels the
@@ -8295,13 +8454,27 @@ impl FolioState {
         *buffer.pending_title.borrow_mut() = None;
         let old_title = buffer.saved_title.borrow().clone();
         let title_changed = pending.title != old_title;
-        self.apply_title_update(id, &pending.title, old_title, title_changed);
+        let heading_rewritten = pending.heading_old_body.is_some();
+        self.apply_title_update(
+            id,
+            &pending.title,
+            old_title,
+            title_changed,
+            heading_rewritten,
+        );
     }
 
     /// Sends the metadata rename against the buffer's current revision and
     /// adopts the returned basis, so the following body plan uses the new edit
     /// token instead of the pre-rename one.
-    fn apply_title_update(&self, id: &str, title: &str, old_title: String, title_changed: bool) {
+    fn apply_title_update(
+        &self,
+        id: &str,
+        title: &str,
+        old_title: String,
+        title_changed: bool,
+        heading_rewritten: bool,
+    ) {
         let Some(buffer) = self.buffer(id) else {
             return;
         };
@@ -8336,8 +8509,8 @@ impl FolioState {
                     .basis_needs_check
                     .set(self.source.status() != Source::Server || content.edit_token.is_empty());
                 buffer.conflict.set(None);
-                *buffer.saved_title.borrow_mut() = content.title.clone();
-                *buffer.saved_kind.borrow_mut() = content.content_type.clone();
+                buffer.heading_rollback.borrow_mut().take();
+                buffer.set_saved_metadata(&content);
                 buffer.title_draft.set(content.title.clone());
                 buffer.title_error.set(None);
                 self.update_tab_meta(id, &content.title, &content.content_type);
@@ -8385,6 +8558,13 @@ impl FolioState {
                     // the notice takes over from the inline title error.
                     eprintln!("wiki-gui: title conflict for {id}: {error}");
                     self.note_conflict(id, conflict);
+                    if heading_rewritten && title != old_title {
+                        *buffer.heading_rollback.borrow_mut() = Some(HeadingRollback {
+                            written_title: title.to_owned(),
+                            restore_title: old_title.clone(),
+                        });
+                        self.apply_heading_rollback(id);
+                    }
                     self.status.set(self.source.status());
                     return;
                 }
@@ -8392,6 +8572,18 @@ impl FolioState {
                 buffer
                     .title_error
                     .set(Some("タイトルを変更できません".to_owned()));
+                if heading_rewritten && title != old_title {
+                    *buffer.heading_rollback.borrow_mut() = Some(HeadingRollback {
+                        written_title: title.to_owned(),
+                        restore_title: old_title.clone(),
+                    });
+                    if self.apply_heading_rollback(id) {
+                        // Put the committed heading back on the server too;
+                        // otherwise a reload would install the failed title's
+                        // heading next to the unchanged metadata title.
+                        self.save_document_inner(id, false);
+                    }
+                }
                 // The typed value stays in `title_draft` so nothing is lost.
                 self.status.set(self.source.status());
             }
@@ -8898,6 +9090,10 @@ impl FolioState {
                         {
                             *buffer.saved_title.borrow_mut() = summary.title.clone();
                             *buffer.saved_kind.borrow_mut() = summary.content_type.clone();
+                            *buffer.saved_tags.borrow_mut() = summary.tags.clone();
+                            *buffer.saved_aliases.borrow_mut() = summary.aliases.clone();
+                            *buffer.saved_format.borrow_mut() = summary.format.clone();
+                            *buffer.saved_language.borrow_mut() = summary.language.clone();
                             buffer.title_draft.set(summary.title.clone());
                             buffer.title_error.set(None);
                         }

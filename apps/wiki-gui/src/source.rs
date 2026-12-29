@@ -208,6 +208,10 @@ pub(crate) struct Content {
     pub(crate) aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) attributes: Vec<Attribute>,
+    /// Unknown top-level fields from a newer writer are kept so a round trip
+    /// does not silently drop metadata the GUI did not model.
+    #[serde(default, flatten)]
+    pub(crate) extra: BTreeMap<String, Value>,
     #[serde(default)]
     pub(crate) rev: u64,
     #[serde(default)]
@@ -1228,6 +1232,7 @@ pub(crate) fn send_save_plan_at(
     for operation in &plan.operations {
         if let Some(result) = receipt.operation_mut(&operation.id)
             && result.status == WriteStatus::Saved
+            && result.stored_body.is_none()
         {
             result.stored_body = Some(normalize_body(&operation.body));
         }

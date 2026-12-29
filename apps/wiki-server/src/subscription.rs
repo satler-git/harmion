@@ -97,9 +97,11 @@ pub(crate) struct SnapshotData {
 struct SnapshotState {
     items: Vec<Content>,
     summaries: Vec<Summary>,
-    next: usize,
-    started: bool,
     base: u64,
+    /// Set once a `snapshot_end` response has been produced. The snapshot is
+    /// only forgotten after the client presents the normal cursor that the
+    /// `snapshot_end` response carried.
+    end_sent: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -207,9 +209,8 @@ impl SubscriptionHub {
                 snapshot: snapshot.map(|snapshot| SnapshotState {
                     items: snapshot.items,
                     summaries: snapshot.summaries,
-                    next: 0,
-                    started: false,
                     base: sequence,
+                    end_sent: false,
                 }),
                 last_used: now,
             },
@@ -241,7 +242,13 @@ impl SubscriptionHub {
             Some(parsed) => parsed,
             None => return reset("invalid_cursor"),
         };
-        let (cursor_epoch, cursor_scope, cursor_generation, mut sequence) = parsed;
+        let Cursor {
+            epoch: cursor_epoch,
+            scope: cursor_scope,
+            generation: cursor_generation,
+            mut sequence,
+            snapshot: cursor_snapshot,
+        } = parsed;
         let deadline = if timeout.is_zero() {
             None
         } else {
@@ -271,46 +278,59 @@ impl SubscriptionHub {
             }
             let scope = state.scope.clone();
             let epoch = inner.epoch.clone();
-            if let Some(snapshot) = inner
-                .subscriptions
-                .get_mut(subscription)
-                .and_then(|state| state.snapshot.as_mut())
+            if let Some(state) = inner.subscriptions.get_mut(subscription)
+                && let Some(snapshot) = state.snapshot.as_mut()
             {
-                let cursor = make_cursor(&epoch, &scope, generation, snapshot.base);
-                if !snapshot.started {
-                    snapshot.started = true;
+                if let Some(offset) = cursor_snapshot {
+                    if offset < snapshot.items.len() as u64 {
+                        let start = offset as usize;
+                        let end = (start + SNAPSHOT_CHUNK).min(snapshot.items.len());
+                        let items: Vec<Content> = snapshot.items[start..end].to_vec();
+                        let summaries: Vec<Summary> = snapshot.summaries[start..end].to_vec();
+                        return serde_json::json!({
+                            "type": "snapshot_chunk",
+                            "subscription": subscription,
+                            "cursor": make_snapshot_cursor(
+                                &epoch,
+                                &scope,
+                                generation,
+                                snapshot.base,
+                                end as u64,
+                            ),
+                            "items": items,
+                            "summaries": summaries,
+                        });
+                    }
+                    // The same cursor is retried until the client receives
+                    // snapshot_end; only the normal cursor it returns clears
+                    // the snapshot state.
+                    snapshot.end_sent = true;
                     return serde_json::json!({
-                        "type": "snapshot_begin",
+                        "type": "snapshot_end",
                         "subscription": subscription,
-                        "cursor": cursor,
+                        "cursor": make_cursor(&epoch, &scope, generation, snapshot.base),
                         "sequence": snapshot.base,
                     });
                 }
-                if snapshot.next < snapshot.items.len() {
-                    let end = (snapshot.next + SNAPSHOT_CHUNK).min(snapshot.items.len());
-                    let items: Vec<Content> = snapshot.items[snapshot.next..end].to_vec();
-                    let summaries: Vec<Summary> = snapshot.summaries[snapshot.next..end].to_vec();
-                    snapshot.next = end;
+                if !snapshot.end_sent {
                     return serde_json::json!({
-                        "type": "snapshot_chunk",
+                        "type": "snapshot_begin",
                         "subscription": subscription,
-                        "cursor": cursor,
-                        "items": items,
-                        "summaries": summaries,
+                        "cursor": make_snapshot_cursor(
+                            &epoch,
+                            &scope,
+                            generation,
+                            snapshot.base,
+                            0,
+                        ),
+                        "sequence": snapshot.base,
                     });
                 }
-                let base = snapshot.base;
-                inner
-                    .subscriptions
-                    .get_mut(subscription)
-                    .expect("subscription")
-                    .snapshot = None;
-                return serde_json::json!({
-                    "type": "snapshot_end",
-                    "subscription": subscription,
-                    "cursor": make_cursor(&epoch, &scope, generation, base),
-                    "sequence": base,
-                });
+                // The client presented the normal cursor returned by
+                // snapshot_end; the snapshot is complete and changes resume
+                // from its base sequence.
+                sequence = snapshot.base;
+                state.snapshot = None;
             }
 
             if !change_log_covers(&inner, sequence) {
@@ -414,16 +434,45 @@ fn make_cursor(epoch: &str, scope: &SubscriptionScope, generation: u64, sequence
     format!("{epoch}.{}.{generation}.{sequence}", scope.hash())
 }
 
-fn parse_cursor(cursor: &str) -> Option<(String, String, u64, u64)> {
+fn make_snapshot_cursor(
+    epoch: &str,
+    scope: &SubscriptionScope,
+    generation: u64,
+    sequence: u64,
+    offset: u64,
+) -> String {
+    format!("{epoch}.{}.{generation}.{sequence}.{offset}", scope.hash())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Cursor {
+    epoch: String,
+    scope: String,
+    generation: u64,
+    sequence: u64,
+    snapshot: Option<u64>,
+}
+
+fn parse_cursor(cursor: &str) -> Option<Cursor> {
     let mut parts = cursor.split('.');
     let epoch = parts.next()?.to_owned();
     let scope = parts.next()?.to_owned();
     let generation = parts.next()?.parse().ok()?;
     let sequence = parts.next()?.parse().ok()?;
+    let snapshot = match parts.next() {
+        Some(offset) => Some(offset.parse().ok()?),
+        None => None,
+    };
     if parts.next().is_some() || epoch.is_empty() || scope.is_empty() {
         return None;
     }
-    Some((epoch, scope, generation, sequence))
+    Some(Cursor {
+        epoch,
+        scope,
+        generation,
+        sequence,
+        snapshot,
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -481,6 +530,66 @@ mod tests {
         SubscriptionScope {
             kind: Some("wiki".to_owned()),
         }
+    }
+
+    fn snapshot_data(count: usize) -> SnapshotData {
+        let items: Vec<Content> = (0..count)
+            .map(|index| {
+                Content::fixture(
+                    &format!("item-{index}"),
+                    "page",
+                    &format!("Item {index}"),
+                    format!("body {index}\n"),
+                )
+            })
+            .collect();
+        let summaries = items.iter().map(Summary::from).collect();
+        SnapshotData { items, summaries }
+    }
+
+    #[test]
+    fn snapshot_chunk_cursors_are_idempotent_and_snapshot_end_survives_a_lost_response() {
+        let hub = SubscriptionHub::new(0);
+        let reply = hub.subscribe(wiki_scope(), Some(snapshot_data(40)), 0);
+        let subscription = reply.subscription;
+
+        let begin = hub.resume(&subscription, &reply.cursor, 0, None);
+        assert_eq!(begin["type"], "snapshot_begin");
+        // Retrying the subscribe cursor is also idempotent.
+        assert_eq!(hub.resume(&subscription, &reply.cursor, 0, None), begin);
+        let first_cursor = begin["cursor"].as_str().unwrap().to_owned();
+
+        let first_chunk = hub.resume(&subscription, &first_cursor, 0, None);
+        assert_eq!(first_chunk["type"], "snapshot_chunk");
+        assert_eq!(
+            first_chunk["items"].as_array().unwrap().len(),
+            SNAPSHOT_CHUNK
+        );
+        // A retry with the same cursor returns the identical chunk instead of
+        // skipping to the next one.
+        let first_retry = hub.resume(&subscription, &first_cursor, 0, None);
+        assert_eq!(first_retry, first_chunk);
+
+        let second_cursor = first_chunk["cursor"].as_str().unwrap().to_owned();
+        assert_ne!(second_cursor, first_cursor);
+        let second_chunk = hub.resume(&subscription, &second_cursor, 0, None);
+        assert_eq!(second_chunk["type"], "snapshot_chunk");
+        assert_eq!(second_chunk["items"].as_array().unwrap().len(), 8);
+        assert_ne!(second_chunk["items"], first_chunk["items"]);
+        let second_retry = hub.resume(&subscription, &second_cursor, 0, None);
+        assert_eq!(second_retry, second_chunk);
+
+        let end_cursor = second_chunk["cursor"].as_str().unwrap().to_owned();
+        let end = hub.resume(&subscription, &end_cursor, 0, None);
+        assert_eq!(end["type"], "snapshot_end");
+        // A lost snapshot_end response is retried with the same cursor and
+        // returns snapshot_end again, not a heartbeat or changes event.
+        assert_eq!(hub.resume(&subscription, &end_cursor, 0, None), end);
+
+        // The normal cursor returned by snapshot_end advances past the
+        // snapshot into the change log.
+        let after = hub.resume(&subscription, end["cursor"].as_str().unwrap(), 0, None);
+        assert_eq!(after["type"], "heartbeat");
     }
 
     #[test]

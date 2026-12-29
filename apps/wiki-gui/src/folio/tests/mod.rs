@@ -70,6 +70,8 @@ struct FakeSource {
     expire_once: Cell<bool>,
     /// The next write is accepted as a conflict candidate.
     conflicted_accept: Cell<bool>,
+    /// Conflict fields reported by that conflicted receipt.
+    conflicted_fields: RefCell<Vec<&'static str>>,
     /// Omit the conflict field list from that receipt.
     conflicts_omitted: Cell<bool>,
     /// Model a server that answers a missing save target with 404 instead
@@ -119,6 +121,7 @@ impl FakeSource {
                 .iter()
                 .map(|(namespace, key, value)| attribute_string_value(namespace, key, value))
                 .collect(),
+            extra: BTreeMap::new(),
             rev: 1,
             created: String::new(),
             created_at: 0,
@@ -189,6 +192,7 @@ impl FakeSource {
                 tags: Vec::new(),
                 aliases: Vec::new(),
                 attributes: Vec::new(),
+                extra: BTreeMap::new(),
                 rev: 1,
                 created: String::new(),
                 created_at: 0,
@@ -264,6 +268,7 @@ impl FakeSource {
             drop_receipt_once: Cell::new(false),
             expire_once: Cell::new(false),
             conflicted_accept: Cell::new(false),
+            conflicted_fields: RefCell::new(vec!["body"]),
             conflicts_omitted: Cell::new(false),
             save_missing_as_not_found: Cell::new(false),
             during_save: RefCell::new(None),
@@ -399,6 +404,7 @@ impl FakeSource {
                     extra: BTreeMap::new(),
                 },
             ],
+            extra: BTreeMap::new(),
             rev: 1,
             created: String::new(),
             created_at: 0,
@@ -715,6 +721,7 @@ impl WikiSource for FakeSource {
         let sequence = self.save_sequence.get() + 1;
         self.save_sequence.set(sequence);
         let conflicted = self.conflicted_accept.get();
+        let conflicted_fields = self.conflicted_fields.borrow().clone();
         let omitted = self.conflicts_omitted.get();
         let mut operations = Vec::with_capacity(plan.operations.len());
         for operation in &plan.operations {
@@ -735,7 +742,10 @@ impl WikiSource for FakeSource {
                     conflicts: if omitted {
                         Vec::new()
                     } else {
-                        vec![json!({"type": "body"})]
+                        conflicted_fields
+                            .iter()
+                            .map(|field| json!({"type": field}))
+                            .collect()
                     },
                     conflicts_omitted: omitted,
                     deletion_conflict: false,
@@ -837,6 +847,7 @@ impl WikiSource for FakeSource {
             tags: Vec::new(),
             aliases: Vec::new(),
             attributes: attributes.to_vec(),
+            extra: BTreeMap::new(),
             rev: 1,
             created: String::new(),
             created_at: 0,
@@ -23805,5 +23816,404 @@ fn focus_active_editor_falls_back_to_the_root_when_no_editor_is_available() {
         focused_node(),
         empty_state.root.get(),
         "no active tab still reserves a focus target"
+    );
+}
+
+#[test]
+fn reloading_after_a_conflicted_receipt_accepts_the_current_server_revision() {
+    let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+    let state = FolioState::new(source.clone(), true);
+    let mut ui = mount(state.clone());
+    let p1 = buffer_of(&state, "p1");
+    p1.text.set("local draft".to_owned());
+    state.on_buffer_change("p1", "local draft");
+    source.conflicted_accept.set(true);
+    state.save_active();
+    ui.update();
+    assert!(p1.conflict.get_untracked().is_some());
+    assert_eq!(p1.rev.get(), 1, "the draft keeps its base revision");
+    assert_eq!(p1.conflict.get_untracked().unwrap().current_rev, 2);
+
+    source.conflicted_accept.set(false);
+    source.external_save("p1", "server body");
+    state.reload_document("p1");
+    ui.update();
+    assert!(p1.conflict.get_untracked().is_none());
+    assert!(!p1.dirty.get());
+    assert_eq!(p1.text.get_untracked(), "server body");
+    assert_eq!(p1.rev.get(), 3);
+}
+
+#[test]
+fn reloading_a_conflict_at_the_current_revision_installs_a_changed_server_copy() {
+    let source = FakeSource::new(&[("p1", "Alpha", "first")]);
+    let state = FolioState::new(source.clone(), true);
+    let p1 = buffer_of(&state, "p1");
+    source.external_save("p1", "server body");
+    p1.text.set("local draft".to_owned());
+    state.on_buffer_change("p1", "local draft");
+    p1.basis_needs_check.set(true);
+    state.save_active();
+    assert!(p1.conflict.get_untracked().is_some());
+    assert_eq!(p1.rev.get(), 2);
+
+    state.reload_document("p1");
+    assert!(p1.conflict.get_untracked().is_none());
+    assert_eq!(p1.text.get_untracked(), "server body");
+    assert_eq!(p1.rev.get(), 2);
+}
+
+#[test]
+fn a_conflicted_receipt_does_not_dirty_a_reverted_body_or_force_it_on_title_resume() {
+    let source = FakeSource::new(&[("p1", "Old", "old body")]);
+    let runner = ManualRunner::new(true);
+    let state = FolioState::new_with_runner(source.clone(), true, runner.clone());
+    let buffer = buffer_of(&state, "p1");
+    buffer.text.set("local draft".to_owned());
+    state.on_buffer_change("p1", "local draft");
+    state.save_document("p1");
+    let plan = runner.plans.borrow()[0].clone();
+    // The user reverts to the committed body while the plan is in flight.
+    buffer.text.set("old body".to_owned());
+    buffer.restoring_text.set(true);
+    state.on_buffer_change("p1", "old body");
+    buffer.restoring_text.set(false);
+    assert!(!buffer.dirty.get());
+
+    source.conflicted_accept.set(true);
+    source.conflicted_fields.replace(vec!["title"]);
+    let receipt = source.save_plan(&plan).expect("conflicted receipt");
+    runner.push(SaveEvent::Plan {
+        request_id: plan.request_id.clone(),
+        result: Ok(receipt),
+    });
+    state.pump_save_events();
+    assert!(buffer.conflict.get_untracked().is_some());
+    assert!(
+        !buffer.dirty.get(),
+        "a conflicted receipt must not dirty a body that matches the committed one"
+    );
+    assert_eq!(buffer.rev.get(), 1, "the base revision is kept");
+
+    buffer.title_draft.set("New".to_owned());
+    source.conflicted_accept.set(false);
+    state.resume_save("p1");
+    assert!(
+        source.saves.borrow().is_empty(),
+        "a title-only conflict must not force the body to be written"
+    );
+    assert_eq!(
+        source.title_updates.borrow().as_slice(),
+        &[("p1".to_owned(), 2, "New".to_owned())]
+    );
+    assert_eq!(buffer.conflict.get_untracked(), None);
+}
+
+#[test]
+fn an_async_body_overwrite_continues_the_title_retry_after_the_receipt() {
+    let source = FakeSource::new(&[("p1", "Old", "old body")]);
+    let runner = ManualRunner::new(true);
+    let state = FolioState::new_with_runner(source.clone(), true, runner.clone());
+    let mut ui = mount(state.clone());
+    let buffer = buffer_of(&state, "p1");
+    buffer.text.set("local draft".to_owned());
+    state.on_buffer_change("p1", "local draft");
+    state.save_document("p1");
+    let first = runner.plans.borrow()[0].clone();
+    let conflict = source.conflict_error("p1", &["body", "title"]);
+    runner.push(SaveEvent::Plan {
+        request_id: first.request_id.clone(),
+        result: Err(conflict),
+    });
+    state.pump_save_events();
+    assert_eq!(
+        buffer.conflict.get_untracked().unwrap().fields,
+        vec![ConflictField::Body, ConflictField::Title]
+    );
+    buffer.title_draft.set("New".to_owned());
+    ui.update();
+
+    state.resume_save("p1");
+    assert_eq!(runner.bases.borrow().len(), 1);
+    let check_id = runner.bases.borrow()[0].1;
+    let workspace = source.workspace("p1").expect("fresh workspace");
+    runner.push(SaveEvent::Basis {
+        id: "p1".to_owned(),
+        check_id,
+        result: Box::new(Ok(workspace)),
+    });
+    state.pump_save_events();
+    assert_eq!(runner.plans.borrow().len(), 2);
+    let body_plan = runner.plans.borrow()[1].clone();
+    assert!(
+        source.title_updates.borrow().is_empty(),
+        "the title waits for the asynchronous body receipt"
+    );
+    let receipt = source.save_plan(&body_plan).expect("body save accepted");
+    runner.push(SaveEvent::Plan {
+        request_id: body_plan.request_id.clone(),
+        result: Ok(receipt),
+    });
+    state.pump_save_events();
+    assert_eq!(buffer.conflict.get_untracked(), None);
+    assert_eq!(
+        source.title_updates.borrow().as_slice(),
+        &[("p1".to_owned(), 2, "New".to_owned())]
+    );
+    assert_eq!(state.tabs.get_untracked()[0].title, "New");
+}
+
+#[test]
+fn a_title_conflict_rolls_back_the_heading_and_reload_reconciles_the_server() {
+    let source = FakeSource::new(&[("p1", "Old", "# Old\n\nbody")]);
+    let state = FolioState::new(source.clone(), true);
+    let mut ui = mount(state.clone());
+    let buffer = buffer_of(&state, "p1");
+    source.conflict_title.set(true);
+    submit_title(&mut ui, &state, "p1", "New");
+    assert!(buffer.conflict.get_untracked().is_some());
+    assert_eq!(
+        buffer.text.get_untracked(),
+        "# Old\n\nbody",
+        "the failed title's heading is rolled back"
+    );
+    assert!(buffer.dirty.get(), "the rollback is a pending local edit");
+    assert_eq!(
+        source.workspaces.borrow()["p1"].page.body,
+        "# New\n\nbody",
+        "the heading had already been saved before the title failed"
+    );
+
+    source.conflict_title.set(false);
+    state.reload_document("p1");
+    ui.update();
+    assert_eq!(buffer.conflict.get_untracked(), None);
+    assert_eq!(buffer.text.get_untracked(), "# Old\n\nbody");
+    assert!(!buffer.dirty.get());
+    assert_eq!(
+        source.workspaces.borrow()["p1"].page.body,
+        "# Old\n\nbody",
+        "the reload reconciliation saves the committed heading back"
+    );
+    assert_eq!(state.tabs.get_untracked()[0].title, "Old");
+}
+
+#[test]
+fn a_failed_title_update_restores_and_saves_the_old_heading() {
+    let source = FakeSource::new(&[("p1", "Old", "# Old\n\nbody")]);
+    let state = FolioState::new(source.clone(), true);
+    let mut ui = mount(state.clone());
+    let buffer = buffer_of(&state, "p1");
+    source.fail_title.set(true);
+    submit_title(&mut ui, &state, "p1", "New");
+    assert_eq!(
+        buffer.title_error.get_untracked().as_deref(),
+        Some("タイトルを変更できません")
+    );
+    assert_eq!(buffer.text.get_untracked(), "# Old\n\nbody");
+    assert!(
+        !buffer.dirty.get(),
+        "the rollback heading was saved back to the server"
+    );
+    assert_eq!(source.workspaces.borrow()["p1"].page.body, "# Old\n\nbody");
+    assert_eq!(source.workspaces.borrow()["p1"].page.title, "Old");
+    assert!(source.title_updates.borrow().is_empty());
+}
+
+#[test]
+fn stopping_retries_applies_a_deferred_subscription_change_and_advances_the_cursor() {
+    let source = FakeSource::new(&[("p1", "One", "old")]);
+    let save_runner = ManualRunner::new(true);
+    let sub_runner = ManualSubscriptionRunner::new();
+    let state = FolioState::new_with_runners(
+        source.clone(),
+        true,
+        save_runner.clone(),
+        sub_runner.clone(),
+    );
+    push_started(&sub_runner, "sub", "c1", false, 1);
+    state.pump_subscription_events();
+    let buffer = edit_buffer(&state, "p1", "draft");
+    state.save_document("p1");
+    assert!(save_runner.plans.borrow().len() == 1);
+    // Revert to the committed body while the plan is pending, so the buffer
+    // is clean when the deferred change is applied.
+    buffer.text.set("old".to_owned());
+    buffer.restoring_text.set(true);
+    state.on_buffer_change("p1", "old");
+    buffer.restoring_text.set(false);
+    assert!(!buffer.dirty.get());
+    let base = fake_content(&source, "p1");
+    let external = sub_variant(&base, "remote\n", "One", 2, "ext");
+    push_changes(
+        &sub_runner,
+        2,
+        vec![sub_change(&external)],
+        vec![Summary::from(&external)],
+    );
+    state.pump_subscription_events();
+    assert_eq!(
+        source
+            .subscription_checkpoint("wiki")
+            .map(|checkpoint| checkpoint.cursor)
+            .as_deref(),
+        Some("c1"),
+        "the deferred change keeps the persisted cursor behind"
+    );
+
+    state.stop_retrying();
+    assert_eq!(buffer.text.get_untracked(), "remote\n");
+    assert_eq!(
+        source
+            .subscription_checkpoint("wiki")
+            .map(|checkpoint| checkpoint.cursor)
+            .as_deref(),
+        Some("c2"),
+        "cancelling the pending write applies the deferred change and advances the cursor"
+    );
+    assert!(state.subscription_deferred.borrow().is_empty());
+}
+
+#[test]
+fn a_conflict_reload_under_ime_is_not_dropped_by_a_pre_existing_dirty_draft() {
+    let source = FakeSource::new(&[("p1", "One", "old body")]);
+    let state = FolioState::new(source.clone(), true);
+    let mut ui = mount(state.clone());
+    let p1 = buffer_of(&state, "p1");
+    p1.host.focus();
+    ui.update();
+    assert_eq!(focused_node(), p1.host.get());
+    p1.text.set("local draft".to_owned());
+    state.on_buffer_change("p1", "local draft");
+    assert!(p1.dirty.get());
+    ime_preedit(&mut ui, Some("にほ"));
+    assert!(p1.in_preedit());
+
+    source.external_save("p1", "new body");
+    p1.conflict_base_rev.set(1);
+    state.reload_document("p1");
+    ui.update();
+    assert_eq!(
+        p1.text.get_untracked(),
+        "local draft",
+        "the reload waits for the composition"
+    );
+
+    ime_preedit(&mut ui, None);
+    advance_ui(&mut ui, PREEDIT_SETTLE_MS);
+    assert_eq!(p1.text.get_untracked(), "new body");
+    assert_eq!(p1.rev.get(), 2);
+    assert!(!p1.dirty.get());
+    assert!(p1.conflict.get_untracked().is_none());
+}
+
+#[test]
+fn a_foreign_tag_or_alias_change_without_an_update_id_is_not_an_own_echo() {
+    let source = FakeSource::new(&[("p1", "One", "old")]);
+    let sub_runner = ManualSubscriptionRunner::new();
+    let state = FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+    push_started(&sub_runner, "sub", "c1", false, 1);
+    state.pump_subscription_events();
+    let buffer = edit_buffer(&state, "p1", "mine");
+    state.save_document("p1");
+    assert!(!buffer.dirty.get());
+
+    let base = fake_content(&source, "p1");
+    let mut changed = sub_variant(&base, "mine", "One", 3, "ext");
+    changed.update_id.clear();
+    changed.tags = vec!["remote".to_owned()];
+    changed.aliases = vec!["Alias".to_owned()];
+    changed.format = Some("hledger".to_owned());
+    changed.language = Some("ledger".to_owned());
+    changed.extra.insert("future".to_owned(), json!(1));
+    push_changes(
+        &sub_runner,
+        3,
+        vec![sub_change(&changed)],
+        vec![Summary::from(&changed)],
+    );
+    state.pump_subscription_events();
+    assert_eq!(*buffer.saved_tags.borrow(), vec!["remote".to_owned()]);
+    assert_eq!(*buffer.saved_aliases.borrow(), vec!["Alias".to_owned()]);
+    assert_eq!(*buffer.saved_format.borrow(), Some("hledger".to_owned()));
+    assert_eq!(*buffer.saved_language.borrow(), Some("ledger".to_owned()));
+    assert_eq!(buffer.saved_extra.borrow().get("future"), Some(&json!(1)));
+}
+
+#[test]
+fn closing_a_deleted_dirty_tab_keeps_its_draft_for_reopen() {
+    let source = FakeSource::new(&[("p1", "One", "old"), ("p2", "Two", "two")]);
+    let sub_runner = ManualSubscriptionRunner::new();
+    let state = FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+    push_started(&sub_runner, "sub", "c1", false, 1);
+    state.pump_subscription_events();
+    let buffer = edit_buffer(&state, "p1", "local draft");
+    push_changes(
+        &sub_runner,
+        2,
+        vec![SubscriptionChange {
+            id: "p1".to_owned(),
+            deleted: true,
+            content: None,
+            summary: None,
+            kinds: vec!["wiki".to_owned()],
+        }],
+        Vec::new(),
+    );
+    state.pump_subscription_events();
+    assert!(buffer.deleted.get());
+    assert!(buffer.dirty.get());
+
+    state.open("p2", "Two", "page", true);
+    let index = state.find_tab("p1").expect("p1 tab");
+    state.close_tab(index);
+    assert!(state.find_tab("p1").is_none());
+    assert!(
+        state.buffer("p1").is_some(),
+        "a deleted dirty draft is retained instead of silently discarded"
+    );
+    assert_eq!(
+        state.buffer("p1").unwrap().text.get_untracked(),
+        "local draft"
+    );
+
+    state.reopen_closed_tab();
+    assert!(state.find_tab("p1").is_some(), "the closed tab restores");
+    assert_eq!(buffer_of(&state, "p1").text.get_untracked(), "local draft");
+    assert!(buffer_of(&state, "p1").dirty.get());
+}
+
+#[test]
+fn closing_a_window_keeps_a_deleted_dirty_draft() {
+    let source = FakeSource::new(&[("p1", "One", "old")]);
+    let sub_runner = ManualSubscriptionRunner::new();
+    let state = FolioState::new_with_subscription_runner(source.clone(), true, sub_runner.clone());
+    push_started(&sub_runner, "sub", "c1", false, 1);
+    state.pump_subscription_events();
+    let buffer = edit_buffer(&state, "p1", "local draft");
+    push_changes(
+        &sub_runner,
+        2,
+        vec![SubscriptionChange {
+            id: "p1".to_owned(),
+            deleted: true,
+            content: None,
+            summary: None,
+            kinds: vec!["wiki".to_owned()],
+        }],
+        Vec::new(),
+    );
+    state.pump_subscription_events();
+    assert!(buffer.deleted.get() && buffer.dirty.get());
+
+    assert!(state.close_window());
+    assert_eq!(state.windows.borrow().len(), 0);
+    assert!(
+        state.buffer("p1").is_some(),
+        "the deleted dirty draft stays available instead of being dropped"
+    );
+    assert_eq!(
+        state.buffer("p1").unwrap().text.get_untracked(),
+        "local draft"
     );
 }
