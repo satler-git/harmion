@@ -1,3 +1,4 @@
 [bindings.kotlin]
 package_name = "org.harmion.folio.core"
 cdylib_name = "folio_core"
+android = true
