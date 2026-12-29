@@ -21,6 +21,7 @@ use std::{
         atomic::{AtomicU8, Ordering},
     },
     task::{Context as TaskContext, Poll},
+    time::Duration,
 };
 #[cfg(unix)]
 use tokio::{
@@ -28,10 +29,17 @@ use tokio::{
     net::{UnixListener, UnixStream},
     sync::{Semaphore, mpsc, watch},
     task::{AbortHandle, JoinSet},
+    time::{Instant, sleep_until, timeout},
 };
 
 #[cfg(unix)]
 const CONNECTION_LIMIT: usize = 32;
+#[cfg(unix)]
+const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(unix)]
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[cfg(unix)]
 pub async fn serve<S: Store + Send + 'static>(
@@ -88,17 +96,38 @@ async fn read_frame(
     reader: &mut tokio::net::unix::OwnedReadHalf,
 ) -> Result<Option<Vec<u8>>, Error> {
     let mut length = [0u8; 4];
-    match reader.read_exact(&mut length).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+    // Wait for the first byte without a per-frame deadline; the connection
+    // idle timer closes sockets that never start a frame.
+    let mut first = [0u8; 1];
+    match reader.read(&mut first).await {
+        Ok(0) => return Ok(None),
+        Ok(_) => length[0] = first[0],
         Err(error) => return Err(error.into()),
     }
-    let length = u32::from_be_bytes(length) as usize;
-    if length == 0 || length > MAX_FRAME_BYTES - 4 {
-        return Err(transport("invalid management frame length"));
-    }
-    let mut bytes = vec![0u8; length];
-    reader.read_exact(&mut bytes).await?;
+    let bytes = timeout(FRAME_READ_TIMEOUT, async {
+        reader.read_exact(&mut length[1..]).await?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length == 0 || length > MAX_FRAME_BYTES - 4 {
+            return Err(transport("invalid management frame length"));
+        }
+        // Grow with the bytes actually received instead of allocating the
+        // declared length up front.
+        let mut bytes = Vec::with_capacity(length.min(8 * 1024));
+        let mut buffer = [0u8; 8 * 1024];
+        let mut remaining = length;
+        while remaining > 0 {
+            let want = remaining.min(buffer.len());
+            let read = reader.read(&mut buffer[..want]).await?;
+            if read == 0 {
+                return Err(transport("management frame truncated"));
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+            remaining -= read;
+        }
+        Ok::<_, Error>(bytes)
+    })
+    .await
+    .map_err(|_| transport("management frame read timed out"))??;
     Ok(Some(bytes))
 }
 
@@ -306,13 +335,31 @@ async fn run_operation<S: Store + Send + 'static>(
         )
         .await;
     }
-    let outcome = if operation == "export" {
-        run_export(context, id, &frames, &state)
-            .await
-            .map(|()| json!({"exported": true}))
+    let export_audit_body = if operation == "export" {
+        request.body.clone()
     } else {
-        management::dispatch(&context, operation, request.body, owner_authorized).await
+        Vec::new()
     };
+    let outcome = timeout(OPERATION_TIMEOUT, async {
+        if operation == "export" {
+            run_export(context.clone(), id, &frames, &state)
+                .await
+                .map(|()| json!({"exported": true}))
+        } else {
+            management::dispatch(&context, operation, request.body, owner_authorized).await
+        }
+    })
+    .await
+    .unwrap_or(Err(Error::Timeout));
+    if operation == "export" {
+        management::record_outcome(
+            &context.store,
+            operation,
+            &export_audit_body,
+            outcome.is_ok(),
+        )
+        .await;
+    }
     if state
         .compare_exchange(OP_RUNNING, OP_FINISHED, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -391,6 +438,7 @@ async fn connection<S: Store + Send + 'static>(
     let mut queue: VecDeque<DecodedRequest> = VecDeque::new();
     let mut active: Option<ActiveOperation> = None;
     let mut subscriptions: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut idle_deadline = Instant::now() + IDLE_TIMEOUT;
 
     let start_next = |queue: &mut VecDeque<DecodedRequest>,
                       active: &mut Option<ActiveOperation>| {
@@ -419,6 +467,7 @@ async fn connection<S: Store + Send + 'static>(
             tokio::select! {
                 raw = reader_rx.recv() => {
                     let Some(raw) = raw else { break; };
+                    idle_deadline = Instant::now() + IDLE_TIMEOUT;
                     let decoded = match decode_request(raw) {
                         Ok(decoded) => decoded,
                         Err(response) => {
@@ -531,6 +580,7 @@ async fn connection<S: Store + Send + 'static>(
                 }
                 completed = done_rx.recv() => {
                     let Some(id) = completed else { break; };
+                    idle_deadline = Instant::now() + IDLE_TIMEOUT;
                     if active.as_ref().is_some_and(|active| active.id == id) {
                         active.take();
                         start_next(&mut queue, &mut active);
@@ -538,6 +588,7 @@ async fn connection<S: Store + Send + 'static>(
                 }
                 event = events_rx.recv() => {
                     let Some(event) = event else { break; };
+                    idle_deadline = Instant::now() + IDLE_TIMEOUT;
                     if !subscriptions.contains_key(&event.id) {
                         continue;
                     }
@@ -549,6 +600,14 @@ async fn connection<S: Store + Send + 'static>(
                             json!({"topic": "changes", "sequence": event.sequence}),
                         ),
                     ).await?;
+                }
+                _ = sleep_until(idle_deadline) => {
+                    if active.is_some() || !subscriptions.is_empty() {
+                        idle_deadline = Instant::now() + IDLE_TIMEOUT;
+                    } else {
+                        tracing::debug!("management connection idle timeout");
+                        break;
+                    }
                 }
             }
         }
@@ -712,3 +771,47 @@ fn _assert_poll_types(
 #[cfg(unix)]
 #[allow(dead_code)]
 fn _unused_io(_: &dyn io::Write) {}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixStream;
+
+    #[tokio::test]
+    async fn read_frame_reads_incrementally_and_rejects_truncated_large_frames() {
+        let (mut writer, peer) = UnixStream::pair().unwrap();
+        let (mut reader, _) = peer.into_split();
+        let payload = vec![7u8; 32 * 1024];
+        let expected = payload.clone();
+        let task = tokio::spawn(async move {
+            writer
+                .write_all(&(payload.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            for chunk in payload.chunks(1024) {
+                writer.write_all(chunk).await.unwrap();
+                writer.flush().await.unwrap();
+            }
+        });
+        let frame = read_frame(&mut reader).await.unwrap().unwrap();
+        assert_eq!(frame, expected);
+        task.await.unwrap();
+
+        // A huge declared length followed by EOF must fail without waiting for
+        // the full declared frame or preallocating it.
+        let (mut writer, peer) = UnixStream::pair().unwrap();
+        let (mut reader, _) = peer.into_split();
+        writer
+            .write_all(&((MAX_FRAME_BYTES - 4) as u32).to_be_bytes())
+            .await
+            .unwrap();
+        writer.write_all(&[1, 2, 3]).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let error = tokio::time::timeout(FRAME_READ_TIMEOUT, read_frame(&mut reader))
+            .await
+            .expect("truncated frame must fail promptly")
+            .unwrap_err();
+        assert!(error.to_string().contains("truncated"));
+    }
+}

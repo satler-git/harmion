@@ -13,11 +13,8 @@ const SECOND: i64 = 1_000_000;
 const CODE_TTL: i64 = 60 * SECOND;
 pub const ACCESS_TTL_SECONDS: i64 = 10 * 60;
 const FAMILY_TTL: i64 = 30 * 24 * 60 * 60 * SECOND;
-/// A client can lose a refresh response (timeout, suspend, node restart) and
-/// retry with the token it still has. The retry must not look like theft, so a
-/// token consumed this recently may be replayed once more for the same family.
-/// The window is shorter than the access-token lifetime and only covers the
-/// rotation the client just missed.
+/// Retained for API compatibility with older callers. Consumed refresh tokens
+/// are never replayed: any second presentation revokes the whole family.
 pub const REFRESH_REPLAY_GRACE: i64 = 120 * SECOND;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -126,25 +123,21 @@ pub fn refresh(
         let now = host.now_micros();
         let digest = digest(b"refresh", refresh);
         let token = tx.oauth_refresh(digest)?.ok_or(Error::OAuthInvalidGrant)?;
-        if token.app != client || token.expires_at <= now {
+        if token.app != client {
+            return Err(Error::OAuthInvalidGrant);
+        }
+        if token.used {
+            // Strict single rotation: a consumed refresh token is never
+            // accepted again, so a replayed token cannot fork the family or
+            // mint an independent pair. Revoke the whole family immediately.
+            tx.revoke_oauth_family(token.family)?;
+            return Ok(None);
+        }
+        if token.expires_at <= now {
             return Err(Error::OAuthInvalidGrant);
         }
         let app = active_app(tx, client, now)?;
-        if token.used {
-            // The refresh token rotates on every use. Presenting a consumed
-            // token again is normally reuse and revokes the family, but a
-            // client that lost the response keeps the old token and retries:
-            // treat a second presentation inside the grace window as that
-            // retry and issue a fresh pair for the same family.
-            let replayed =
-                token.used_at > 0 && now.saturating_sub(token.used_at) <= REFRESH_REPLAY_GRACE;
-            if !replayed {
-                tx.revoke_oauth_family(token.family)?;
-                return Ok(None);
-            }
-        } else {
-            tx.consume_oauth_refresh(digest, now)?;
-        }
+        tx.consume_oauth_refresh(digest, now)?;
         tx.prune_oauth(now)?;
         Ok(Some(issue_tokens(
             tx,
@@ -254,17 +247,17 @@ pub fn exchange_connection_code(
         let now = host.now_micros();
         let digest = digest(b"code", code);
         let stored = tx.oauth_code(digest)?.ok_or(Error::OAuthInvalidGrant)?;
-        if stored.client != client
-            || stored.expires_at <= now
-            || stored.generation != tx.grant_generation(client)?
-        {
+        if stored.client != client {
             return Err(Error::OAuthInvalidGrant);
         }
-        let app = active_app(tx, client, now)?;
         if let Some(family) = stored.family {
             tx.revoke_oauth_family(family)?;
             return Ok(None);
         }
+        if stored.expires_at <= now || stored.generation != tx.grant_generation(client)? {
+            return Err(Error::OAuthInvalidGrant);
+        }
+        let app = active_app(tx, client, now)?;
         let family = host.random_bytes()?;
         let expires = now.saturating_add(FAMILY_TTL).min(app.expires_at);
         tx.prune_oauth(now)?;
