@@ -9,17 +9,18 @@
 use std::{
     collections::BTreeSet,
     fmt,
-    path::Path,
-    sync::OnceLock,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use harmion_client::protocol::interpreter::ProviderId;
 use harmion_client::protocol::{self, ConnectionInfo, FilterSpec};
-use harmion_client::{Error as ClientError, OAuthTokens, ProtectedDir};
+use harmion_client::{
+    CredentialSource, Error as ClientError, OAuthTokens, ProtectedDir, RefreshGate,
+    StoredCredential, parse_scope,
+};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, MutexGuard};
 
 pub const CREDENTIALS_FILE: &str = "credentials.json";
 pub const CONNECTION_FILE: &str = "connection.json";
@@ -28,18 +29,51 @@ const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 /// Refresh shortly before the node would reject the access token.
 pub const REFRESH_SKEW_SECONDS: i64 = 60;
 
-/// Serializes refresh-token rotations inside this process. The node rotates the
-/// refresh token on every use and treats a consumed token presented after the
-/// replay grace window as theft, revoking the whole token family. Every
-/// component that may refresh (the node adapter, the subscription pump and the
-/// provider attach loops) must reload the credentials from disk and refresh
-/// while holding this gate.
-static REFRESH_GATE: OnceLock<Mutex<()>> = OnceLock::new();
+/// The process-wide refresh gate shared by the node adapter, subscriptions and
+/// Provider WebSocket reconnects. The node rotates the refresh token on every
+/// use and treats a consumed token presented after the replay grace window as
+/// theft, revoking the whole token family, so every component that may refresh
+/// must resolve credentials through this one gate.
+pub(crate) fn shared_refresh_gate() -> RefreshGate {
+    RefreshGate::shared()
+}
 
-/// Acquire the in-process refresh gate. Sync callers (`NodeAdapter`) run this
-/// future on their own runtime; async callers await it directly.
-pub(crate) async fn refresh_gate() -> MutexGuard<'static, ()> {
-    REFRESH_GATE.get_or_init(|| Mutex::new(())).lock().await
+/// Reads and writes `<node>/credentials.json` for [`RefreshGate`]. The gate
+/// reloads on every entry, so a rotation performed by another component is
+/// adopted without presenting the old refresh token again.
+#[derive(Clone, Debug)]
+pub struct FileCredentialSource {
+    dir: PathBuf,
+}
+
+impl FileCredentialSource {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+}
+
+impl CredentialSource for FileCredentialSource {
+    fn load(&self) -> Result<StoredCredential, ClientError> {
+        let credentials = Credentials::load(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        Ok(StoredCredential {
+            client_id: credentials.client_id,
+            access_token: credentials.access_token,
+            refresh_token: credentials.refresh_token,
+        })
+    }
+
+    fn save(&self, tokens: &OAuthTokens) -> Result<(), ClientError> {
+        let mut credentials =
+            Credentials::load(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        credentials.apply_refresh(tokens.clone(), now_seconds());
+        credentials
+            .save(&self.dir)
+            .map_err(|_| ClientError::InvalidResponse)
+    }
+}
+
+pub(crate) fn credential_source(dir: &Path) -> Arc<FileCredentialSource> {
+    Arc::new(FileCredentialSource::new(dir))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,19 +123,6 @@ pub enum WriteAccess {
 }
 
 impl Credentials {
-    pub fn provider_bindings(&self) -> Vec<ProviderBinding> {
-        if !self.providers.is_empty() {
-            return self.providers.clone();
-        }
-        self.provider_id
-            .map(|id| ProviderBinding {
-                name: "wiki/outline".to_owned(),
-                provider_id: harmion_client::protocol::hex(&id.0),
-            })
-            .into_iter()
-            .collect()
-    }
-
     pub fn load(dir: &Path) -> Result<Self, String> {
         let directory = ProtectedDir::open(dir).map_err(|error| {
             format!(
@@ -197,7 +218,29 @@ impl Credentials {
     }
 
     pub fn write_access(&self) -> WriteAccess {
-        parse_write_access(&self.scope)
+        match parse_scope(&self.scope) {
+            Ok(grants) => match grants.write {
+                Some(FilterSpec::All) => WriteAccess::All,
+                Some(FilterSpec::Kinds { kinds }) => {
+                    let kinds = kinds.into_iter().collect::<BTreeSet<_>>();
+                    if kinds.is_empty() {
+                        WriteAccess::None
+                    } else {
+                        WriteAccess::Kinds(kinds)
+                    }
+                }
+                None => WriteAccess::None,
+            },
+            Err(_) => WriteAccess::None,
+        }
+    }
+
+    /// Interpreter v2 namespace patterns granted to this app. `parse_scope`
+    /// rejects malformed patterns, so an unreadable scope grants nothing.
+    pub fn provide_patterns(&self) -> Vec<String> {
+        parse_scope(&self.scope)
+            .map(|grants| grants.provide_patterns)
+            .unwrap_or_default()
     }
 
     /// Kind names that the current grant does not allow this app to write.
@@ -223,34 +266,6 @@ impl Credentials {
         self.refresh_token = tokens.refresh_token;
         self.expires_at = now_seconds.saturating_add(tokens.expires_in);
         self.scope = tokens.scope;
-    }
-}
-
-fn parse_write_access(scope: &str) -> WriteAccess {
-    let mut kinds = BTreeSet::new();
-    let mut found = false;
-    for grant in scope.split_whitespace() {
-        if grant == "write:all" {
-            return WriteAccess::All;
-        }
-        let Some(encoded) = grant.strip_prefix("write:kind:") else {
-            continue;
-        };
-        let Ok(decoded) = URL_SAFE_NO_PAD.decode(encoded) else {
-            continue;
-        };
-        let Ok(kind) = String::from_utf8(decoded) else {
-            continue;
-        };
-        if !kind.is_empty() {
-            kinds.insert(kind);
-            found = true;
-        }
-    }
-    if found {
-        WriteAccess::Kinds(kinds)
-    } else {
-        WriteAccess::None
     }
 }
 
@@ -283,13 +298,6 @@ pub fn connection_info(dir: &Path) -> Result<ConnectionInfo, String> {
         )
     })?;
     Ok(info)
-}
-
-/// Return true exactly once for a 401: the caller refreshes and retries. A
-/// second 401 means the refreshed credential is also rejected (revoked app or
-/// grant change), so it must be surfaced as a re-connect error.
-pub fn retry_after_unauthorized(attempt: u32, error: &ClientError) -> bool {
-    attempt == 0 && error.is_status(401)
 }
 
 /// Map a refresh failure to an actionable message. `invalid_grant` (and a bare
@@ -424,7 +432,7 @@ mod tests {
         ];
         value.save(&directory.path).unwrap();
         let loaded = Credentials::load(&directory.path).unwrap();
-        assert_eq!(loaded.provider_bindings(), value.providers);
+        assert_eq!(loaded.providers, value.providers);
     }
 
     #[test]
@@ -501,15 +509,6 @@ mod tests {
             credentials.missing_write_kinds(["wiki".to_owned()].iter()),
             ["wiki".to_owned()]
         );
-    }
-
-    #[test]
-    fn only_the_first_401_retries() {
-        assert!(retry_after_unauthorized(0, &ClientError::api_status(401)));
-        assert!(!retry_after_unauthorized(1, &ClientError::api_status(401)));
-        assert!(!retry_after_unauthorized(0, &ClientError::api_status(403)));
-        assert!(!retry_after_unauthorized(0, &ClientError::api_status(410)));
-        assert!(!retry_after_unauthorized(0, &ClientError::api_status(429)));
     }
 
     #[test]

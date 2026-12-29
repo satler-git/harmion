@@ -30,36 +30,32 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
         options.write_kind
     };
     // One connection registers every built-in Provider manifest by default.
-    let registrations = provider_loop::registrations_for_connect(
+    let registrations = provider_loop::manifests_for_connect(
         options.provide,
         options.no_provider,
         options.provider_name.as_deref(),
     )?;
-    let registered_names = registrations
-        .iter()
-        .map(|manifest| manifest.name.clone())
-        .collect::<Vec<_>>();
-    let provide_names = if options.provide {
-        provider_loop::requested_provide_names(
-            registered_names.first().map(String::as_str),
-            &options.provide_name,
-        )?
+    let provide_patterns = provider_loop::provide_patterns_for_connect(
+        options.provide,
+        options.provider_name.as_deref(),
+        &options.provide_name,
+    );
+    let call_patterns = if options.call {
+        vec!["*".to_owned()]
     } else {
         Vec::new()
     };
     let grants = GrantSpec {
         read: auth::filter_spec(options.read_all, read_kind.clone()),
         write: auth::filter_spec(options.write_all, write_kind.clone()),
-        call: options.call,
-        provide: options.provide,
-        provide_names,
+        provide_patterns,
+        call_patterns,
     };
     let offer = ConnectionOffer {
         version: harmion_client::protocol::connect::CONNECTION_VERSION,
         name: options.name,
         client_id: None,
         grants,
-        provider: None,
         providers: registrations.clone(),
         provider_replace: false,
     };
@@ -495,11 +491,9 @@ mod tests {
             grants: GrantSpec {
                 read: Some(harmion_client::protocol::FilterSpec::All),
                 write: None,
-                call: true,
-                provide: true,
-                provide_names: Vec::new(),
+                provide_patterns: vec!["wiki/*".to_owned()],
+                call_patterns: vec!["*".to_owned()],
             },
-            provider: None,
             providers: Vec::new(),
             provider_replace: false,
         }
