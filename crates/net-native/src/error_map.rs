@@ -25,15 +25,21 @@ fn node_parts(error: &N) -> (StatusCode, &'static str) {
         N::ResponseTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "response_too_large"),
         N::QueryItemTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "query_item_too_large"),
         N::InterpreterNameConflict => (StatusCode::CONFLICT, "interpreter_name_conflict"),
-        N::InterpreterNotApproved => (StatusCode::FORBIDDEN, "interpreter_not_approved"),
-        N::InterpreterProviderMismatch => (StatusCode::FORBIDDEN, "interpreter_provider_mismatch"),
+        N::InterpreterNotApproved => (StatusCode::CONFLICT, "interpreter_not_approved"),
+        N::InterpreterProviderMismatch => (StatusCode::FORBIDDEN, "forbidden"),
         N::InterpreterUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "interpreter_unavailable"),
         N::InterpreterCapacity => (StatusCode::TOO_MANY_REQUESTS, "interpreter_capacity"),
         N::InterpreterCancelled => (StatusCode::CONFLICT, "interpreter_cancelled"),
+        N::InterpreterMismatch => (StatusCode::CONFLICT, "interpreter_mismatch"),
+        N::InvocationIdConflict => (StatusCode::CONFLICT, "invocation_id_conflict"),
         N::InterpreterInputTooLarge => {
             (StatusCode::PAYLOAD_TOO_LARGE, "interpreter_input_too_large")
         }
         N::InterpreterInvalidResponse => (StatusCode::BAD_GATEWAY, "interpreter_invalid_response"),
+        N::InterpreterBufferExhausted => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "interpreter_buffer_exhausted",
+        ),
         N::InterpreterTimeout => (StatusCode::GATEWAY_TIMEOUT, "interpreter_timeout"),
         N::Unsupported => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
         N::OwnerAssertionRequired => (StatusCode::FORBIDDEN, "owner_assertion_required"),

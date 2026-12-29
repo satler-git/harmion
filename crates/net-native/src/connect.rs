@@ -236,20 +236,11 @@ fn format_scope(grants: &Grants) -> String {
             None => {}
         }
     }
-    if grants.call {
-        scopes.push("call".into());
+    for pattern in &grants.call_patterns {
+        scopes.push(format!("call:{}", URL_SAFE_NO_PAD.encode(pattern)));
     }
-    if grants.provide {
-        if grants.provide_names.is_empty() {
-            scopes.push("provide:all".into());
-        } else {
-            scopes.extend(
-                grants
-                    .provide_names
-                    .iter()
-                    .map(|name| format!("provide:{}", URL_SAFE_NO_PAD.encode(name))),
-            );
-        }
+    for pattern in &grants.provide_patterns {
+        scopes.push(format!("provide:{}", URL_SAFE_NO_PAD.encode(pattern)));
     }
     scopes.join(" ")
 }
@@ -293,12 +284,14 @@ pub(crate) async fn handle_admin<S: Store + Send + 'static>(
             let id = harmion_protocol::connect::connection_id(&request.connection_id)?;
             let allow = request.allow;
             let replace = request.replace;
+            let expected_manifest_digests = request.expected_manifest_digests;
             let expires_at = request
                 .expires_at
                 .as_deref()
                 .map(str::parse::<i64>)
                 .transpose()
                 .map_err(|_| harmion_node::Error::InvalidRequest)?;
+            let before = crate::interpreter::Service::snapshot_registrations(store).await?;
             let result = store
                 .run(move |s| {
                     node_connect::approve(
@@ -306,17 +299,34 @@ pub(crate) async fn handle_admin<S: Store + Send + 'static>(
                         &mut SystemHost,
                         actor.clone(),
                         id,
-                        allow,
-                        replace,
-                        expires_at,
+                        node_connect::ApprovalOptions {
+                            allow,
+                            replace,
+                            expires_at,
+                            expected_manifest_digests: expected_manifest_digests.as_ref(),
+                        },
                     )
                 })
                 .await?;
-            for provider in &result.replaced_providers {
-                store.interpreter.close_provider(*provider);
+            let after = crate::interpreter::Service::snapshot_registrations(store).await?;
+            store
+                .interpreter
+                .record_registry_diff(&before, &after)
+                .await;
+            if let Some(app) = result.app
+                && let Some(grants) = result.grants.clone()
+            {
+                store.interpreter.record_app_grants_change(app);
+                store
+                    .interpreter
+                    .app_changed(store, app, &grants, false)
+                    .await;
             }
-            if let (Some(app), Some(grants)) = (result.app, result.grants.clone()) {
-                store.notify_app_changed(app, &grants, false).await?;
+            store
+                .interpreter
+                .apply_detach_targets(store, &result.detached)
+                .await;
+            if result.app.is_some() {
                 store.changes.send_replace(());
             }
             let provider_ids = result
@@ -396,36 +406,41 @@ mod tests {
     use super::*;
     use harmion_node::access::Grants;
     use harmion_protocol::connect::{ConnectionId, ConnectionStatus};
-    use harmion_protocol::interpreter::{DefaultQuery, ProviderRegistration};
+    use harmion_protocol::interpreter::{ProviderManifest, RuntimeKind};
 
-    fn registration(name: &str) -> ProviderRegistration {
-        ProviderRegistration {
+    fn manifest(name: &str) -> ProviderManifest {
+        ProviderManifest {
+            contract_version: harmion_protocol::interpreter::CONTRACT_VERSION,
             name: name.into(),
-            contract_version: 1,
+            title: "Title".into(),
+            description: "Description".into(),
+            reads: vec!["ledger".into()],
             input_schema: json!({"type": "object"}),
             output_schema: json!({"type": "object"}),
-            default_query: Some(DefaultQuery {
-                kinds: vec!["ledger".into()],
+            examples: None,
+            max_concurrency: None,
+            runtime: Some(harmion_protocol::interpreter::ManifestRuntime {
+                kind: RuntimeKind::ExternalProcess,
+                instance_id: None,
             }),
         }
     }
 
     #[test]
     fn connection_json_lists_every_provider_and_keeps_the_legacy_first() {
-        let providers = vec![registration("ledger/balance"), registration("wiki/outline")];
+        let providers = vec![manifest("ledger/balance"), manifest("wiki/outline")];
         let mut request = node_connect::ConnectionRequest {
             id: ConnectionId([1; 32]),
             secret_verifier: [0; 32],
             name: "Multi provider app".into(),
-            redirect: "http://127.0.0.1:43123/callback".into(),
-            web_origin: Some("http://127.0.0.1:43123".into()),
+            redirect: String::new(),
+            web_origin: None,
             client: None,
             challenge: [2; 32],
-            state: "state".into(),
+            state: String::new(),
             grants: Grants {
-                call: true,
-                provide: true,
-                provide_names: ["ledger/balance", "wiki/outline"]
+                call_patterns: vec!["ledger/*".into(), "wiki/*".into()],
+                provide_patterns: ["ledger/balance", "wiki/outline"]
                     .into_iter()
                     .map(str::to_owned)
                     .collect(),
@@ -450,8 +465,12 @@ mod tests {
             json!(["ledger/balance", "wiki/outline"])
         );
         assert_eq!(
-            value["grants"]["provide_names"],
+            value["grants"]["provide_patterns"],
             json!(["ledger/balance", "wiki/outline"])
+        );
+        assert_eq!(
+            value["grants"]["call_patterns"],
+            json!(["ledger/*", "wiki/*"])
         );
         assert_eq!(value["provider_replace"], true);
         assert_eq!(value["active"], false);

@@ -256,24 +256,9 @@ impl<S: Store + Send + 'static> SharedStore<S> {
         .await
     }
 
-    /// Re-evaluate live Provider sessions after any grant change. The node
-    /// transaction reconciles stored registrations; this closes the runtime
-    /// sessions and fails in-flight calls for names that are no longer allowed.
-    pub(crate) async fn notify_app_changed(
-        &self,
-        app: harmion_protocol::AppId,
-        grants: &harmion_node::access::Grants,
-        revoked: bool,
-    ) -> Result<(), Error> {
-        let snapshot = grants.clone();
-        let disallowed = self
-            .run(move |store| {
-                harmion_node::interpreter::registry::disallowed_providers(store, app, &snapshot)
-            })
-            .await?;
-        self.interpreter
-            .app_changed(app, grants, revoked, &disallowed);
-        Ok(())
+    /// Shorten the Provider WebSocket Ping/Pong heartbeat timings (tests).
+    pub fn set_provider_heartbeat(&self, ping: std::time::Duration, pong: std::time::Duration) {
+        self.interpreter.set_heartbeat(ping, pong);
     }
 
     pub(crate) fn round_lock(

@@ -1,49 +1,49 @@
 use super::*;
 
 #[test]
-fn provider_queue_is_bounded() {
-    let (tx, _rx) = mpsc::channel(PROVIDER_QUEUE_DEPTH);
-    for _ in 0..PROVIDER_QUEUE_DEPTH {
-        tx.try_send(ProviderCommand::Close).unwrap();
-    }
+fn buffer_budget_reservations_are_released_on_drop() {
+    let budget = Arc::new(BufferBudget::new(8));
+    let first = budget.try_reserve(5).expect("within budget");
     assert!(
-        tx.try_send(ProviderCommand::Close).is_err(),
-        "a Provider that does not read must not grow its queue"
+        budget.try_reserve(4).is_none(),
+        "8 byte budget must reject 5+4"
     );
+    let second = budget.try_reserve(3).expect("exact budget");
+    drop(first);
+    assert!(budget.try_reserve(5).is_some());
+    drop(second);
+    assert_eq!(budget.used.load(Ordering::Acquire), 0);
 }
 
 #[test]
-fn name_narrowing_closes_only_disallowed_sessions() {
-    let service = Service::new();
-    let app = AppId([1; 32]);
-    let allowed = ProviderId([2; 32]);
-    let denied = ProviderId([3; 32]);
-    let (allowed_tx, mut allowed_rx) = mpsc::channel(PROVIDER_QUEUE_DEPTH);
-    let (denied_tx, mut denied_rx) = mpsc::channel(PROVIDER_QUEUE_DEPTH);
-    {
-        let mut inner = service.lock().unwrap();
-        inner.sessions.attach(allowed, app, 1);
-        inner.sessions.attach(denied, app, 2);
-        inner
-            .senders
-            .insert(allowed, SenderEntry { tx: allowed_tx });
-        inner.senders.insert(denied, SenderEntry { tx: denied_tx });
-    }
-    let grants = Grants {
-        provide: true,
-        provide_names: ["allowed/name".to_string()].into(),
-        ..Grants::default()
-    };
-    service.app_changed(app, &grants, false, &[denied]);
-    {
-        let inner = service.lock().unwrap();
-        assert!(inner.sessions.is_connected(allowed));
-        assert!(!inner.sessions.is_connected(denied));
-    }
-    assert!(matches!(denied_rx.try_recv(), Ok(ProviderCommand::Close)));
-    assert!(allowed_rx.try_recv().is_err());
-
-    service.app_changed(app, &Grants::default(), false, &[]);
-    assert!(!service.lock().unwrap().sessions.is_connected(allowed));
-    assert!(matches!(allowed_rx.try_recv(), Ok(ProviderCommand::Close)));
+fn watch_events_filter_invisible_provider_activity() {
+    let inner = Inner::new("00".repeat(32));
+    let caller = AppId([1; 32]);
+    let other = AppId([2; 32]);
+    let patterns = vec!["wiki/*".to_owned()];
+    let mut inner = inner;
+    inner.record_event(WatchEventKind::Provider {
+        owner_app: other,
+        name: "wiki/a".into(),
+        was_approved: false,
+        is_approved: true,
+    });
+    let (sequence, changed) = inner.visible_state(caller, &patterns, 0);
+    assert!(changed);
+    assert_eq!(sequence, 1);
+    // An invisible provider's registration must not leak a visible change.
+    inner.record_event(WatchEventKind::Provider {
+        owner_app: other,
+        name: "ledger/a".into(),
+        was_approved: false,
+        is_approved: true,
+    });
+    let (sequence, changed) = inner.visible_state(caller, &patterns, 1);
+    assert!(!changed);
+    assert_eq!(sequence, 1);
+    // The caller's own call_patterns change is visible.
+    inner.record_event(WatchEventKind::AppGrants { app: caller });
+    let (sequence, changed) = inner.visible_state(caller, &patterns, 1);
+    assert!(changed);
+    assert_eq!(sequence, 3);
 }

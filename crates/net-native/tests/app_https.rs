@@ -182,9 +182,8 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
                 grants: GrantSpec {
                     read: Some(FilterSpec::All),
                     write: None,
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: Vec::new(),
                 },
                 expires_at: i64::MAX.to_string(),
             })
@@ -291,9 +290,8 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
                 grants: GrantSpec {
                     read: Some(FilterSpec::All),
                     write: None,
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: Vec::new(),
                 },
                 revoked: true,
                 expires_at: None,
@@ -400,9 +398,8 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
                 grants: GrantSpec {
                     read: Some(FilterSpec::All),
                     write: Some(FilterSpec::All),
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: Vec::new(),
                 },
                 expires_at: i64::MAX.to_string(),
             })
@@ -540,9 +537,8 @@ async fn pinned_app_api_save_replay_permissions_and_revocation() {
                 grants: GrantSpec {
                     read: None,
                     write: Some(FilterSpec::All),
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: Vec::new(),
                 },
                 revoked: false,
                 expires_at: None,
@@ -1101,9 +1097,8 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
                 grants: GrantSpec {
                     read: Some(FilterSpec::All),
                     write: None,
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: Vec::new(),
                 },
                 expires_at: i64::MAX.to_string(),
             })
@@ -1134,9 +1129,8 @@ async fn search_api_exposes_fields_pagination_and_validation_errors() {
                 grants: GrantSpec {
                     read: None,
                     write: Some(FilterSpec::All),
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: Vec::new(),
                 },
                 expires_at: i64::MAX.to_string(),
             })

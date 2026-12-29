@@ -167,9 +167,8 @@ impl AppServer {
         let grants = GrantSpec {
             read: read.then_some(FilterSpec::All),
             write: write.then_some(FilterSpec::All),
-            call: false,
-            provide: false,
-            provide_names: Vec::new(),
+            provide_patterns: Vec::new(),
+            call_patterns: Vec::new(),
         };
         let issued = self
             .owner
@@ -492,9 +491,8 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
                 grants: GrantSpec {
                     read: Some(FilterSpec::All),
                     write: None,
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: Vec::new(),
                 },
                 revoked: true,
                 expires_at: None,
@@ -529,9 +527,8 @@ async fn frontier_tracks_local_log_validation_and_permissions() {
                 grants: GrantSpec {
                     read: Some(FilterSpec::All),
                     write: None,
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: Vec::new(),
                 },
                 expires_at: expires_at.to_string(),
             })
@@ -647,9 +644,8 @@ async fn frontier_wait_wakes_on_peer_page_commit_and_revocation() {
                 grants: GrantSpec {
                     read: Some(FilterSpec::All),
                     write: None,
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: Vec::new(),
                 },
                 revoked: true,
                 expires_at: None,
@@ -679,9 +675,8 @@ async fn frontier_wait_wakes_on_peer_page_commit_and_revocation() {
                 grants: GrantSpec {
                     read: None,
                     write: None,
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: Vec::new(),
                 },
                 revoked: false,
                 expires_at: None,

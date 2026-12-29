@@ -201,18 +201,37 @@ fn encode_response(value: &Json, limit: usize) -> Option<Vec<u8>> {
     Some(output.bytes)
 }
 fn response(status: StatusCode, value: Json) -> Response<Body> {
-    let (status, bytes) = match encode_response(&value, MAX_APP_RESPONSE_BYTES) {
+    response_with_header(status, value, None)
+}
+fn response_with_header(
+    status: StatusCode,
+    value: Json,
+    retry_after: Option<&'static str>,
+) -> Response<Body> {
+    response_with_limit(status, value, MAX_APP_RESPONSE_BYTES, retry_after)
+}
+fn response_with_limit(
+    status: StatusCode,
+    value: Json,
+    limit: usize,
+    retry_after: Option<&'static str>,
+) -> Response<Body> {
+    let (status, bytes) = match encode_response(&value, limit) {
         Some(bytes) => (status, bytes),
         None => (
             StatusCode::PAYLOAD_TOO_LARGE,
             br#"{"error":"response_too_large"}"#.to_vec(),
         ),
     };
-    Response::builder()
+    let mut builder = Response::builder()
         .status(status)
         .header("content-type", "application/json")
         .header("cache-control", "no-store")
-        .header("x-content-type-options", "nosniff")
+        .header("x-content-type-options", "nosniff");
+    if let Some(retry_after) = retry_after {
+        builder = builder.header("retry-after", retry_after);
+    }
+    builder
         .body(
             Full::new(Bytes::from(bytes))
                 .map_err(|never| match never {})
@@ -226,7 +245,8 @@ fn failure(error: Error) -> Response<Body> {
     if let Some(index) = index {
         body["index"] = json!(index);
     }
-    response(status, body)
+    let retry_after = (status == StatusCode::TOO_MANY_REQUESTS).then_some("1");
+    response_with_header(status, body, retry_after)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadMode {
@@ -295,9 +315,23 @@ async fn respond<S: Store + Send + 'static>(
     } else {
         None
     };
-    if request.method() == hyper::Method::GET && request.uri().path() == "/provider/v1/connect" {
+    if request.method() == hyper::Method::GET && request.uri().path() == "/provider/v2/connect" {
+        if request.headers().contains_key(hyper::header::ORIGIN) {
+            return Ok(failure(harmion_node::Error::Forbidden.into()));
+        }
         let Some(credential) = credential else {
             return Ok(failure(harmion_node::Error::Unauthenticated.into()));
+        };
+        let auth = credential.clone();
+        let caller = match context
+            .store
+            .run(move |s| {
+                harmion_node::interpreter::registry::caller(s, &auth, SystemHost.now_micros())
+            })
+            .await
+        {
+            Ok(caller) => caller,
+            Err(error) => return Ok(failure(error)),
         };
         let key = match validate_upgrade(request.headers()) {
             Ok(key) => key,
@@ -315,7 +349,7 @@ async fn respond<S: Store + Send + 'static>(
             match upgrade.await {
                 Ok(upgraded) => {
                     if let Err(error) = interpreter
-                        .serve_provider(store, credential, upgraded)
+                        .serve_provider(store, caller.app, upgraded)
                         .await
                     {
                         tracing::debug!(%error, "Provider connection ended");
@@ -374,12 +408,26 @@ async fn respond<S: Store + Send + 'static>(
             return Ok(failure(err));
         }
         MAX_ORIGINAL_UPLOAD
+    } else if operation == "interpreter-call" {
+        harmion_protocol::interpreter::MAX_CALL_BODY_BYTES
+    } else if operation == "interpreter-register" {
+        harmion_protocol::interpreter::MAX_MANIFEST_BYTES
+    } else if operation == "connect-start" {
+        harmion_protocol::connect::MAX_OFFER_BYTES
     } else {
         MAX_RECORD_BYTES
     };
     let body = match Limited::new(request.into_body(), limit).collect().await {
         Ok(body) => body.to_bytes(),
         Err(_) => {
+            if operation == "interpreter-call" {
+                return Ok(failure(
+                    harmion_node::Error::InterpreterInputTooLarge.into(),
+                ));
+            }
+            if operation == "interpreter-register" {
+                return Ok(failure(harmion_node::Error::InvalidRequest.into()));
+            }
             return Ok(response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error":"invalid_body"}),
@@ -461,6 +509,11 @@ async fn respond<S: Store + Send + 'static>(
             Err(err) => failure(err),
         });
     }
+    let response_limit = if operation == "interpreter-call" {
+        harmion_protocol::interpreter::MAX_RESPONSE_BYTES
+    } else {
+        MAX_APP_RESPONSE_BYTES
+    };
     let result = dispatch(
         &context,
         credential,
@@ -471,7 +524,7 @@ async fn respond<S: Store + Send + 'static>(
     )
     .await;
     Ok(match result {
-        Ok(value) => response(StatusCode::OK, value),
+        Ok(value) => response_with_limit(StatusCode::OK, value, response_limit, None),
         Err(error) => failure(error),
     })
 }
@@ -498,9 +551,10 @@ async fn dispatch<S: Store + Send + 'static>(
         operation.as_str(),
         "interpreter-list"
             | "interpreter-describe"
+            | "interpreter-watch"
             | "interpreter-register"
+            | "interpreter-unregister"
             | "interpreter-call"
-            | "interpreter-call-stream"
             | "interpreter-cancel"
     ) {
         return interpreter
@@ -520,13 +574,24 @@ async fn dispatch<S: Store + Send + 'static>(
             .await;
     }
     if operation == "revoke-self" {
-        use harmion_node::access::Grants;
-        let app = store
+        let before = Service::snapshot_registrations(store).await?;
+        let outcome = store
             .run(move |s| application::revoke_self(s, SystemHost.now_micros(), &credential))
             .await?;
-        store
-            .notify_app_changed(app, &Grants::default(), true)
-            .await?;
+        let after = Service::snapshot_registrations(store).await?;
+        interpreter.record_registry_diff(&before, &after).await;
+        interpreter.record_app_grants_change(outcome.app);
+        interpreter
+            .apply_detach_targets(store, &outcome.detached)
+            .await;
+        interpreter
+            .app_changed(
+                store,
+                outcome.app,
+                &harmion_node::access::Grants::default(),
+                true,
+            )
+            .await;
         store.changes.send_replace(());
         return Ok(json!({"revoked":true}));
     }
@@ -641,18 +706,22 @@ async fn dispatch<S: Store + Send + 'static>(
                     },
                     "permissions" => json!(GrantSpec::from(permissions)),
                     _ => {
-                        let methods = vec!["save-batch","original-open","original-prepare","original-commit","get","query","search","subscribe","resume","unsubscribe","conflicts","save","identity","permissions","capabilities","revoke-self","frontier","frontier-wait","interpreter-list","interpreter-describe","interpreter-register","interpreter-call","interpreter-call-stream","interpreter-cancel"];
+                        let methods = vec!["save-batch","original-open","original-prepare","original-commit","get","query","search","subscribe","resume","unsubscribe","conflicts","save","identity","permissions","capabilities","revoke-self","frontier","frontier-wait","interpreter-list","interpreter-describe","interpreter-register","interpreter-unregister","interpreter-watch","interpreter-call","interpreter-cancel"];
                         json!({"version":1,"save_batch_v1":true,"query":true,"search":true,"subscriptions":true,
                         "interpreter":true,
                         "interpreter_contract_version":harmion_protocol::interpreter::CONTRACT_VERSION,
-                        "interpreter_stream_input_version":harmion_protocol::interpreter::STREAM_INPUT_VERSION,
-                        "interpreter_max_stream_input_bytes":harmion_protocol::interpreter::MAX_STREAM_INPUT_BYTES,
-                        "interpreter_stream_timeout_ms":harmion_protocol::interpreter::INPUT_STREAM_TIMEOUT_MS,
-                        "interpreter_max_active_streams":harmion_protocol::interpreter::MAX_ACTIVE_INPUT_STREAMS,
                         "interpreter_max_active":harmion_protocol::interpreter::MAX_ACTIVE_INVOCATIONS,
                         "interpreter_max_active_per_app":harmion_protocol::interpreter::MAX_ACTIVE_INVOCATIONS_PER_APP,
-                        "interpreter_default_timeout_ms":harmion_protocol::interpreter::DEFAULT_CALL_TIMEOUT_MS,
-                        "interpreter_max_timeout_ms":harmion_protocol::interpreter::MAX_CALL_TIMEOUT_MS,
+                        "interpreter_max_active_per_provider":harmion_protocol::interpreter::MAX_ACTIVE_INVOCATIONS_PER_PROVIDER,
+                        "interpreter_default_timeout_ms":harmion_protocol::interpreter::DEFAULT_TIMEOUT_MS,
+                        "interpreter_max_timeout_ms":harmion_protocol::interpreter::MAX_TIMEOUT_MS,
+                        "interpreter_max_call_body_bytes":harmion_protocol::interpreter::MAX_CALL_BODY_BYTES,
+                        "interpreter_max_input_bytes":harmion_protocol::interpreter::MAX_INPUT_BYTES,
+                        "interpreter_max_response_bytes":harmion_protocol::interpreter::MAX_RESPONSE_BYTES,
+                        "interpreter_max_ws_frame_bytes":harmion_protocol::interpreter::MAX_WS_FRAME_BYTES,
+                        "interpreter_max_assembly_buffer_bytes":harmion_protocol::interpreter::MAX_NODE_ASSEMBLY_BUFFER_BYTES,
+                        "interpreter_max_providers_per_app":harmion_protocol::interpreter::MAX_PROVIDERS_PER_APP,
+                        "interpreter_max_providers_per_node":harmion_protocol::interpreter::MAX_PROVIDERS_PER_NODE,
                         "query_max_page_items":harmion_protocol::query::MAX_QUERY_PAGE_ITEMS,
                         "query_ttl_seconds":harmion_node::query::QUERY_TTL_MICROS / 1_000_000,
                         "query_max_active":harmion_node::query::MAX_ACTIVE_QUERIES,

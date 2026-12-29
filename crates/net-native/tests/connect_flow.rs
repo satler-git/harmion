@@ -1,140 +1,138 @@
-use harmion_client::{Client, ManagementClient, ProviderClient, ProviderEvent};
 use harmion_domain::*;
-use harmion_net_native::{
-    NativeTransport, SharedStore, SystemHost, app, management, management_server, tls::TlsIdentity,
-};
+use harmion_net_native::{SharedStore, SystemHost, app, tls::TlsIdentity};
 use harmion_node::{application, storage::Identity};
-use harmion_protocol::connect::{ConnectionApproval, ConnectionCompleteRequest, ConnectionOffer};
-use harmion_protocol::interpreter::{
-    CONTRACT_VERSION, DefaultQuery, ProviderId, ProviderRegistration,
+use harmion_protocol::connect::{
+    ConnectionApproval, ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest,
+    TokenRequest,
 };
+use harmion_protocol::interpreter::*;
 use harmion_protocol::{self as protocol, *};
 use harmion_store_sqlite::SqliteStore;
-use serde_json::json;
-use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::{net::UnixListener, sync::watch};
+use serde_json::{Value as Json, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::UnixListener;
+use tokio::sync::watch;
+
+mod support;
+use support::OwnerApi;
+use support::raw::{RawProvider, app_call, attach, manifest, manifest_digest};
 
 fn temp_socket(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    let path = std::env::temp_dir().join(format!(
         "harmion-connect-flow-{name}-{}-{}.sock",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
-    ))
+    ));
+    let _ = std::fs::remove_file(&path);
+    path
 }
 
-struct Sockets(PathBuf, PathBuf);
-impl Drop for Sockets {
+struct Node {
+    owner: OwnerApi,
+    socket: PathBuf,
+    stop: watch::Sender<bool>,
+    server: tokio::task::JoinHandle<()>,
+}
+impl Drop for Node {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(&self.1);
+        let _ = self.stop.send(true);
+        self.server.abort();
+        let _ = std::fs::remove_file(&self.socket);
     }
 }
 
-#[tokio::test]
-async fn integrated_connection_approval_registers_provider_and_call_works() {
+async fn start_node() -> Node {
     let identity = Identity {
         cluster: ClusterId([1; 32]),
         node: NodeId([2; 32]),
         epoch: LogEpoch([3; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let _ = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let store = SharedStore::new(db);
     let tls = Arc::new(TlsIdentity::generate().unwrap());
-    let sockets = Sockets(temp_socket("app"), temp_socket("management"));
-    let app_listener = UnixListener::bind(&sockets.0).unwrap();
-    let management_listener = UnixListener::bind(&sockets.1).unwrap();
-    let info = ConnectionInfo {
-        version: 2,
-        cluster_id: hex(&identity.cluster.0),
-        node_id: hex(&identity.node.0),
-        certificate: None,
-        endpoint: None,
-        socket: Some(sockets.0.to_string_lossy().into_owned()),
-    };
+    let socket = temp_socket("app");
+    let listener = UnixListener::bind(&socket).unwrap();
     let registration = PeerRegistration {
         signing_key: None,
         cluster_root: None,
         version: 2,
-        cluster_id: info.cluster_id.clone(),
-        node_id: info.node_id.clone(),
+        cluster_id: hex(&[1; 32]),
+        node_id: hex(&[2; 32]),
         binding: PeerBinding::Https {
             certificate: hex(tls.certificate()),
             endpoint: "127.0.0.1:0".into(),
         },
     };
+    let owner = OwnerApi::start(store.clone(), tls, registration.clone(), None).await;
     let (stop, receiver) = watch::channel(false);
-    let transport = Arc::new(NativeTransport {
-        membership_signer: None,
-        tls: tls.clone(),
-        iroh: None,
-        signed_https_roots: Vec::new(),
+    let server = tokio::spawn(async move {
+        let _ = app::serve(listener, store, registration, receiver).await;
     });
-    let context = Arc::new(management::Context::new(
-        store.clone(),
-        transport,
-        registration.clone(),
-    ));
-    let management_task = tokio::spawn(management_server::serve(
-        management_listener,
-        context,
-        receiver.clone(),
-    ));
-    let server = tokio::spawn(app::serve(
-        app_listener,
-        store.clone(),
-        registration,
-        receiver,
-    ));
-    let admin_client = ManagementClient::unix(&sockets.1);
-    let anonymous = Client::anonymous(info.clone()).unwrap();
+    Node {
+        owner,
+        socket,
+        stop,
+        server,
+    }
+}
+
+async fn public_call(node: &Node, operation: &str, body: &[u8]) -> Json {
+    let response = app_call(&node.socket, None, operation, body).await;
+    assert_eq!(
+        response.status, 200,
+        "{operation} failed: {:?}",
+        response.body
+    );
+    response.body
+}
+
+async fn app_call_ok(node: &Node, credential: &[u8; 32], operation: &str, body: &[u8]) -> Json {
+    let response = app_call(&node.socket, Some(credential), operation, body).await;
+    assert_eq!(
+        response.status, 200,
+        "{operation} failed: {:?}",
+        response.body
+    );
+    response.body
+}
+
+#[tokio::test]
+async fn connect_start_v3_registers_providers_and_revoke_detaches_with_tombstone() {
+    let node = start_node().await;
+    let balance = manifest("ledger/balance", &["ledger"]);
+    let audit = manifest("ledger/audit", &["ledger"]);
     let offer = ConnectionOffer {
-        version: 2,
+        version: 3,
         name: "AntiWebUI".into(),
         client_id: None,
         grants: GrantSpec {
             read: Some(FilterSpec::All),
             write: None,
-            call: true,
-            provide: true,
-            provide_names: vec!["ledger/balance".into(), "ledger/audit".into()],
+            provide_patterns: vec!["ledger/*".into()],
+            call_patterns: vec!["ledger/*".into()],
         },
-        provider: None,
-        providers: vec![
-            ProviderRegistration {
-                name: "ledger/balance".into(),
-                contract_version: CONTRACT_VERSION,
-                input_schema: json!({"type": "object"}),
-                output_schema: json!({"type": "object"}),
-                default_query: Some(DefaultQuery {
-                    kinds: vec!["ledger".into()],
-                }),
-            },
-            ProviderRegistration {
-                name: "ledger/audit".into(),
-                contract_version: CONTRACT_VERSION,
-                input_schema: json!({"type": "object"}),
-                output_schema: json!({"type": "object"}),
-                default_query: None,
-            },
-        ],
+        providers: vec![balance.clone(), audit.clone()],
         provider_replace: false,
     };
-    let started = anonymous.connect_start(&offer).await.unwrap();
-    assert!(started.get("verification_url").is_none());
+    let started = public_call(&node, "connect-start", &serde_json::to_vec(&offer).unwrap()).await;
     let connection_id = started["connection_id"].as_str().unwrap().to_owned();
     let request_secret = started["request_secret"].as_str().unwrap().to_owned();
-    let listed = admin_client.call("connect-list", &[]).await.unwrap();
+
+    let listed = node.owner.call("connect-list", &[]).await.unwrap();
     assert_eq!(listed["connections"][0]["name"], "AntiWebUI");
     assert_eq!(listed["connections"][0]["status"], "pending");
     assert_eq!(
         listed["connections"][0]["provider_names"],
         json!(["ledger/balance", "ledger/audit"])
     );
-    let approved = admin_client
+
+    let approved = node
+        .owner
         .call(
             "connect-approve",
             &serde_json::to_vec(&ConnectionApproval {
@@ -142,6 +140,7 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
                 allow: true,
                 replace: false,
                 expires_at: None,
+                expected_manifest_digests: None,
             })
             .unwrap(),
         )
@@ -154,188 +153,175 @@ async fn integrated_connection_approval_registers_provider_and_call_works() {
     );
     assert_eq!(approved["provider_ids"].as_array().unwrap().len(), 2);
     let provider_id = approved["provider_id"].as_str().unwrap().to_owned();
-    assert_eq!(approved["provider_ids"][0], provider_id);
-    let status = anonymous
-        .call(
-            "connect-status",
-            &serde_json::to_vec(&protocol::connect::ConnectionStatusRequest {
-                connection_id: connection_id.clone(),
-                request_secret: request_secret.clone(),
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
+
+    let status = public_call(
+        &node,
+        "connect-status",
+        &serde_json::to_vec(&ConnectionStatusRequest {
+            connection_id: connection_id.clone(),
+            request_secret: request_secret.clone(),
+        })
+        .unwrap(),
+    )
+    .await;
     assert_eq!(status["status"], "approved");
-    assert_eq!(status["provider_name"], "ledger/balance");
     assert_eq!(
         status["provider_names"],
         json!(["ledger/balance", "ledger/audit"])
     );
-    let complete_request = ConnectionCompleteRequest {
-        connection_id,
-        request_secret,
-    };
-    let completed = anonymous.connect_complete(&complete_request).await.unwrap();
-    let retried = anonymous.connect_complete(&complete_request).await.unwrap();
-    assert_eq!(retried["code"], completed["code"]);
-    assert_eq!(retried["client_id"], completed["client_id"]);
-    assert_eq!(completed["provider"]["name"], "ledger/balance");
-    assert!(completed["provider"].get("ticket").is_none());
-    assert_eq!(
-        completed["providers"],
-        json!([
-            {"provider_id": approved["provider_ids"][0], "name": "ledger/balance"},
-            {"provider_id": approved["provider_ids"][1], "name": "ledger/audit"},
-        ])
-    );
-    let client_id = completed["client_id"].as_str().unwrap();
-    let code = completed["code"].as_str().unwrap();
-    let tokens = anonymous.token_exchange(client_id, code).await.unwrap();
-    let access: [u8; 32] = protocol::unhex(&tokens.access_token).unwrap();
-    let app_client = Client::new(info.clone(), access).unwrap();
-    let permissions = app_client.call("permissions", &[]).await.unwrap();
-    assert_eq!(permissions["call"], true);
-    assert_eq!(permissions["provide"], true);
-    assert_eq!(
-        permissions["provide_names"],
-        json!(["ledger/audit", "ledger/balance"])
-    );
 
-    let content = ContentId([4; 32]);
-    admin_client
-        .save(&SaveRequest {
-            request_id: RequestId([5; 32]),
-            content_id: content,
-            command: Command::Create {
-                fields: [(Field::Body, Value::Body("one".into()))].into(),
-            },
+    let completed = public_call(
+        &node,
+        "connect-complete",
+        &serde_json::to_vec(&ConnectionCompleteRequest {
+            connection_id,
+            request_secret,
         })
-        .await
-        .unwrap();
-    let view = app_client.get(content).await.unwrap();
-    let mut provider = ProviderClient::connect(
-        info.clone(),
-        access,
-        ProviderId(protocol::unhex(&provider_id).unwrap()),
+        .unwrap(),
     )
-    .await
-    .unwrap();
-    let call = json!({
-        "provider": "ledger/balance",
-        "contents": [{"id": hex(&content.0), "token": view["edit_token"]}],
-        "timeout_ms": 5000,
-    });
-    let body = serde_json::to_vec(&call).unwrap();
-    let task = {
-        let client = Client::new(info.clone(), access).unwrap();
-        tokio::spawn(async move { client.call("interpreter-call", &body).await })
-    };
-    let event = provider.next().await.unwrap();
-    let ProviderEvent::Invocation { invocation, params } = event else {
-        panic!("expected invocation");
-    };
-    assert_eq!(params.contents[0].content["body"], "one");
-    provider
-        .succeed(invocation, json!({"balance": "1.00"}), None)
+    .await;
+    assert_eq!(completed["providers"].as_array().unwrap().len(), 2);
+    assert_eq!(completed["providers"][0]["name"], "ledger/balance");
+    let client_id = completed["client_id"].as_str().unwrap().to_owned();
+    let code = completed["code"].as_str().unwrap().to_owned();
+    let tokens = public_call(
+        &node,
+        "oauth-token",
+        &serde_json::to_vec(&TokenRequest::AuthorizationCode {
+            client_id: client_id.clone(),
+            code,
+        })
+        .unwrap(),
+    )
+    .await;
+    let scope = tokens["scope"].as_str().unwrap();
+    assert!(
+        scope.contains("call:"),
+        "scope should carry call patterns: {scope}"
+    );
+    assert!(
+        scope.contains("provide:"),
+        "scope should carry provide patterns: {scope}"
+    );
+    let access: [u8; 32] = protocol::unhex(tokens["access_token"].as_str().unwrap()).unwrap();
+    let permissions = app_call_ok(&node, &access, "permissions", &[]).await;
+    assert_eq!(permissions["provide_patterns"], json!(["ledger/*"]));
+    assert_eq!(permissions["call_patterns"], json!(["ledger/*"]));
+
+    let described = app_call_ok(
+        &node,
+        &access,
+        "interpreter-describe",
+        &serde_json::to_vec(&json!({"provider_id": provider_id})).unwrap(),
+    )
+    .await;
+    assert_eq!(described["name"], "ledger/balance");
+    let digest = described["manifest_digest"].as_str().unwrap().to_owned();
+    assert_eq!(digest, manifest_digest(&balance));
+
+    let mut provider = RawProvider::connect(&node.socket, &access, None)
         .await
         .unwrap();
-    let result = task.await.unwrap().unwrap();
-    assert_eq!(result["status"], "ok");
-    assert_eq!(result["data"]["balance"], "1.00");
-
-    // Re-approving the same OAuth client without Provide must close the live
-    // Provider session, not merely reject the next call.
-    let reduced = ConnectionOffer {
-        version: 2,
-        name: "AntiWebUI".into(),
-        client_id: Some(client_id.to_owned()),
-        grants: GrantSpec {
-            read: Some(FilterSpec::All),
-            write: None,
-            call: false,
-            provide: false,
-            provide_names: Vec::new(),
-        },
-        provider: None,
-        providers: Vec::new(),
-        provider_replace: false,
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let task = {
+        let socket = node.socket.clone();
+        let body = serde_json::to_vec(&json!({
+            "provider": "ledger/balance",
+            "input": {},
+            "timeout_ms": 5000,
+        }))
+        .unwrap();
+        tokio::spawn(
+            async move { app_call(&socket, Some(&access), "interpreter-call", &body).await },
+        )
     };
-    let started = anonymous.connect_start(&reduced).await.unwrap();
-    admin_client
+    let invoke = provider.read_json().await;
+    assert_eq!(invoke["method"], RPC_INVOKE);
+    assert_eq!(invoke["params"]["name"], "ledger/balance");
+    provider
+        .send_json(&rpc_result(
+            &invoke["id"],
+            json!({"status": "ok", "data": {"balance": "1.00"}}),
+        ))
+        .await;
+    let response = task.await.unwrap();
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    assert_eq!(response.body["data"]["balance"], "1.00");
+
+    // Revoking the approved Provider detaches it immediately and creates a
+    // tombstone for the name.
+    let revoked = node
+        .owner
         .call(
-            "connect-approve",
-            &serde_json::to_vec(&ConnectionApproval {
-                connection_id: started["connection_id"].as_str().unwrap().into(),
-                allow: true,
-                replace: false,
-                expires_at: None,
-            })
+            "interpreter-revoke",
+            &serde_json::to_vec(&json!({"provider_id": provider_id})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked["status"], "revoked");
+    assert_eq!(revoked["revoked"], true);
+    let detached = provider.read_json().await;
+    assert_eq!(detached["method"], RPC_DETACHED);
+    assert_eq!(detached["params"]["provider_id"], provider_id);
+    assert_eq!(detached["params"]["reason"], "revoked");
+    assert_eq!(detached["params"]["draining"], false);
+
+    let listed = node.owner.call("interpreter-list", &[]).await.unwrap();
+    let providers = listed["providers"].as_array().unwrap();
+    let revoked_row = providers
+        .iter()
+        .find(|provider| provider["provider_id"] == provider_id)
+        .unwrap();
+    assert_eq!(revoked_row["status"], "revoked");
+    assert_eq!(revoked_row["tombstone"], true);
+    assert!(
+        listed["tombstones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "ledger/balance")
+    );
+
+    // Re-registering the tombstoned name must be pending, not auto-approved.
+    let registered = app_call_ok(
+        &node,
+        &access,
+        "interpreter-register",
+        &serde_json::to_vec(&balance).unwrap(),
+    )
+    .await;
+    assert_eq!(registered["status"], "pending");
+    let new_provider_id = registered["provider_id"].as_str().unwrap().to_owned();
+    assert_ne!(new_provider_id, provider_id);
+    let new_digest = registered["manifest_digest"].as_str().unwrap().to_owned();
+    assert_eq!(new_digest, digest);
+
+    // Owner approval clears the tombstone.
+    let approved = node
+        .owner
+        .call(
+            "interpreter-approve",
+            &serde_json::to_vec(&json!({
+                "provider_id": new_provider_id,
+                "expected_manifest_digest": new_digest,
+                "replace": false,
+            }))
             .unwrap(),
         )
         .await
         .unwrap();
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), provider.next())
-            .await
-            .unwrap()
-            .unwrap(),
-        ProviderEvent::Closed
-    ));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let withdrawing = ConnectionOffer {
-        version: 2,
-        name: "Withdraw".into(),
-        client_id: None,
-        grants: GrantSpec {
-            read: Some(FilterSpec::All),
-            write: None,
-            call: false,
-            provide: false,
-            provide_names: Vec::new(),
-        },
-        provider: None,
-        providers: Vec::new(),
-        provider_replace: false,
-    };
-    let started = anonymous.connect_start(&withdrawing).await.unwrap();
-    let withdraw_id = started["connection_id"].as_str().unwrap().to_owned();
-    let withdraw_secret = started["request_secret"].as_str().unwrap().to_owned();
-    let wrong_secret = anonymous
-        .connect_cancel(&protocol::connect::ConnectionStatusRequest {
-            connection_id: withdraw_id.clone(),
-            request_secret: "00".repeat(32),
-        })
-        .await
-        .unwrap_err();
-    assert!(wrong_secret.is_status(404));
-    let listed = admin_client.call("connect-list", &[]).await.unwrap();
-    assert!(
-        listed["connections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|connection| connection["connection_id"] == withdraw_id)
-    );
-    let cancelled = anonymous
-        .connect_cancel(&protocol::connect::ConnectionStatusRequest {
-            connection_id: withdraw_id.clone(),
-            request_secret: withdraw_secret,
-        })
-        .await
-        .unwrap();
-    assert_eq!(cancelled["cancelled"], true);
-    let listed = admin_client.call("connect-list", &[]).await.unwrap();
-    assert!(
-        listed["connections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|connection| connection["connection_id"] != withdraw_id)
-    );
-    let _ = admin;
-    stop.send(true).unwrap();
-    server.await.unwrap().unwrap();
-    management_task.abort();
+    assert_eq!(approved["status"], "approved");
+    let listed = node.owner.call("interpreter-list", &[]).await.unwrap();
+    assert!(listed["tombstones"].as_array().unwrap().is_empty());
+    let described = app_call_ok(
+        &node,
+        &access,
+        "interpreter-describe",
+        &serde_json::to_vec(&json!({"provider_id": new_provider_id})).unwrap(),
+    )
+    .await;
+    assert_eq!(described["status"], "approved");
 }

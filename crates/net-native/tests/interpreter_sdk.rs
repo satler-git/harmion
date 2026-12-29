@@ -1,249 +1,294 @@
-use harmion_client::{Client, ProviderClient, ProviderEvent};
 use harmion_domain::*;
 use harmion_net_native::{SharedStore, SystemHost, app, tls::TlsIdentity};
 use harmion_node::{application, storage::Identity};
 use harmion_protocol::interpreter::*;
 use harmion_protocol::{self as protocol, *};
 use harmion_store_sqlite::SqliteStore;
-use serde_json::json;
+use serde_json::{Value as Json, json};
+use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::{net::TcpListener, sync::watch};
+use std::time::Duration;
+use tokio::net::UnixListener;
+use tokio::sync::watch;
 
 mod support;
 use support::OwnerApi;
+use support::raw::{RawProvider, RawResponse, app_call, attach, manifest, registration_fields};
 
-#[tokio::test]
-async fn provider_sdk_attaches_invokes_and_observes_timeout_cancel() {
+fn temp_socket(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "harmion-interpreter-sdk-{name}-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+struct Node {
+    owner: OwnerApi,
+    socket: PathBuf,
+    stop: watch::Sender<bool>,
+    server: tokio::task::JoinHandle<()>,
+}
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        self.server.abort();
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+async fn start_node(heartbeat: Option<(Duration, Duration)>) -> Node {
     let identity = Identity {
         cluster: ClusterId([1; 32]),
         node: NodeId([2; 32]),
         epoch: LogEpoch([3; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let _ = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let store = SharedStore::new(db);
+    if let Some((ping, pong)) = heartbeat {
+        store.set_provider_heartbeat(ping, pong);
+    }
     let tls = Arc::new(TlsIdentity::generate().unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = listener.local_addr().unwrap().to_string();
-    let info = ConnectionInfo {
-        version: 2,
-        cluster_id: hex(&identity.cluster.0),
-        node_id: hex(&identity.node.0),
-        certificate: Some(hex(tls.certificate())),
-        endpoint: Some(endpoint.clone()),
-        socket: None,
-    };
+    let socket = temp_socket("app");
+    let listener = UnixListener::bind(&socket).unwrap();
     let registration = PeerRegistration {
         signing_key: None,
         cluster_root: None,
         version: 2,
-        cluster_id: info.cluster_id.clone(),
-        node_id: info.node_id.clone(),
+        cluster_id: hex(&[1; 32]),
+        node_id: hex(&[2; 32]),
         binding: PeerBinding::Https {
-            certificate: info.certificate.clone().unwrap(),
-            endpoint,
+            certificate: hex(tls.certificate()),
+            endpoint: "127.0.0.1:0".into(),
         },
     };
-    let owner = OwnerApi::start(store.clone(), tls.clone(), registration.clone(), None).await;
+    let owner = OwnerApi::start(store.clone(), tls, registration.clone(), None).await;
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve_tls(
-        listener,
-        store.clone(),
-        tls,
-        registration,
-        receiver,
-    ));
-    let admin_client = Client::new(info.clone(), *admin.expose_bytes()).unwrap();
-    let issue = |grants: GrantSpec| {
-        let body = serde_json::to_vec(&IssueAppRequest {
-            grants,
-            expires_at: i64::MAX.to_string(),
-        })
-        .unwrap();
-        let owner = &owner;
-        async move { owner.call("issue-app", &body).await.unwrap() }
-    };
-    let provider = issue(GrantSpec {
-        read: None,
-        write: None,
-        call: false,
-        provide: true,
-        provide_names: Vec::new(),
-    })
-    .await;
-    let provider_credential: [u8; 32] =
-        protocol::unhex(provider["credential"].as_str().unwrap()).unwrap();
-    let caller = issue(GrantSpec {
-        read: Some(FilterSpec::All),
-        write: None,
-        call: true,
-        provide: false,
-        provide_names: Vec::new(),
-    })
-    .await;
-    let caller_credential: [u8; 32] =
-        protocol::unhex(caller["credential"].as_str().unwrap()).unwrap();
-    let provider_client = Client::new(info.clone(), provider_credential).unwrap();
-    let caller_client = Client::new(info.clone(), caller_credential).unwrap();
-    let registered = provider_client
+    let server = tokio::spawn(async move {
+        let _ = app::serve(listener, store, registration, receiver).await;
+    });
+    Node {
+        owner,
+        socket,
+        stop,
+        server,
+    }
+}
+
+async fn issue_app(node: &Node, grants: GrantSpec) -> [u8; 32] {
+    let issued = node
+        .owner
         .call(
-            "interpreter-register",
-            &serde_json::to_vec(&ProviderRegistration {
-                name: "ledger/balance".into(),
-                contract_version: CONTRACT_VERSION,
-                input_schema: json!({}),
-                output_schema: json!({}),
-                default_query: Some(DefaultQuery {
-                    kinds: vec!["ledger".into()],
-                }),
+            "issue-app",
+            &serde_json::to_vec(&IssueAppRequest {
+                grants,
+                expires_at: i64::MAX.to_string(),
             })
             .unwrap(),
         )
         .await
         .unwrap();
-    let provider_id: [u8; 32] =
-        protocol::unhex(registered["provider_id"].as_str().unwrap()).unwrap();
-    assert!(matches!(
-        ProviderClient::connect(info.clone(), provider_credential, ProviderId(provider_id)).await,
-        Err(harmion_client::Error::ProviderAttachRejected {
-            code: RPC_NOT_APPROVED
-        })
-    ));
-    owner
-        .call(
-            "interpreter-approve",
-            &serde_json::to_vec(&json!({"provider_id": hex(&provider_id)})).unwrap(),
-        )
+    protocol::unhex(issued["credential"].as_str().unwrap()).unwrap()
+}
+
+async fn setup(node: &Node) -> ([u8; 32], [u8; 32], String, String) {
+    let provider_credential = issue_app(
+        node,
+        GrantSpec {
+            read: Some(FilterSpec::All),
+            write: None,
+            provide_patterns: vec!["wiki/*".into()],
+            call_patterns: Vec::new(),
+        },
+    )
+    .await;
+    let caller_credential = issue_app(
+        node,
+        GrantSpec {
+            read: None,
+            write: None,
+            provide_patterns: Vec::new(),
+            call_patterns: vec!["wiki/*".into()],
+        },
+    )
+    .await;
+    let response = app_call(
+        &node.socket,
+        Some(&provider_credential),
+        "interpreter-register",
+        &serde_json::to_vec(&manifest("wiki/a", &["wiki"])).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    let (provider_id, digest) = registration_fields(&response.body);
+    (provider_credential, caller_credential, provider_id, digest)
+}
+
+async fn start_call(
+    node: &Node,
+    credential: &[u8; 32],
+    body: Json,
+) -> tokio::task::JoinHandle<RawResponse> {
+    let socket = node.socket.clone();
+    let credential = *credential;
+    let body = serde_json::to_vec(&body).unwrap();
+    tokio::spawn(
+        async move { app_call(&socket, Some(&credential), "interpreter-call", &body).await },
+    )
+}
+
+async fn read_invoke(provider: &mut RawProvider) -> Json {
+    loop {
+        let message = provider.read_json().await;
+        if message["method"] == RPC_INVOKE {
+            return message;
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_ws_v2_pong_timeout_fails_inflight_calls() {
+    let node = start_node(Some((
+        Duration::from_millis(100),
+        Duration::from_millis(150),
+    )))
+    .await;
+    let (provider_credential, caller_credential, provider_id, digest) = setup(&node).await;
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
         .await
         .unwrap();
-    let mut sdk =
-        ProviderClient::connect(info.clone(), provider_credential, ProviderId(provider_id))
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let task = start_call(
+        &node,
+        &caller_credential,
+        json!({"provider": "wiki/a", "input": {}, "timeout_ms": 10000}),
+    )
+    .await;
+    let invoke = read_invoke(&mut provider).await;
+    assert_eq!(invoke["method"], RPC_INVOKE);
+    // The Provider never answers Pings or the invocation: the node must detect
+    // the half-open connection and fail the in-flight call with 503.
+    let response = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status, 503, "{:?}", response.body);
+    assert_eq!(response.body["error"], "interpreter_unavailable");
+    let close = provider.read_close().await;
+    assert_eq!(close.map(|(code, _)| code), Some(1001));
+}
+
+#[tokio::test]
+async fn provider_ws_v2_detach_request_fails_inflight_and_oversized_frame_closes_1009() {
+    let node = start_node(None).await;
+    let (provider_credential, caller_credential, provider_id, digest) = setup(&node).await;
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let task = start_call(
+        &node,
+        &caller_credential,
+        json!({"provider": "wiki/a", "input": {}, "timeout_ms": 10000}),
+    )
+    .await;
+    let _invoke = read_invoke(&mut provider).await;
+    provider
+        .send_json(&rpc_request(
+            &json!("detach-1"),
+            RPC_DETACH,
+            json!({"provider_id": provider_id}),
+        ))
+        .await;
+    let detached = provider.read_json().await;
+    assert_eq!(detached["id"], "detach-1");
+    assert_eq!(detached["result"]["detached"], true);
+    let response = task.await.unwrap();
+    assert_eq!(response.status, 503, "{:?}", response.body);
+    let response = app_call(
+        &node.socket,
+        Some(&caller_credential),
+        "interpreter-call",
+        &serde_json::to_vec(&json!({
+            "provider": "wiki/a",
+            "input": {},
+            "timeout_ms": 1000,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, 503, "{:?}", response.body);
+    assert_eq!(response.body["error"], "interpreter_unavailable");
+
+    // Re-attach and send a frame above the 1 MiB WS limit.
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let oversized = "x".repeat(MAX_WS_FRAME_BYTES + 1);
+    provider.send_text(&oversized).await;
+    let close = provider.read_close().await;
+    assert_eq!(close.map(|(code, _)| code), Some(1009));
+
+    // A frame whose declared length exceeds the generic protocol frame cap
+    // must also close with 1009 (not a protocol error 1002).
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    provider
+        .send_oversized_declared_frame(2 * 1024 * 1024 + 1)
+        .await;
+    let close = provider.read_close().await;
+    assert_eq!(close.map(|(code, _)| code), Some(1009));
+
+    // Origin-bearing Provider upgrades are rejected with 403.
+    assert_eq!(
+        RawProvider::connect(&node.socket, &provider_credential, Some("http://localhost"))
             .await
-            .unwrap();
+            .err(),
+        Some(403)
+    );
+}
 
-    let content = ContentId([4; 32]);
-    admin_client
-        .save(&SaveRequest {
-            request_id: RequestId([5; 32]),
-            content_id: content,
-            command: Command::Create {
-                fields: [(Field::Body, Value::Body("one".into()))].into(),
-            },
-        })
+#[tokio::test]
+async fn revoke_self_closes_provider_ws_and_fails_inflight_call() {
+    let node = start_node(None).await;
+    let (provider_credential, caller_credential, provider_id, digest) = setup(&node).await;
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
         .await
         .unwrap();
-    let view = caller_client.get(content).await.unwrap();
-    let call = json!({
-        "provider": "ledger/balance",
-        "contents": [{"id": hex(&content.0), "token": view["edit_token"]}],
-        "timeout_ms": 5000,
-    });
-    let body = serde_json::to_vec(&call).unwrap();
-    let task = {
-        let client = Client::new(info.clone(), caller_credential).unwrap();
-        tokio::spawn(async move { client.call("interpreter-call", &body).await })
-    };
-    let event = sdk.next().await.unwrap();
-    let ProviderEvent::Invocation { invocation, params } = event else {
-        panic!("expected invocation");
-    };
-    assert_eq!(params.provider, "ledger/balance");
-    assert_eq!(params.contents[0].content["body"], "one");
-    sdk.succeed(invocation, json!({"balance": "1.00"}), None)
-        .await
-        .unwrap();
-    let result = task.await.unwrap().unwrap();
-    assert_eq!(result["status"], "ok");
-    assert_eq!(result["data"]["balance"], "1.00");
-
-    let stream_id = "ab".repeat(32);
-    let started = caller_client
-        .call(
-            "interpreter-call-stream",
-            &serde_json::to_vec(&json!({
-                "frame": "start",
-                "stream_id": "ab".repeat(32),
-                "provider": "ledger/balance",
-                "input": {"surface": "stream"},
-                "timeout_ms": 5_000,
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(started["status"], "open");
-    let accepted = caller_client
-        .call(
-            "interpreter-call-stream",
-            &serde_json::to_vec(&json!({
-                "frame": "chunk",
-                "stream_id": "ab".repeat(32),
-                "seq": 0,
-                "contents": [{"id": hex(&content.0), "token": view["edit_token"]}],
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(accepted["status"], "accepted");
-    let end_task = {
-        let client = Client::new(info.clone(), caller_credential).unwrap();
-        tokio::spawn(async move {
-            client
-                .call(
-                    "interpreter-call-stream",
-                    &serde_json::to_vec(&json!({"frame": "end", "stream_id": "ab".repeat(32)}))
-                        .unwrap(),
-                )
-                .await
-        })
-    };
-    let ProviderEvent::Invocation { invocation, params } = sdk.next().await.unwrap() else {
-        panic!("expected streamed invocation");
-    };
-    assert_eq!(params.provider, "ledger/balance");
-    assert_eq!(params.contents.len(), 1);
-    assert_eq!(params.contents[0].content["body"], "one");
-    assert!(params.stream.is_none());
-    sdk.succeed(invocation, json!({"streamed": true}), None)
-        .await
-        .unwrap();
-    let result = end_task.await.unwrap().unwrap();
-    assert_eq!(result["stream_id"], stream_id);
-    assert_eq!(result["status"], "ok");
-    assert_eq!(result["data"]["streamed"], true);
-
-    let replacement =
-        ProviderClient::connect(info.clone(), provider_credential, ProviderId(provider_id))
-            .await
-            .unwrap();
-    assert!(matches!(sdk.next().await.unwrap(), ProviderEvent::Closed));
-    sdk.reconnect().await.unwrap();
-    drop(replacement);
-
-    let short = serde_json::to_vec(&json!({
-        "provider": "ledger/balance",
-        "contents": [{"id": hex(&content.0), "token": view["edit_token"]}],
-        "timeout_ms": 150,
-    }))
-    .unwrap();
-    let task = {
-        let client = Client::new(info.clone(), caller_credential).unwrap();
-        tokio::spawn(async move { client.call("interpreter-call", &short).await })
-    };
-    assert!(matches!(
-        sdk.next().await.unwrap(),
-        ProviderEvent::Invocation { .. }
-    ));
-    assert!(matches!(
-        sdk.next().await.unwrap(),
-        ProviderEvent::Cancel { .. }
-    ));
-    assert!(matches!(
-        task.await.unwrap(),
-        Err(error) if error.is_status(504)
-    ));
-    sdk.close().await.unwrap();
-    stop.send(true).unwrap();
-    server.await.unwrap().unwrap();
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let task = start_call(
+        &node,
+        &caller_credential,
+        json!({"provider": "wiki/a", "input": {}, "timeout_ms": 10000}),
+    )
+    .await;
+    let _invoke = read_invoke(&mut provider).await;
+    let revoked = app_call(&node.socket, Some(&provider_credential), "revoke-self", &[]).await;
+    assert_eq!(revoked.status, 200, "{:?}", revoked.body);
+    assert_eq!(revoked.body["revoked"], true);
+    let response = task.await.unwrap();
+    assert_eq!(response.status, 503, "{:?}", response.body);
+    let close = provider.read_close().await;
+    assert_eq!(close.map(|(code, _)| code), Some(1000));
 }

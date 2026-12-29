@@ -1,479 +1,555 @@
-use base64::Engine;
-use bytes::Bytes;
-use harmion_client::Client;
 use harmion_domain::*;
 use harmion_net_native::{SharedStore, SystemHost, app, tls::TlsIdentity};
 use harmion_node::{application, storage::Identity};
 use harmion_protocol::interpreter::*;
-use harmion_protocol::websocket::{Frame, Opcode, encode_frame, parse_frame};
 use harmion_protocol::{self as protocol, *};
 use harmion_store_sqlite::SqliteStore;
-use http_body_util::Full;
-use hyper::{
-    Request, header,
-    upgrade::{Upgraded, on},
-};
-use hyper_util::rt::TokioIo;
 use serde_json::{Value as Json, json};
-use std::{sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::watch,
-    time::timeout,
-};
-use tokio_rustls::TlsConnector;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::UnixListener;
+use tokio::sync::watch;
 
 mod support;
 use support::OwnerApi;
+use support::raw::{RawProvider, RawResponse, app_call, attach, manifest, registration_fields};
 
-struct TestProvider {
-    io: TokioIo<Upgraded>,
-    buffer: Vec<u8>,
-    mask: [u8; 4],
-    connection: tokio::task::JoinHandle<()>,
+fn temp_socket(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "harmion-interpreter-{name}-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&path);
+    path
 }
-impl Drop for TestProvider {
+
+struct Node {
+    owner: OwnerApi,
+    socket: PathBuf,
+    stop: watch::Sender<bool>,
+    server: tokio::task::JoinHandle<()>,
+}
+impl Drop for Node {
     fn drop(&mut self) {
-        self.connection.abort();
-    }
-}
-impl TestProvider {
-    async fn connect(
-        endpoint: &str,
-        certificate: &[u8],
-        credential: &[u8; 32],
-        provider_id: &str,
-    ) -> Self {
-        let tcp = TcpStream::connect(endpoint).await.unwrap();
-        let tls = TlsConnector::from(Arc::new(
-            harmion_net_native::tls::app_client_config(certificate).unwrap(),
-        ))
-        .connect(harmion_protocol::TLS_NAME.try_into().unwrap(), tcp)
-        .await
-        .unwrap();
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .unwrap();
-        let connection = tokio::spawn(async move {
-            let _ = connection.with_upgrades().await;
-        });
-        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 16]);
-        let request = Request::builder()
-            .method(hyper::Method::GET)
-            .uri("/provider/v1/connect")
-            .header(header::HOST, harmion_protocol::TLS_NAME)
-            .header(header::AUTHORIZATION, format!("Bearer {}", hex(credential)))
-            .header(header::UPGRADE, "websocket")
-            .header(header::CONNECTION, "Upgrade")
-            .header(header::SEC_WEBSOCKET_VERSION, "13")
-            .header(header::SEC_WEBSOCKET_KEY, key)
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let response = sender.send_request(request).await.unwrap();
-        assert_eq!(response.status(), hyper::StatusCode::SWITCHING_PROTOCOLS);
-        let upgraded = on(response).await.unwrap();
-        let mut provider = Self {
-            io: TokioIo::new(upgraded),
-            buffer: Vec::new(),
-            mask: [9, 8, 7, 6],
-            connection,
-        };
-        provider
-            .send_json(&rpc_request(
-                &json!("attach"),
-                RPC_ATTACH,
-                json!({"provider_id": provider_id}),
-            ))
-            .await;
-        provider
-    }
-    async fn send_json(&mut self, value: &Json) {
-        let text = serde_json::to_string(value).unwrap();
-        let encoded = encode_frame(&Frame::text(&text), Some(self.mask)).unwrap();
-        self.io.write_all(&encoded).await.unwrap();
-        self.io.flush().await.unwrap();
-    }
-    async fn send_result(&mut self, id: &Json, result: Json) {
-        self.send_json(&rpc_result(id, result)).await;
-    }
-    async fn read_close(&mut self) {
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some((frame, used)) = parse_frame(&self.buffer, false).unwrap() {
-                    self.buffer.drain(..used);
-                    match frame.opcode {
-                        Opcode::Close => return,
-                        Opcode::Ping => {
-                            let encoded = encode_frame(
-                                &Frame::new(true, Opcode::Pong, frame.payload),
-                                Some(self.mask),
-                            )
-                            .unwrap();
-                            self.io.write_all(&encoded).await.unwrap();
-                        }
-                        _ => {}
-                    }
-                } else {
-                    let mut chunk = [0u8; 8192];
-                    let read = self.io.read(&mut chunk).await.unwrap();
-                    assert_ne!(read, 0, "provider connection closed without a close frame");
-                    self.buffer.extend_from_slice(&chunk[..read]);
-                }
-            }
-        })
-        .await
-        .unwrap();
-    }
-    async fn read_json(&mut self) -> Json {
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some((frame, used)) = parse_frame(&self.buffer, false).unwrap() {
-                    self.buffer.drain(..used);
-                    match frame.opcode {
-                        Opcode::Text => {
-                            return serde_json::from_slice(&frame.payload).unwrap();
-                        }
-                        Opcode::Ping => {
-                            let encoded = encode_frame(
-                                &Frame::new(true, Opcode::Pong, frame.payload),
-                                Some(self.mask),
-                            )
-                            .unwrap();
-                            self.io.write_all(&encoded).await.unwrap();
-                        }
-                        Opcode::Pong => {}
-                        Opcode::Close => panic!("provider received close"),
-                        _ => panic!("unexpected provider frame"),
-                    }
-                } else {
-                    let mut chunk = [0u8; 8192];
-                    let read = self.io.read(&mut chunk).await.unwrap();
-                    assert_ne!(read, 0, "provider connection closed");
-                    self.buffer.extend_from_slice(&chunk[..read]);
-                }
-            }
-        })
-        .await
-        .unwrap()
+        let _ = self.stop.send(true);
+        self.server.abort();
+        let _ = std::fs::remove_file(&self.socket);
     }
 }
 
-async fn connect_provider(
-    endpoint: &str,
-    certificate: &[u8],
-    credential: &[u8; 32],
-    provider_id: &str,
-) -> (TestProvider, Json) {
-    let mut provider = TestProvider::connect(endpoint, certificate, credential, provider_id).await;
-    let attached = provider.read_json().await;
-    (provider, attached)
-}
-
-#[tokio::test]
-async fn provider_attach_call_timeout_cancel_and_disconnect() {
+async fn start_node() -> Node {
     let identity = Identity {
         cluster: ClusterId([1; 32]),
         node: NodeId([2; 32]),
         epoch: LogEpoch([3; 32]),
     };
     let mut db = SqliteStore::open(":memory:", identity).unwrap();
-    let (_, admin) = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
+    let _ = application::seed_test_app(&mut db, &mut SystemHost, i64::MAX).unwrap();
     let store = SharedStore::new(db);
     let tls = Arc::new(TlsIdentity::generate().unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = listener.local_addr().unwrap().to_string();
-    let info = ConnectionInfo {
-        version: 2,
-        cluster_id: hex(&identity.cluster.0),
-        node_id: hex(&identity.node.0),
-        certificate: Some(hex(tls.certificate())),
-        endpoint: Some(endpoint.clone()),
-        socket: None,
-    };
+    let socket = temp_socket("app");
+    let listener = UnixListener::bind(&socket).unwrap();
     let registration = PeerRegistration {
         signing_key: None,
         cluster_root: None,
         version: 2,
-        cluster_id: info.cluster_id.clone(),
-        node_id: info.node_id.clone(),
+        cluster_id: hex(&[1; 32]),
+        node_id: hex(&[2; 32]),
         binding: PeerBinding::Https {
-            certificate: info.certificate.clone().unwrap(),
-            endpoint: endpoint.clone(),
+            certificate: hex(tls.certificate()),
+            endpoint: "127.0.0.1:0".into(),
         },
     };
-    let owner = OwnerApi::start(store.clone(), tls.clone(), registration.clone(), None).await;
+    let owner = OwnerApi::start(store.clone(), tls, registration.clone(), None).await;
     let (stop, receiver) = watch::channel(false);
-    let server = tokio::spawn(app::serve_tls(
-        listener,
-        store.clone(),
-        tls.clone(),
-        registration,
-        receiver,
-    ));
-    let admin_client = Client::new(info.clone(), *admin.expose_bytes()).unwrap();
+    let context_store = store.clone();
+    let server = tokio::spawn(async move {
+        let _ = app::serve(listener, context_store, registration, receiver).await;
+    });
+    Node {
+        owner,
+        socket,
+        stop,
+        server,
+    }
+}
+
+async fn issue_app(node: &Node, grants: GrantSpec) -> ([u8; 32], [u8; 32]) {
+    let issued = node
+        .owner
+        .call(
+            "issue-app",
+            &serde_json::to_vec(&IssueAppRequest {
+                grants,
+                expires_at: i64::MAX.to_string(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    (
+        protocol::unhex(issued["app_id"].as_str().unwrap()).unwrap(),
+        protocol::unhex(issued["credential"].as_str().unwrap()).unwrap(),
+    )
+}
+
+async fn register_provider(
+    node: &Node,
+    credential: &[u8; 32],
+    manifest: &ProviderManifest,
+) -> Json {
+    let response = app_call(
+        &node.socket,
+        Some(credential),
+        "interpreter-register",
+        &serde_json::to_vec(manifest).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, 200, "register failed: {:?}", response.body);
+    response.body
+}
+
+async fn call(node: &Node, credential: &[u8; 32], body: Json) -> RawResponse {
+    app_call(
+        &node.socket,
+        Some(credential),
+        "interpreter-call",
+        &serde_json::to_vec(&body).unwrap(),
+    )
+    .await
+}
+
+async fn list(node: &Node, credential: &[u8; 32]) -> Json {
+    let response = app_call(&node.socket, Some(credential), "interpreter-list", &[]).await;
+    assert_eq!(response.status, 200, "list failed: {:?}", response.body);
+    response.body
+}
+
+async fn watch(node: &Node, credential: &[u8; 32], body: Json) -> Json {
+    let response = app_call(
+        &node.socket,
+        Some(credential),
+        "interpreter-watch",
+        &serde_json::to_vec(&body).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, 200, "watch failed: {:?}", response.body);
+    response.body
+}
+
+#[tokio::test]
+async fn ws_v2_multiplexes_providers_and_keeps_connection_on_attach_rejection() {
+    let node = start_node().await;
     let provider_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, provider_credential) = issue_app(&node, provider_grants.clone()).await;
+    let caller_grants = GrantSpec {
         read: None,
         write: None,
-        call: false,
-        provide: true,
-        provide_names: Vec::new(),
+        provide_patterns: Vec::new(),
+        call_patterns: vec!["wiki/*".into()],
     };
-    let issued = owner
-        .call(
-            "issue-app",
-            &serde_json::to_vec(&IssueAppRequest {
-                grants: provider_grants.clone(),
-                expires_at: i64::MAX.to_string(),
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let provider_id_app: [u8; 32] = protocol::unhex(issued["app_id"].as_str().unwrap()).unwrap();
-    let provider_credential: [u8; 32] =
-        protocol::unhex(issued["credential"].as_str().unwrap()).unwrap();
-    let provider_client = Client::new(info.clone(), provider_credential).unwrap();
-    let caller_issued = owner
-        .call(
-            "issue-app",
-            &serde_json::to_vec(&IssueAppRequest {
-                grants: GrantSpec {
-                    read: Some(FilterSpec::All),
-                    write: None,
-                    call: true,
-                    provide: false,
-                    provide_names: Vec::new(),
-                },
-                expires_at: i64::MAX.to_string(),
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let caller_credential: [u8; 32] =
-        protocol::unhex(caller_issued["credential"].as_str().unwrap()).unwrap();
-    let caller_client = Client::new(info.clone(), caller_credential).unwrap();
+    let (_, caller_credential) = issue_app(&node, caller_grants).await;
 
-    let manifest = ProviderRegistration {
-        name: "ledger/balance".into(),
-        contract_version: CONTRACT_VERSION,
-        input_schema: json!({"type": "object"}),
-        output_schema: json!({"type": "object"}),
-        default_query: Some(DefaultQuery {
-            kinds: vec!["ledger".into()],
-        }),
-    };
-    let registered = provider_client
-        .call(
-            "interpreter-register",
-            &serde_json::to_vec(&manifest).unwrap(),
-        )
-        .await
-        .unwrap();
-    let provider_id = registered["provider_id"].as_str().unwrap().to_owned();
-    assert_eq!(registered["status"], "pending");
-    let (provider, rejected) = connect_provider(
-        &endpoint,
-        tls.certificate(),
-        &provider_credential,
-        &provider_id,
-    )
-    .await;
-    assert_eq!(rejected["error"]["code"], RPC_NOT_APPROVED);
-    drop(provider);
+    let first_manifest = manifest("wiki/a", &["wiki"]);
+    let first = register_provider(&node, &provider_credential, &first_manifest).await;
+    assert_eq!(first["status"], "approved");
+    let (first_id, first_digest) = registration_fields(&first);
+    let second_manifest = manifest("wiki/b", &["wiki"]);
+    let second = register_provider(&node, &provider_credential, &second_manifest).await;
+    let (second_id, second_digest) = registration_fields(&second);
 
-    owner
-        .call(
-            "interpreter-approve",
-            &serde_json::to_vec(&json!({"provider_id": provider_id})).unwrap(),
-        )
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
         .await
         .unwrap();
-    let described = caller_client
-        .call(
-            "interpreter-describe",
-            &protocol::unhex::<32>(&provider_id).unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(described["name"], "ledger/balance");
-    assert_eq!(described["connected"], false);
-    assert_eq!(described["default_query"]["kinds"], json!(["ledger"]));
+    let attached = attach(&mut provider, &first_id, &first_digest).await;
+    assert_eq!(attached["result"]["attached"], true);
+    assert_eq!(attached["result"]["name"], "wiki/a");
+    // Multiplexing: a second provider on the same connection.
+    let attached = attach(&mut provider, &second_id, &second_digest).await;
+    assert_eq!(attached["result"]["attached"], true);
+    assert_eq!(attached["result"]["name"], "wiki/b");
 
-    let (mut provider, attached) = connect_provider(
-        &endpoint,
-        tls.certificate(),
-        &provider_credential,
-        &provider_id,
-    )
-    .await;
-    assert_eq!(attached["result"]["ok"], true);
-    provider
-        .send_json(&rpc_request(
-            &json!("attach-2"),
-            RPC_ATTACH,
-            json!({"provider_id": provider_id}),
-        ))
-        .await;
-    let duplicate = provider.read_json().await;
+    // Duplicate (provider_id, manifest_digest) on the same connection is -32012.
+    let duplicate = attach(&mut provider, &first_id, &first_digest).await;
     assert_eq!(duplicate["error"]["code"], RPC_ALREADY_ATTACHED);
-    let other_issued = owner
-        .call(
-            "issue-app",
-            &serde_json::to_vec(&IssueAppRequest {
-                grants: provider_grants.clone(),
-                expires_at: i64::MAX.to_string(),
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let other_credential: [u8; 32] =
-        protocol::unhex(other_issued["credential"].as_str().unwrap()).unwrap();
-    let (other_provider, mismatch) = connect_provider(
-        &endpoint,
-        tls.certificate(),
-        &other_credential,
-        &provider_id,
-    )
-    .await;
+    // Wrong manifest_digest is -32013.
+    let mismatch = attach(&mut provider, &first_id, &"00".repeat(32)).await;
+    assert_eq!(mismatch["error"]["code"], RPC_DIGEST_MISMATCH);
+    // Another app's approved provider is -32011.
+    let other_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, other_credential) = issue_app(&node, other_grants).await;
+    let other_manifest = manifest("wiki/other", &["wiki"]);
+    let other = register_provider(&node, &other_credential, &other_manifest).await;
+    let (other_id, other_digest) = registration_fields(&other);
+    let mismatch = attach(&mut provider, &other_id, &other_digest).await;
     assert_eq!(mismatch["error"]["code"], RPC_PROVIDER_MISMATCH);
-    drop(other_provider);
-    let listed = caller_client.call("interpreter-list", &[]).await.unwrap();
-    assert_eq!(listed["providers"][0]["connected"], true);
-    assert_eq!(listed["providers"][0]["name"], "ledger/balance");
+    // A pending registration is -32010 and still keeps the connection open.
+    let occupied_manifest = manifest("wiki/occupied", &["wiki"]);
+    let occupied = register_provider(&node, &other_credential, &occupied_manifest).await;
+    assert_eq!(occupied["status"], "approved");
+    let pending = register_provider(&node, &provider_credential, &occupied_manifest).await;
+    assert_eq!(pending["status"], "pending");
+    let (pending_id, pending_digest) = registration_fields(&pending);
+    let rejected = attach(&mut provider, &pending_id, &pending_digest).await;
+    assert_eq!(rejected["error"]["code"], RPC_NOT_APPROVED);
 
-    let content = ContentId([4; 32]);
-    admin_client
-        .save(&SaveRequest {
-            request_id: RequestId([5; 32]),
-            content_id: content,
-            command: Command::Create {
-                fields: [
-                    (Field::Body, Value::Body("one".into())),
-                    (Field::Kind("ledger".into()), Value::Kind(true)),
-                ]
-                .into(),
-            },
-        })
-        .await
-        .unwrap();
-    let caller_view = caller_client.get(content).await.unwrap();
-    let pinned = caller_view["edit_token"].as_str().unwrap().to_owned();
-    let admin_view = admin_client.get(content).await.unwrap();
-    admin_client
-        .save(&SaveRequest {
-            request_id: RequestId([6; 32]),
-            content_id: content,
-            command: Command::Edit {
-                token: EditToken::from(
-                    protocol::unhex(admin_view["edit_token"].as_str().unwrap()).unwrap(),
-                ),
-                fields: [(Field::Body, Value::Body("two".into()))].into(),
-            },
-        })
-        .await
-        .unwrap();
-    let call = json!({
-        "provider": "ledger/balance",
-        "input": {"currency": "JPY"},
-        "contents": [{"id": hex(&content.0), "token": pinned}],
-        "timeout_ms": 5000,
-    });
-    let body = serde_json::to_vec(&call).unwrap();
-    let call_client = Client::new(info.clone(), caller_credential).unwrap();
+    // The connection remains usable after every rejected attach.
     let call_task = {
-        let body = body.clone();
-        tokio::spawn(async move { call_client.call("interpreter-call", &body).await })
+        let socket = node.socket.clone();
+        let body = serde_json::to_vec(&json!({
+            "provider": "wiki/a",
+            "provider_id": first_id,
+            "manifest_digest": first_digest,
+            "input": {"page": "a"},
+            "timeout_ms": 5000,
+        }))
+        .unwrap();
+        tokio::spawn(async move {
+            app_call(&socket, Some(&caller_credential), "interpreter-call", &body).await
+        })
     };
     let invoke = provider.read_json().await;
     assert_eq!(invoke["method"], RPC_INVOKE);
-    assert_eq!(invoke["params"]["contents"][0]["content"]["body"], "one");
-    assert_eq!(invoke["params"]["input"]["currency"], "JPY");
+    assert_eq!(invoke["params"]["name"], "wiki/a");
+    assert_eq!(invoke["params"]["provider_id"], first_id);
+    assert_eq!(invoke["params"]["manifest_digest"], first_digest);
+    let call_id = invoke["id"].clone();
     provider
-        .send_result(
-            &invoke["id"],
-            json!({"status": "ok", "data": {"balance": "12.30"}, "display": {"media_type": "text/plain", "text": "12.30"}}),
-        )
+        .send_json(&rpc_result(
+            &call_id,
+            json!({"status": "ok", "data": {"x": 1}, "displays": []}),
+        ))
         .await;
-    let result = call_task.await.unwrap().unwrap();
-    assert_eq!(result["status"], "ok");
-    assert_eq!(result["data"]["balance"], "12.30");
-    assert_eq!(result["display"]["text"], "12.30");
+    let response = call_task.await.unwrap();
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    assert_eq!(response.body["status"], "ok");
+    assert_eq!(response.body["data"]["x"], 1);
+    assert_eq!(response.body["provider_id"], first_id);
+    assert_eq!(response.body["manifest_digest"], first_digest);
+    assert_eq!(response.body["displays"], json!([]));
+}
 
-    let call_task = {
-        let body = body.clone();
-        let client = Client::new(info.clone(), caller_credential).unwrap();
-        tokio::spawn(async move { client.call("interpreter-call", &body).await })
+#[tokio::test]
+async fn manifest_update_drains_old_generation_and_same_connection_reattach_promotes() {
+    let node = start_node().await;
+    let provider_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
     };
-    let invoke = provider.read_json().await;
-    provider
-        .send_result(
-            &invoke["id"],
-            json!({"status": "error", "error": {"code": "unsupported", "message": "no rate"}}),
-        )
-        .await;
-    let result = call_task.await.unwrap().unwrap();
-    assert_eq!(result["status"], "error");
-    assert_eq!(result["error"]["code"], "unsupported");
-
-    let short = json!({
-        "provider": "ledger/balance",
-        "contents": [{"id": hex(&content.0), "token": caller_view["edit_token"]}],
-        "timeout_ms": 150,
-    });
-    let short_body = serde_json::to_vec(&short).unwrap();
-    let call_task = {
-        let client = Client::new(info.clone(), caller_credential).unwrap();
-        tokio::spawn(async move { client.call("interpreter-call", &short_body).await })
+    let (_, provider_credential) = issue_app(&node, provider_grants).await;
+    let caller_grants = GrantSpec {
+        read: None,
+        write: None,
+        provide_patterns: Vec::new(),
+        call_patterns: vec!["wiki/*".into()],
     };
-    let invoke = provider.read_json().await;
-    let timed_out = call_task.await.unwrap();
-    assert!(matches!(timed_out, Err(error) if error.is_status(504)));
-    let cancel = provider.read_json().await;
-    assert_eq!(cancel["method"], RPC_CANCEL);
-    assert_eq!(cancel["params"]["invocation_id"], invoke["id"]);
-
-    let call_task = {
-        let client = Client::new(info.clone(), caller_credential).unwrap();
-        let body = body.clone();
-        tokio::spawn(async move { client.call("interpreter-call", &body).await })
-    };
-    let invoke = provider.read_json().await;
-    let invocation = protocol::unhex::<32>(invoke["id"].as_str().unwrap()).unwrap();
-    let canceled = caller_client
-        .call("interpreter-cancel", &invocation)
+    let (_, caller_credential) = issue_app(&node, caller_grants).await;
+    let first_manifest = manifest("wiki/a", &["wiki"]);
+    let registered = register_provider(&node, &provider_credential, &first_manifest).await;
+    let (provider_id, first_digest) = registration_fields(&registered);
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
         .await
         .unwrap();
-    assert_eq!(canceled["canceled"], true);
-    assert!(matches!(
-        call_task.await.unwrap(),
-        Err(error) if error.is_status(409)
-    ));
-    let cancel = provider.read_json().await;
-    assert_eq!(cancel["method"], RPC_CANCEL);
-    assert_eq!(cancel["params"]["invocation_id"], invoke["id"]);
+    assert_eq!(
+        attach(&mut provider, &provider_id, &first_digest).await["result"]["attached"],
+        true
+    );
 
-    // Revoking Provide while a call is in flight closes the session and fails
-    // the waiter instead of leaving it until timeout.
-    let call_task = {
-        let client = Client::new(info.clone(), caller_credential).unwrap();
-        let body = body.clone();
-        tokio::spawn(async move { client.call("interpreter-call", &body).await })
+    // Start a call on generation 1 and hold its response.
+    let invocation = "aa".repeat(32);
+    let old_call = {
+        let socket = node.socket.clone();
+        let body = serde_json::to_vec(&json!({
+            "invocation_id": invocation,
+            "provider": "wiki/a",
+            "input": {"page": "old"},
+            "timeout_ms": 5000,
+        }))
+        .unwrap();
+        tokio::spawn(async move {
+            app_call(&socket, Some(&caller_credential), "interpreter-call", &body).await
+        })
     };
-    let _invoke = provider.read_json().await;
-    owner
+    let old_invoke = provider.read_json().await;
+    assert_eq!(old_invoke["method"], RPC_INVOKE);
+    assert_eq!(old_invoke["params"]["manifest_digest"], first_digest);
+    let old_call_id = old_invoke["id"].clone();
+
+    // Updating the manifest changes the digest and drains the old generation.
+    let mut updated_manifest = manifest("wiki/a", &["wiki"]);
+    updated_manifest.title = "Updated title".into();
+    let updated = register_provider(&node, &provider_credential, &updated_manifest).await;
+    assert_eq!(updated["status"], "approved");
+    let (same_id, second_digest) = registration_fields(&updated);
+    assert_eq!(same_id, provider_id);
+    assert_ne!(second_digest, first_digest);
+    let detached = provider.read_json().await;
+    assert_eq!(detached["method"], RPC_DETACHED);
+    assert_eq!(detached["params"]["provider_id"], provider_id);
+    assert_eq!(detached["params"]["manifest_digest"], first_digest);
+    assert_eq!(detached["params"]["reason"], "manifest_updated");
+    assert_eq!(detached["params"]["draining"], true);
+
+    // New calls wait for a re-attach of the new digest.
+    let unavailable = call(
+        &node,
+        &caller_credential,
+        json!({"provider": "wiki/a", "input": {}, "timeout_ms": 1000}),
+    )
+    .await;
+    assert_eq!(unavailable.status, 503);
+    assert_eq!(unavailable.body["error"], "interpreter_unavailable");
+
+    // The same connection may promote a new generation while the old drains.
+    let promoted = attach(&mut provider, &provider_id, &second_digest).await;
+    assert_eq!(promoted["result"]["attached"], true);
+    assert_eq!(promoted["result"]["manifest_digest"], second_digest);
+
+    let new_call = {
+        let socket = node.socket.clone();
+        let body = serde_json::to_vec(&json!({
+            "provider": "wiki/a",
+            "input": {"page": "new"},
+            "timeout_ms": 5000,
+        }))
+        .unwrap();
+        tokio::spawn(async move {
+            app_call(&socket, Some(&caller_credential), "interpreter-call", &body).await
+        })
+    };
+    let new_invoke = provider.read_json().await;
+    assert_eq!(new_invoke["method"], RPC_INVOKE);
+    assert_eq!(new_invoke["params"]["manifest_digest"], second_digest);
+    let new_call_id = new_invoke["id"].clone();
+
+    // The old in-flight call still returns the digest captured at its start.
+    provider
+        .send_json(&rpc_result(
+            &old_call_id,
+            json!({"status": "ok", "data": {"generation": 1}}),
+        ))
+        .await;
+    let old_response = old_call.await.unwrap();
+    assert_eq!(old_response.status, 200, "{:?}", old_response.body);
+    assert_eq!(old_response.body["manifest_digest"], first_digest);
+    assert_eq!(old_response.body["data"]["generation"], 1);
+
+    provider
+        .send_json(&rpc_result(
+            &new_call_id,
+            json!({"status": "ok", "data": {"generation": 2}}),
+        ))
+        .await;
+    let new_response = new_call.await.unwrap();
+    assert_eq!(new_response.status, 200, "{:?}", new_response.body);
+    assert_eq!(new_response.body["manifest_digest"], second_digest);
+    assert_eq!(new_response.body["data"]["generation"], 2);
+}
+
+#[tokio::test]
+async fn watch_resets_on_epoch_mismatch_and_hides_invisible_provider_activity() {
+    let node = start_node().await;
+    let wiki_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, wiki_credential) = issue_app(&node, wiki_grants).await;
+    let ledger_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["ledger/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, ledger_credential) = issue_app(&node, ledger_grants).await;
+    let caller_grants = GrantSpec {
+        read: None,
+        write: None,
+        provide_patterns: Vec::new(),
+        call_patterns: vec!["wiki/*".into()],
+    };
+    let (caller_app, caller_credential) = issue_app(&node, caller_grants.clone()).await;
+
+    let wiki_manifest = manifest("wiki/a", &["wiki"]);
+    let wiki = register_provider(&node, &wiki_credential, &wiki_manifest).await;
+    let (_, wiki_digest) = registration_fields(&wiki);
+    let ledger_manifest = manifest("ledger/b", &["ledger"]);
+    let ledger = register_provider(&node, &ledger_credential, &ledger_manifest).await;
+    let (ledger_id, ledger_digest) = registration_fields(&ledger);
+
+    let listed = list(&node, &caller_credential).await;
+    let epoch = listed["watch_epoch"].as_str().unwrap().to_owned();
+    let sequence = listed["sequence"].as_str().unwrap().to_owned();
+    let names: Vec<_> = listed["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|provider| provider["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, vec!["wiki/a".to_owned()]);
+
+    // Invisible provider activity (registration + connection) must not report
+    // a visible change.
+    let invisible_manifest = manifest("ledger/c", &["ledger"]);
+    let _ = register_provider(&node, &ledger_credential, &invisible_manifest).await;
+    let mut ledger_provider = RawProvider::connect(&node.socket, &ledger_credential, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(&mut ledger_provider, &ledger_id, &ledger_digest).await["result"]["attached"],
+        true
+    );
+    let unchanged = watch(
+        &node,
+        &caller_credential,
+        json!({
+            "watch_epoch": epoch,
+            "since_sequence": sequence,
+            "wait_ms": 100,
+        }),
+    )
+    .await;
+    assert_eq!(unchanged["changed"], false);
+    assert_eq!(unchanged["sequence"], sequence);
+
+    // A visible change reports changed with a newer sequence.
+    let mut updated_wiki = manifest("wiki/a", &["wiki"]);
+    updated_wiki.description = "visible update".into();
+    let _ = register_provider(&node, &wiki_credential, &updated_wiki).await;
+    let changed = watch(
+        &node,
+        &caller_credential,
+        json!({
+            "watch_epoch": epoch,
+            "since_sequence": sequence,
+            "wait_ms": 1000,
+        }),
+    )
+    .await;
+    assert_eq!(changed["changed"], true);
+    assert_ne!(changed["sequence"], sequence);
+
+    // Epoch mismatch resets immediately.
+    let reset = watch(
+        &node,
+        &caller_credential,
+        json!({
+            "watch_epoch": "00".repeat(32),
+            "since_sequence": "0",
+            "wait_ms": 20000,
+        }),
+    )
+    .await;
+    assert_eq!(reset["reset_required"], true);
+    assert_eq!(reset["changed"], true);
+    assert_eq!(reset["sequence"], "0");
+    assert_eq!(reset["watch_epoch"], epoch);
+
+    // The caller's own call_patterns change is visible.
+    let new_sequence = changed["sequence"].as_str().unwrap().to_owned();
+    let changed_grants = GrantSpec {
+        call_patterns: vec!["wiki/*".into(), "ledger/*".into()],
+        ..caller_grants
+    };
+    node.owner
         .call(
             "change-grants",
             &serde_json::to_vec(&ChangeGrantsRequest {
-                app_id: hex(&provider_id_app),
+                app_id: hex(&caller_app),
+                grants: changed_grants,
+                revoked: false,
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let grants_changed = watch(
+        &node,
+        &caller_credential,
+        json!({
+            "watch_epoch": epoch,
+            "since_sequence": new_sequence,
+            "wait_ms": 1000,
+        }),
+    )
+    .await;
+    assert_eq!(grants_changed["changed"], true);
+
+    let _ = (wiki_digest, ledger_digest);
+}
+
+#[tokio::test]
+async fn call_patterns_narrowing_cancels_unauthorized_inflight_call() {
+    let node = start_node().await;
+    let provider_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, provider_credential) = issue_app(&node, provider_grants).await;
+    let caller_grants = GrantSpec {
+        read: None,
+        write: None,
+        provide_patterns: Vec::new(),
+        call_patterns: vec!["wiki/*".into(), "ledger/*".into()],
+    };
+    let (caller_app, caller_credential) = issue_app(&node, caller_grants).await;
+    let registered =
+        register_provider(&node, &provider_credential, &manifest("wiki/a", &["wiki"])).await;
+    let (provider_id, digest) = registration_fields(&registered);
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let task = {
+        let socket = node.socket.clone();
+        let credential = caller_credential;
+        let body = serde_json::to_vec(&json!({
+            "invocation_id": "21".repeat(32),
+            "provider": "wiki/a",
+            "input": {},
+            "timeout_ms": 10000,
+        }))
+        .unwrap();
+        tokio::spawn(async move {
+            app_call(&socket, Some(&credential), "interpreter-call", &body).await
+        })
+    };
+    let invoke = provider.read_json().await;
+    assert_eq!(invoke["method"], RPC_INVOKE);
+
+    node.owner
+        .call(
+            "change-grants",
+            &serde_json::to_vec(&ChangeGrantsRequest {
+                app_id: hex(&caller_app),
                 grants: GrantSpec {
                     read: None,
                     write: None,
-                    call: false,
-                    provide: false,
-                    provide_names: Vec::new(),
+                    provide_patterns: Vec::new(),
+                    call_patterns: vec!["ledger/*".into()],
                 },
                 revoked: false,
                 expires_at: None,
@@ -482,28 +558,205 @@ async fn provider_attach_call_timeout_cancel_and_disconnect() {
         )
         .await
         .unwrap();
-    assert!(matches!(
-        call_task.await.unwrap(),
-        Err(error) if error.is_status(503)
-    ));
-    provider.read_close().await;
-    drop(provider);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(matches!(
-        caller_client.call("interpreter-call", &body).await,
-        Err(error) if error.is_status(503)
-    ));
+    let cancel = provider.read_json().await;
+    assert_eq!(cancel["method"], RPC_CANCEL);
+    assert_eq!(cancel["params"]["call_id"], invoke["id"]);
+    let response = task.await.unwrap();
+    assert_eq!(response.status, 409, "{:?}", response.body);
+    assert_eq!(response.body["error"], "interpreter_cancelled");
 
-    let (provider, attached) = connect_provider(
-        &endpoint,
-        tls.certificate(),
-        &provider_credential,
-        &provider_id,
+    let denied = call(
+        &node,
+        &caller_credential,
+        json!({"provider": "wiki/a", "input": {}, "timeout_ms": 1000}),
     )
     .await;
-    assert_eq!(attached["error"]["code"], RPC_NOT_APPROVED);
-    drop(provider);
+    assert_eq!(denied.status, 403, "{:?}", denied.body);
+    assert_eq!(denied.body["error"], "forbidden");
+}
 
-    stop.send(true).unwrap();
-    server.await.unwrap().unwrap();
+#[tokio::test]
+async fn graceful_switch_replaces_active_session_and_allows_old_reattach() {
+    let node = start_node().await;
+    let provider_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, provider_credential) = issue_app(&node, provider_grants).await;
+    let caller_grants = GrantSpec {
+        read: None,
+        write: None,
+        provide_patterns: Vec::new(),
+        call_patterns: vec!["wiki/*".into()],
+    };
+    let (_, caller_credential) = issue_app(&node, caller_grants).await;
+    let registered =
+        register_provider(&node, &provider_credential, &manifest("wiki/a", &["wiki"])).await;
+    let (provider_id, digest) = registration_fields(&registered);
+    let mut first = RawProvider::connect(&node.socket, &provider_credential, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(&mut first, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let mut second = RawProvider::connect(&node.socket, &provider_credential, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(&mut second, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let detached = first.read_json().await;
+    assert_eq!(detached["method"], RPC_DETACHED);
+    assert_eq!(detached["params"]["reason"], "replaced_by_new_session");
+    assert_eq!(detached["params"]["draining"], true);
+
+    // The demoted session had no in-flight calls, so the same connection can
+    // take routing back without a stale -32012 duplicate.
+    assert_eq!(
+        attach(&mut first, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let detached = second.read_json().await;
+    assert_eq!(detached["method"], RPC_DETACHED);
+    assert_eq!(detached["params"]["reason"], "replaced_by_new_session");
+
+    let task = {
+        let socket = node.socket.clone();
+        let body = serde_json::to_vec(&json!({
+            "provider": "wiki/a",
+            "input": {},
+            "timeout_ms": 5000,
+        }))
+        .unwrap();
+        tokio::spawn(async move {
+            app_call(&socket, Some(&caller_credential), "interpreter-call", &body).await
+        })
+    };
+    let invoke = first.read_json().await;
+    assert_eq!(invoke["method"], RPC_INVOKE);
+    first
+        .send_json(&rpc_result(
+            &invoke["id"],
+            json!({"status": "ok", "data": {"winner": "first"}}),
+        ))
+        .await;
+    let response = task.await.unwrap();
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    assert_eq!(response.body["data"]["winner"], "first");
+}
+
+#[tokio::test]
+async fn call_pins_conflict_and_cancel_authorization() {
+    let node = start_node().await;
+    let provider_grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["wiki/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let (_, provider_credential) = issue_app(&node, provider_grants).await;
+    let caller_grants = GrantSpec {
+        read: None,
+        write: None,
+        provide_patterns: Vec::new(),
+        call_patterns: vec!["wiki/*".into()],
+    };
+    let (_, caller_credential) = issue_app(&node, caller_grants.clone()).await;
+    let registered =
+        register_provider(&node, &provider_credential, &manifest("wiki/a", &["wiki"])).await;
+    let (provider_id, digest) = registration_fields(&registered);
+    let mut provider = RawProvider::connect(&node.socket, &provider_credential, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        attach(&mut provider, &provider_id, &digest).await["result"]["attached"],
+        true
+    );
+    let pinned_wrong = call(
+        &node,
+        &caller_credential,
+        json!({
+            "provider": "wiki/a",
+            "provider_id": "00".repeat(32),
+            "input": {},
+            "timeout_ms": 1000,
+        }),
+    )
+    .await;
+    assert_eq!(pinned_wrong.status, 409, "{:?}", pinned_wrong.body);
+    assert_eq!(pinned_wrong.body["error"], "interpreter_mismatch");
+
+    let invocation = "31".repeat(32);
+    let task = {
+        let socket = node.socket.clone();
+        let body = serde_json::to_vec(&json!({
+            "invocation_id": invocation,
+            "provider": "wiki/a",
+            "input": {},
+            "timeout_ms": 10000,
+        }))
+        .unwrap();
+        tokio::spawn(async move {
+            app_call(&socket, Some(&caller_credential), "interpreter-call", &body).await
+        })
+    };
+    let invoke = provider.read_json().await;
+    assert_eq!(invoke["method"], RPC_INVOKE);
+    let duplicate = call(
+        &node,
+        &caller_credential,
+        json!({
+            "invocation_id": invocation,
+            "provider": "wiki/a",
+            "input": {},
+            "timeout_ms": 1000,
+        }),
+    )
+    .await;
+    assert_eq!(duplicate.status, 409, "{:?}", duplicate.body);
+    assert_eq!(duplicate.body["error"], "invocation_id_conflict");
+
+    let (_, other_credential) = issue_app(
+        &node,
+        GrantSpec {
+            read: None,
+            write: None,
+            provide_patterns: Vec::new(),
+            call_patterns: vec!["wiki/*".into()],
+        },
+    )
+    .await;
+    let forbidden = app_call(
+        &node.socket,
+        Some(&other_credential),
+        "interpreter-cancel",
+        &serde_json::to_vec(&json!({"invocation_id": invocation})).unwrap(),
+    )
+    .await;
+    assert_eq!(forbidden.status, 403, "{:?}", forbidden.body);
+    let missing = app_call(
+        &node.socket,
+        Some(&caller_credential),
+        "interpreter-cancel",
+        &serde_json::to_vec(&json!({"invocation_id": "32".repeat(32)})).unwrap(),
+    )
+    .await;
+    assert_eq!(missing.status, 404, "{:?}", missing.body);
+    let cancelled = app_call(
+        &node.socket,
+        Some(&caller_credential),
+        "interpreter-cancel",
+        &serde_json::to_vec(&json!({"invocation_id": invocation})).unwrap(),
+    )
+    .await;
+    assert_eq!(cancelled.status, 200, "{:?}", cancelled.body);
+    assert_eq!(cancelled.body["cancelled"], true);
+    let response = task.await.unwrap();
+    assert_eq!(response.status, 409, "{:?}", response.body);
+    assert_eq!(response.body["error"], "interpreter_cancelled");
+    let _ = caller_grants;
 }
