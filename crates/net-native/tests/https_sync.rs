@@ -25,6 +25,16 @@ use tokio::{net::TcpListener, sync::watch};
 mod support;
 use support::OwnerApi;
 
+async fn bounded_sync(
+    future: impl std::future::Future<
+        Output = Result<harmion_net_native::sync::SyncReport, harmion_net_native::Error>,
+    >,
+) -> Result<harmion_net_native::sync::SyncReport, harmion_net_native::Error> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), future)
+        .await
+        .expect("sync round must converge within the bounded wait")
+}
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Directory(PathBuf);
 impl Directory {
@@ -278,7 +288,7 @@ async fn peer_push_and_pull_wake_an_app_subscription() {
         ),
         async {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            peer::sync_once(&a.store, &a.tls, b.identity.node)
+            bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
                 .await
                 .unwrap();
         },
@@ -310,7 +320,7 @@ async fn peer_push_and_pull_wake_an_app_subscription() {
         ),
         async {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            peer::sync_once(&b.store, &b.tls, a.identity.node)
+            bounded_sync(peer::sync_once(&b.store, &b.tls, a.identity.node))
                 .await
                 .unwrap();
         },
@@ -362,7 +372,7 @@ async fn actual_mutual_tls_sync_preserves_partitioned_edits_and_deletion_conflic
         },
     )
     .await;
-    peer::sync_once(&a.store, &a.tls, b.identity.node)
+    bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
         .await
         .unwrap();
     let at = a.get().await.edit_token;
@@ -383,7 +393,7 @@ async fn actual_mutual_tls_sync_preserves_partitioned_edits_and_deletion_conflic
         },
     )
     .await;
-    let report = peer::sync_once(&a.store, &a.tls, b.identity.node)
+    let report = bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
         .await
         .unwrap();
     assert!(report.uploaded > 0 && report.downloaded > 0);
@@ -400,19 +410,19 @@ async fn actual_mutual_tls_sync_preserves_partitioned_edits_and_deletion_conflic
         },
     )
     .await;
-    peer::sync_once(&b.store, &b.tls, a.identity.node)
+    bounded_sync(peer::sync_once(&b.store, &b.tls, a.identity.node))
         .await
         .unwrap();
     assert_eq!(a.snapshot().await, b.snapshot().await);
     assert_eq!(a.snapshot().await.life, Life::Conflict);
     for _ in 0..3 {
-        peer::sync_once(&a.store, &a.tls, b.identity.node)
+        bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
             .await
             .unwrap();
     }
     assert_eq!(a.count().await, 5);
     assert_eq!(b.count().await, 5);
-    let settled = peer::sync_once(&a.store, &a.tls, b.identity.node)
+    let settled = bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
         .await
         .unwrap();
     assert_eq!((settled.uploaded, settled.downloaded), (0, 0));
@@ -545,7 +555,7 @@ async fn lost_ack_and_restart_keep_durable_progress() {
         reply,
         PeerReply::CursorMismatch { current: 1, .. }
     ));
-    peer::sync_once(&a.store, &a.tls, b.identity.node)
+    bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
         .await
         .unwrap();
     assert_eq!(b.count().await, 1);
@@ -643,7 +653,7 @@ async fn both_peers_can_initiate_sync_without_cursor_races() {
         },
     )
     .await;
-    peer::sync_once(&a.store, &a.tls, b.identity.node)
+    bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
         .await
         .unwrap();
     for n in 1..=5 {
@@ -666,8 +676,8 @@ async fn both_peers_can_initiate_sync_without_cursor_races() {
         )
         .await;
         let (left, right) = tokio::join!(
-            peer::sync_once(&a.store, &a.tls, b.identity.node),
-            peer::sync_once(&b.store, &b.tls, a.identity.node)
+            bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node)),
+            bounded_sync(peer::sync_once(&b.store, &b.tls, a.identity.node))
         );
         left.unwrap();
         right.unwrap();
@@ -732,7 +742,7 @@ async fn rejected_update_reports_id_and_reason_after_rolling_back_page_prefix() 
             .unwrap(),
         0
     );
-    peer::sync_once(&a.store, &a.tls, b.identity.node)
+    bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
         .await
         .unwrap();
     assert_eq!(b.count().await, 1);
@@ -752,7 +762,7 @@ async fn conflicting_body(node: &Node) {
 
 async fn make_body_conflict(a: &Node, b: &Node) {
     conflicting_body(a).await;
-    peer::sync_once(&a.store, &a.tls, b.identity.node)
+    bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
         .await
         .unwrap();
     let at = a.get().await.edit_token;
@@ -773,7 +783,7 @@ async fn make_body_conflict(a: &Node, b: &Node) {
         },
     )
     .await;
-    peer::sync_once(&a.store, &a.tls, b.identity.node)
+    bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
         .await
         .unwrap();
     assert_eq!(a.snapshot().await.fields[&Field::Body].candidates.len(), 2);
@@ -838,7 +848,7 @@ async fn ui_shaped_select_request_resolves_a_body_conflict() {
     });
     let request = save_request(&json.to_string()).unwrap();
     client.save(&request).await.unwrap();
-    peer::sync_once(&b.store, &b.tls, a.identity.node)
+    bounded_sync(peer::sync_once(&b.store, &b.tls, a.identity.node))
         .await
         .unwrap();
     assert_eq!(a.snapshot().await.fields[&Field::Body].candidates.len(), 1);
@@ -930,7 +940,7 @@ async fn ui_shaped_merge_plan_and_resolve_clear_a_body_conflict() {
     });
     let request = save_request(&json.to_string()).unwrap();
     client.save(&request).await.unwrap();
-    peer::sync_once(&b.store, &b.tls, a.identity.node)
+    bounded_sync(peer::sync_once(&b.store, &b.tls, a.identity.node))
         .await
         .unwrap();
     assert_eq!(a.snapshot().await.fields[&Field::Body].candidates.len(), 1);
@@ -1047,7 +1057,7 @@ async fn one_outgoing_round_copies_originals_in_both_directions() {
         },
     )
     .await;
-    peer::sync_once(&a.store, &a.tls, b.identity.node)
+    bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
         .await
         .unwrap();
     assert_eq!(
@@ -1099,7 +1109,7 @@ async fn a_large_original_inventory_syncs_across_rounds() {
         originals.push((hash, data));
     }
     for _ in 0..4 {
-        peer::sync_once(&a.store, &a.tls, b.identity.node)
+        bounded_sync(peer::sync_once(&a.store, &a.tls, b.identity.node))
             .await
             .unwrap();
     }

@@ -271,3 +271,80 @@ pub fn validate_grants(grants: &Grants) -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn administrator_requires_full_read_write_and_both_management_flags() {
+        assert!(Grants::administrator().is_administrator());
+        assert!(
+            !Grants {
+                manage_apps: false,
+                ..Grants::administrator()
+            }
+            .is_administrator()
+        );
+        assert!(
+            !Grants {
+                manage_nodes: false,
+                ..Grants::administrator()
+            }
+            .is_administrator()
+        );
+        assert!(
+            !Grants {
+                read: Some(Filter::Kinds(["wiki".into()].into())),
+                ..Grants::administrator()
+            }
+            .is_administrator()
+        );
+        assert!(
+            !Grants {
+                write: None,
+                ..Grants::administrator()
+            }
+            .is_administrator()
+        );
+    }
+
+    #[test]
+    fn can_provide_tracks_the_provide_flag() {
+        assert!(Grants::administrator().can_provide());
+        assert!(
+            !Grants {
+                provide: false,
+                ..Grants::administrator()
+            }
+            .can_provide()
+        );
+    }
+
+    #[test]
+    fn validate_grants_rejects_unusable_provider_name_configurations() {
+        assert!(validate_grants(&Grants::administrator()).is_ok());
+        let named = Grants {
+            provide_names: ["ledger/balance".to_string()].into(),
+            ..Grants::administrator()
+        };
+        assert!(validate_grants(&named).is_ok());
+        let names_without_provide = Grants {
+            provide: false,
+            provide_names: ["ledger/balance".to_string()].into(),
+            ..Grants::administrator()
+        };
+        assert!(matches!(
+            validate_grants(&names_without_provide),
+            Err(Error::InvalidRequest)
+        ));
+        let invalid_name = Grants {
+            provide_names: [String::new()].into(),
+            ..Grants::administrator()
+        };
+        assert!(matches!(
+            validate_grants(&invalid_name),
+            Err(Error::InvalidRequest)
+        ));
+    }
+}

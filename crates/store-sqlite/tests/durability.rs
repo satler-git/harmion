@@ -797,3 +797,27 @@ fn attachment_originals_survive_backup_and_enforce_size_limit() {
         Some(bytes)
     );
 }
+
+#[test]
+fn replication_page_rejects_bounds_beyond_the_local_log() {
+    let dir = Directory::new();
+    let mut store = dir.store(1);
+    save(&mut store, &[root()]);
+    let epoch = identity(1).epoch;
+    // after == high is the valid empty page at the accepted high.
+    let empty = store
+        .transaction(|tx| replication::page(tx, epoch, 1, 1))
+        .unwrap();
+    assert!(empty.entries.is_empty());
+    assert_eq!(empty.through, 1);
+    // after > high must not be served.
+    assert!(matches!(
+        store.transaction(|tx| replication::page(tx, epoch, 2, 1)),
+        Err(Error::InvalidPage)
+    ));
+    // high beyond the accepted log must not be served.
+    assert!(matches!(
+        store.transaction(|tx| replication::page(tx, epoch, 0, 2)),
+        Err(Error::InvalidPage)
+    ));
+}

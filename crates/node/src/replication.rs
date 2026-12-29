@@ -85,3 +85,70 @@ pub fn validate_page<T>(page: &Page<T>, record_bytes: fn(&T) -> &[u8]) -> Result
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmion_protocol::{LogEntry, Page};
+
+    fn page(after: u64, through: u64, high: u64, entries: Vec<LogEntry<Vec<u8>>>) -> Page<Vec<u8>> {
+        Page {
+            epoch: LogEpoch([1; 32]),
+            after,
+            through,
+            high,
+            entries,
+        }
+    }
+
+    fn entry(seq: u64, len: usize) -> LogEntry<Vec<u8>> {
+        LogEntry {
+            seq,
+            record: vec![0; len],
+        }
+    }
+
+    fn bytes(record: &Vec<u8>) -> &[u8] {
+        record
+    }
+
+    #[test]
+    fn validate_page_enforces_after_through_high_and_the_entry_count() {
+        assert!(matches!(
+            validate_page(&page(2, 1, 1, Vec::new()), bytes),
+            Err(Error::InvalidPage)
+        ));
+        assert!(validate_page(&page(2, 2, 2, Vec::new()), bytes).is_ok());
+        // Only through > high is invalid; the entry matches through so the
+        // trailing consistency check would otherwise accept the page.
+        assert!(matches!(
+            validate_page(&page(0, 2, 1, vec![entry(2, 0)]), bytes),
+            Err(Error::InvalidPage)
+        ));
+        let too_many: Vec<LogEntry<Vec<u8>>> = (1..=MAX_PAGE_ENTRIES as u64 + 1)
+            .map(|seq| entry(seq, 0))
+            .collect();
+        let through = too_many.len() as u64;
+        assert!(matches!(
+            validate_page(&page(0, through, through, too_many), bytes),
+            Err(Error::InvalidPage)
+        ));
+        assert!(validate_page(&page(0, 2, 2, vec![entry(1, 0), entry(2, 0)]), bytes).is_ok());
+    }
+
+    #[test]
+    fn validate_page_enforces_the_cumulative_record_byte_budget() {
+        let half = MAX_PAGE_RECORD_BYTES / 2;
+        // Exactly at the budget is accepted.
+        assert!(validate_page(&page(0, 2, 2, vec![entry(1, half), entry(2, half)]), bytes).is_ok());
+        // A byte over the budget is rejected across entries even though each
+        // entry alone fits.
+        assert!(matches!(
+            validate_page(
+                &page(0, 2, 2, vec![entry(1, half + 1), entry(2, half + 1)]),
+                bytes
+            ),
+            Err(Error::InvalidPage)
+        ));
+    }
+}

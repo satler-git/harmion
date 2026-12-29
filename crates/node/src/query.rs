@@ -238,3 +238,96 @@ fn evaluate_attribute(value: &AttributeValue, predicate: &AttributePredicate) ->
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmion_domain::{Candidate, Content, Field, Value};
+    use std::cmp::Ordering;
+    use std::collections::BTreeMap;
+
+    fn snapshot(life: Life, conflicted_body: bool) -> ContentSnapshot {
+        let mut fields = BTreeMap::new();
+        if conflicted_body {
+            fields.insert(
+                Field::Body,
+                FieldState {
+                    selected: UpdateId([1; 32]),
+                    candidates: vec![
+                        Candidate {
+                            value: Value::Body("left".into()),
+                            versions: [UpdateId([1; 32])].into(),
+                        },
+                        Candidate {
+                            value: Value::Body("right".into()),
+                            versions: [UpdateId([2; 32])].into(),
+                        },
+                    ],
+                },
+            );
+        }
+        ContentSnapshot {
+            content: Content {
+                id: ContentId([1; 32]),
+                body: String::new(),
+                attributes: BTreeMap::new(),
+                kinds: Default::default(),
+            },
+            life,
+            created_at: 0,
+            updated_at: 0,
+            basis: Default::default(),
+            fields,
+        }
+    }
+
+    #[test]
+    fn query_ttl_is_five_minutes_in_microseconds() {
+        assert_eq!(QUERY_TTL_MICROS, 300_000_000);
+    }
+
+    #[test]
+    fn query_limits_reject_zero_and_anything_above_the_page_cap() {
+        assert!(validate_limit(1).is_ok());
+        assert!(validate_limit(MAX_QUERY_PAGE_ITEMS).is_ok());
+        assert!(matches!(validate_limit(0), Err(Error::InvalidRequest)));
+        assert!(matches!(
+            validate_limit(MAX_QUERY_PAGE_ITEMS + 1),
+            Err(Error::InvalidRequest)
+        ));
+    }
+
+    #[test]
+    fn ordering_operators_only_include_equality_for_or_equal_operators() {
+        assert!(!matches_order(OrderOperator::Less, Ordering::Equal));
+        assert!(matches_order(OrderOperator::LessOrEqual, Ordering::Equal));
+        assert!(!matches_order(OrderOperator::Greater, Ordering::Equal));
+        assert!(matches_order(
+            OrderOperator::GreaterOrEqual,
+            Ordering::Equal
+        ));
+        assert!(matches_order(OrderOperator::Less, Ordering::Less));
+        assert!(matches_order(OrderOperator::LessOrEqual, Ordering::Less));
+        assert!(matches_order(OrderOperator::Greater, Ordering::Greater));
+        assert!(matches_order(
+            OrderOperator::GreaterOrEqual,
+            Ordering::Greater
+        ));
+        assert!(!matches_order(
+            OrderOperator::LessOrEqual,
+            Ordering::Greater
+        ));
+        assert!(!matches_order(
+            OrderOperator::GreaterOrEqual,
+            Ordering::Less
+        ));
+    }
+
+    #[test]
+    fn conflict_state_covers_deletion_and_publicly_hidden_field_conflicts() {
+        assert!(!conflicted(&snapshot(Life::Live, false)));
+        assert!(!conflicted(&snapshot(Life::Deleted, false)));
+        assert!(conflicted(&snapshot(Life::Conflict, false)));
+        assert!(conflicted(&snapshot(Life::Live, true)));
+    }
+}

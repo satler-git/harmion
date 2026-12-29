@@ -345,3 +345,93 @@ fn disabled_enforcement_still_requires_an_administrator() {
         .unwrap_err();
     assert!(matches!(error, Error::Forbidden));
 }
+
+fn owner_credential(id: u8, revoked: bool) -> owner::OwnerCredential {
+    owner::OwnerCredential {
+        id: [id; 32],
+        mechanism: owner::MECHANISM_SSH,
+        public_key: format!("ssh-ed25519 synthetic-{id}"),
+        fingerprint: format!("SHA256:synthetic-{id}"),
+        label: format!("credential-{id}"),
+        created_at: 100,
+        last_used_at: None,
+        revoked,
+    }
+}
+
+fn seed_owner_credentials(
+    test: &mut Test,
+    credentials: &[owner::OwnerCredential],
+    recovery_hash: Option<[u8; 32]>,
+) {
+    let credentials = credentials.to_vec();
+    test.store
+        .transaction(move |tx| {
+            for credential in &credentials {
+                tx.insert_owner_credential(credential)?;
+            }
+            tx.put_owner_policy(&owner::OwnerPolicy {
+                enforce: true,
+                recovery_hash,
+                updated_at: 100,
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn revoke_marks_only_the_requested_credential_and_unknown_ids_are_not_found() {
+    let mut test = Test::new();
+    let first = owner_credential(1, false);
+    let second = owner_credential(2, false);
+    seed_owner_credentials(&mut test, &[first, second], Some([7; 32]));
+
+    assert!(matches!(
+        test.store
+            .transaction(|tx| owner::revoke(tx, [99; 32], "owner", 200)),
+        Err(Error::NotFound)
+    ));
+    test.store
+        .transaction(|tx| owner::revoke(tx, [1; 32], "owner", 200))
+        .unwrap();
+    let status = test.store.transaction(|tx| owner::status(tx)).unwrap();
+    let by_id = |id: u8| {
+        status
+            .credentials
+            .iter()
+            .find(|credential| credential.id == hex(&[id; 32]))
+            .unwrap()
+    };
+    assert!(by_id(1).revoked);
+    assert!(!by_id(2).revoked);
+    assert!(
+        status
+            .audit
+            .iter()
+            .any(|entry| entry.operation == "owner-revoke" && entry.result == "revoked")
+    );
+}
+
+#[test]
+fn revoking_the_last_credential_without_recovery_is_forbidden() {
+    let mut test = Test::new();
+    seed_owner_credentials(&mut test, &[owner_credential(1, false)], None);
+    assert!(matches!(
+        test.store
+            .transaction(|tx| owner::revoke(tx, [1; 32], "owner", 200)),
+        Err(Error::Forbidden)
+    ));
+    let status = test.store.transaction(|tx| owner::status(tx)).unwrap();
+    assert!(!status.credentials[0].revoked);
+}
+
+#[test]
+fn revoking_the_last_credential_is_allowed_when_recovery_is_configured() {
+    let mut test = Test::new();
+    seed_owner_credentials(&mut test, &[owner_credential(1, false)], Some([7; 32]));
+    test.store
+        .transaction(|tx| owner::revoke(tx, [1; 32], "owner", 200))
+        .unwrap();
+    let status = test.store.transaction(|tx| owner::status(tx)).unwrap();
+    assert!(status.credentials[0].revoked);
+}

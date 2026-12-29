@@ -14,6 +14,16 @@ use harmion_store_sqlite::SqliteStore;
 use iroh::{Endpoint, SecretKey, address_lookup::MemoryLookup};
 use tokio::sync::watch;
 
+async fn bounded_sync(
+    future: impl std::future::Future<
+        Output = Result<harmion_net_native::sync::SyncReport, harmion_net_native::Error>,
+    >,
+) -> Result<harmion_net_native::sync::SyncReport, harmion_net_native::Error> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), future)
+        .await
+        .expect("sync round must converge within the bounded wait")
+}
+
 #[tokio::test]
 async fn sync_works_through_a_custom_relay_with_no_direct_ip_transport() {
     let mut config = iroh_relay::server::ServerConfig::default();
@@ -89,7 +99,7 @@ async fn sync_works_through_a_custom_relay_with_no_direct_ip_transport() {
         endpoint: a.clone(),
     };
     assert_eq!(
-        sync::sync_once(&sa, &transport, ib.node)
+        bounded_sync(sync::sync_once(&sa, &transport, ib.node))
             .await
             .unwrap()
             .downloaded,
@@ -216,7 +226,7 @@ async fn endpoint_identity_survives_ip_change_without_reapproval() {
     .await
     .unwrap();
     assert_eq!(
-        sync::sync_once(&sa, &transport, ib.node)
+        bounded_sync(sync::sync_once(&sa, &transport, ib.node))
             .await
             .unwrap()
             .downloaded,
@@ -250,7 +260,7 @@ async fn endpoint_identity_survives_ip_change_without_reapproval() {
     .await
     .unwrap();
     assert_eq!(
-        sync::sync_once(&sa, &transport, ib.node)
+        bounded_sync(sync::sync_once(&sa, &transport, ib.node))
             .await
             .unwrap()
             .downloaded,

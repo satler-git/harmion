@@ -9,6 +9,23 @@
 test_tool = "nextest"
 additional_cargo_test_args = ["--locked"]
 
+# Tests from the six core crates are run for every mutant so cross-crate
+# integration tests can kill mutations in harmion-node logic. The mutated
+# package itself must be listed explicitly: setting test_package replaces the
+# default "package containing the mutant" selection.
+test_package = [
+  "harmion-node",
+  "harmion-store-sqlite",
+  "harmion-net-native",
+  "harmion-worker",
+  "harmion-runtime",
+  "harmion-android",
+]
+
+# A mutant that hangs a test loop is still worth a clear result; give each
+# test enough time to finish on a loaded machine before classifying it.
+minimum_test_timeout = 120
+
 exclude_globs = [
   # Tier 3: apps (GUI, CLI/TUI, servers, migration CLI, import tools).
   "apps/**",

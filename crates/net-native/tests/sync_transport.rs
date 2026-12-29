@@ -13,6 +13,16 @@ use harmion_node::{
 use harmion_protocol::*;
 use harmion_store_sqlite::SqliteStore;
 
+async fn bounded_sync(
+    future: impl std::future::Future<
+        Output = Result<harmion_net_native::sync::SyncReport, harmion_net_native::Error>,
+    >,
+) -> Result<harmion_net_native::sync::SyncReport, harmion_net_native::Error> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), future)
+        .await
+        .expect("sync round must converge within the bounded wait")
+}
+
 struct Node {
     store: SharedStore<SqliteStore>,
     identity: Identity,
@@ -130,7 +140,7 @@ async fn an_unresponsive_peer_does_not_lock_out_another_peer() {
         _=sync::sync_once(&a.store,&routes,stalled.identity.node) => panic!("stalled peer returned"),
         result=async {
             routes.entered.notified().await;
-            tokio::time::timeout(std::time::Duration::from_secs(2),sync::sync_once(&a.store,&routes,online.identity.node)).await
+            tokio::time::timeout(std::time::Duration::from_secs(2),bounded_sync(sync::sync_once(&a.store,&routes,online.identity.node))).await
         } => {assert_eq!(result.expect("another peer was blocked").unwrap().downloaded,1);},
     }
 }
@@ -188,7 +198,7 @@ async fn same_round_runs_without_a_tls_host_and_stops_echoing() {
     let unknown = a.status().await;
     assert!(unknown.peers[0].last_success_at.is_none());
     assert_eq!(unknown.peers[0].unconfirmed_local, "1");
-    let first = sync::sync_once(&a.store, &transport, b.identity.node)
+    let first = bounded_sync(sync::sync_once(&a.store, &transport, b.identity.node))
         .await
         .unwrap();
     assert_eq!((first.uploaded, first.downloaded), (1, 1));
@@ -201,10 +211,10 @@ async fn same_round_runs_without_a_tls_host_and_stops_echoing() {
     assert_eq!(status.peers[0].unconfirmed_local, "1");
     // B received a push but did not initiate a round: don't invent a B-side proof.
     assert!(b.status().await.peers[0].last_success_at.is_none());
-    sync::sync_once(&a.store, &transport, b.identity.node)
+    bounded_sync(sync::sync_once(&a.store, &transport, b.identity.node))
         .await
         .unwrap();
-    let quiet = sync::sync_once(&a.store, &transport, b.identity.node)
+    let quiet = bounded_sync(sync::sync_once(&a.store, &transport, b.identity.node))
         .await
         .unwrap();
     assert_eq!((quiet.uploaded, quiet.downloaded), (0, 0));
@@ -236,7 +246,7 @@ async fn failed_round_preserves_proof_and_successful_retry_clears_failure() {
         remote: &b,
         retire_on_page: false,
     };
-    sync::sync_once(&a.store, &transport, b.identity.node)
+    bounded_sync(sync::sync_once(&a.store, &transport, b.identity.node))
         .await
         .unwrap();
     let before = a.status().await;
@@ -255,7 +265,7 @@ async fn failed_round_preserves_proof_and_successful_retry_clears_failure() {
         }
     }
     assert!(
-        sync::sync_once(&a.store, &Offline, b.identity.node)
+        bounded_sync(sync::sync_once(&a.store, &Offline, b.identity.node))
             .await
             .is_err()
     );
@@ -278,7 +288,7 @@ async fn failed_round_preserves_proof_and_successful_retry_clears_failure() {
             .unwrap()
             .contains("sensitive")
     );
-    sync::sync_once(&a.store, &transport, b.identity.node)
+    bounded_sync(sync::sync_once(&a.store, &transport, b.identity.node))
         .await
         .unwrap();
     let retried = a.status().await;
@@ -316,9 +326,13 @@ async fn lost_ack_does_not_fabricate_confirmation_and_cursor_retry_recovers_it()
         retire_on_page: false,
     };
     assert!(
-        sync::sync_once(&a.store, &LoseAck(transport), b.identity.node)
-            .await
-            .is_err()
+        bounded_sync(sync::sync_once(
+            &a.store,
+            &LoseAck(transport),
+            b.identity.node
+        ))
+        .await
+        .is_err()
     );
     assert_eq!(b.status().await.local_high, "1"); // Data arrived; ACK did not.
     let failed = a.status().await;
@@ -333,7 +347,7 @@ async fn lost_ack_does_not_fabricate_confirmation_and_cursor_retry_recovers_it()
         remote: &b,
         retire_on_page: false,
     };
-    let report = sync::sync_once(&a.store, &transport, b.identity.node)
+    let report = bounded_sync(sync::sync_once(&a.store, &transport, b.identity.node))
         .await
         .unwrap();
     assert_eq!(report.uploaded, 0);
@@ -371,7 +385,7 @@ async fn invalid_remote_cursor_is_not_recorded_as_a_confirmation() {
         retire_on_page: false,
     });
     assert!(matches!(
-        sync::sync_once(&a.store, &transport, b.identity.node).await,
+        bounded_sync(sync::sync_once(&a.store, &transport, b.identity.node)).await,
         Err(Error::InvalidResponse)
     ));
     let status = a.status().await;
@@ -395,7 +409,7 @@ async fn retirement_while_response_is_in_flight_rejects_page_and_cursor() {
         retire_on_page: true,
     };
     assert!(matches!(
-        sync::sync_once(&a.store, &transport, b.identity.node).await,
+        bounded_sync(sync::sync_once(&a.store, &transport, b.identity.node)).await,
         Err(Error::Node(harmion_node::Error::PeerRetired))
     ));
     let status = a.status().await;

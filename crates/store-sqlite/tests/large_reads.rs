@@ -306,3 +306,88 @@ fn fitting_reads_keep_purpose_and_reusable_fixed_basis() {
         .unwrap();
     assert_eq!(candidates, 2);
 }
+
+#[test]
+fn query_pages_stop_at_the_response_budget_before_an_item_that_only_fits_when_over_budget() {
+    use harmion_node::application::TokenFormat;
+    use harmion_node::query;
+    use harmion_protocol::query::Condition;
+    use harmion_protocol::{MAX_APP_RESPONSE_BYTES, read_view_size};
+
+    let mut t = Test::new("query-budget");
+    let admin = t.admin.clone();
+    let save_content = |t: &mut Test, id: u8, body_len: usize| {
+        let mut save = request(
+            id,
+            Command::Create {
+                fields: body("a".repeat(body_len)),
+            },
+        );
+        save.content_id = ContentId([id; 32]);
+        app::save(&mut t.store, &mut t.host, &admin, &save).unwrap();
+    };
+    let large_body = 1_000_000;
+    save_content(&mut t, 1, large_body);
+    let initial = query::start(
+        &mut t.store,
+        &mut t.host,
+        &admin,
+        &Condition::And(vec![]),
+        1,
+        true,
+        TokenFormat::V1,
+    )
+    .unwrap();
+    let first = &initial.items[0];
+    let first_size = read_view_size(first, usize::MAX).unwrap();
+    let overhead = first_size - large_body;
+    for id in 2..=8u8 {
+        save_content(&mut t, id, large_body);
+    }
+    let spent = 8 * first_size;
+    let budget = MAX_APP_RESPONSE_BYTES - 256;
+    let remaining = budget - spent;
+    assert!(remaining > 0);
+    // The ninth item is larger than the remaining budget but would fit in the
+    // extra slack produced if the reservation were added instead of subtracted.
+    let ninth_size = remaining + 128;
+    save_content(&mut t, 9, ninth_size - overhead);
+
+    let page = query::start(
+        &mut t.store,
+        &mut t.host,
+        &admin,
+        &Condition::And(vec![]),
+        32,
+        true,
+        TokenFormat::V1,
+    )
+    .unwrap();
+    assert_eq!(
+        page.items.len(),
+        8,
+        "only the items inside the response budget may be returned"
+    );
+    assert!(page.next.is_some(), "the ninth item needs another page");
+    let sizes: Vec<usize> = page
+        .items
+        .iter()
+        .map(|item| read_view_size(item, usize::MAX).unwrap())
+        .collect();
+    assert!(sizes.iter().sum::<usize>() <= budget);
+    assert_eq!(sizes[0], first_size);
+
+    let next = query::next(
+        &mut t.store,
+        &mut t.host,
+        &admin,
+        page.next.unwrap(),
+        32,
+        true,
+        TokenFormat::V1,
+    )
+    .unwrap();
+    assert_eq!(next.items.len(), 1);
+    assert_eq!(next.items[0].content.id, ContentId([9; 32]));
+    assert!(next.next.is_none());
+}

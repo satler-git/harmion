@@ -171,7 +171,10 @@ async fn join_approve_and_sync_both_directions_through_the_app_api() {
         .await
         .unwrap();
 
-    let report = b_runtime.sync_now().await.unwrap();
+    let report = tokio::time::timeout(std::time::Duration::from_secs(30), b_runtime.sync_now())
+        .await
+        .expect("sync round must converge within the bounded wait")
+        .unwrap();
     assert!(
         report.peers.iter().all(|peer| peer.error.is_none()),
         "{report:?}"
@@ -194,7 +197,10 @@ async fn join_approve_and_sync_both_directions_through_the_app_api() {
         })
         .await
         .unwrap();
-    a_runtime.sync_now().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), a_runtime.sync_now())
+        .await
+        .expect("sync round must converge within the bounded wait")
+        .unwrap();
     assert_eq!(
         a_admin.get(from_b).await.unwrap()["content"]["body"],
         "from-b"
@@ -420,7 +426,10 @@ async fn manual_sync_ignores_the_host_policy_but_gated_sync_obeys_it() {
     // The policy-obeying path is refused before any peer is contacted (SR-2).
     assert!(a_runtime.sync_gated().await.is_err());
     // The owner-confirmed manual path ignores the host policy and reaches B.
-    let report = a_runtime.sync_now().await.unwrap();
+    let report = tokio::time::timeout(std::time::Duration::from_secs(30), a_runtime.sync_now())
+        .await
+        .expect("sync round must converge within the bounded wait")
+        .unwrap();
     assert!(
         report.peers.iter().all(|peer| peer.error.is_none()),
         "{report:?}"

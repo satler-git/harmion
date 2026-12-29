@@ -25,6 +25,16 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
+async fn bounded_sync(
+    future: impl std::future::Future<
+        Output = Result<harmion_net_native::sync::SyncReport, harmion_net_native::Error>,
+    >,
+) -> Result<harmion_net_native::sync::SyncReport, harmion_net_native::Error> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), future)
+        .await
+        .expect("sync round must converge within the bounded wait")
+}
+
 struct Node {
     identity: Identity,
     store: SharedStore<SqliteStore>,
@@ -601,7 +611,7 @@ async fn frontier_wait_wakes_on_peer_page_commit_and_revocation() {
     let wait_task = tokio::spawn(async move { waiting.call("frontier-wait", &body).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let started = Instant::now();
-    peer::sync_once(&b.store, &b.tls, a.identity.node)
+    bounded_sync(peer::sync_once(&b.store, &b.tls, a.identity.node))
         .await
         .unwrap();
     let result = tokio::time::timeout(Duration::from_secs(2), wait_task)
@@ -804,7 +814,7 @@ async fn frontier_wait_covers_batch_attributes_kinds_delete_and_conflicts() {
     let wait_body = wait_body(&target, Some(3000));
     let wait_task = tokio::spawn(async move { waiting.call("frontier-wait", &wait_body).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    peer::sync_once(&b.store, &b.tls, a.identity.node)
+    bounded_sync(peer::sync_once(&b.store, &b.tls, a.identity.node))
         .await
         .unwrap();
     let result = tokio::time::timeout(Duration::from_secs(2), wait_task)

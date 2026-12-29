@@ -696,3 +696,93 @@ fn replaying_a_consumed_connection_code_revokes_the_family() {
         Err(Error::OAuthInvalidGrant)
     ));
 }
+
+#[test]
+fn oauth_access_tokens_for_management_grants_never_authenticate() {
+    use harmion_node::access::App;
+    use harmion_protocol::AppId;
+
+    let mut t = Test::new();
+    let now = t.host.now;
+    let cases = [
+        (
+            "manage-apps",
+            Credential::from_bytes([41; 32]),
+            AppId([51; 32]),
+            Grants {
+                manage_apps: true,
+                ..Grants::default()
+            },
+        ),
+        (
+            "manage-nodes",
+            Credential::from_bytes([42; 32]),
+            AppId([52; 32]),
+            Grants {
+                manage_nodes: true,
+                ..Grants::default()
+            },
+        ),
+    ];
+    for (label, credential, app_id, grants) in cases {
+        let access_verifier = credential.verifier();
+        let app_verifier = app_id.0;
+        let family = app_id.0;
+        t.store
+            .transaction(move |tx| {
+                tx.insert_app(&App {
+                    id: app_id,
+                    verifier: app_verifier,
+                    expires_at: i64::MAX,
+                    revoked: false,
+                    grants,
+                })?;
+                tx.put_oauth_client(&harmion_node::oauth::Client {
+                    id: app_id,
+                    name: "oauth-test".into(),
+                    redirect: String::new(),
+                })?;
+                tx.put_oauth_family(family, app_id, i64::MAX)?;
+                tx.put_oauth_access(access_verifier, family, now + 60_000_000)
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                access::permissions(&mut t.store, &credential, now),
+                Err(Error::Unauthenticated)
+            ),
+            "{label} OAuth token must not authenticate"
+        );
+    }
+
+    // A non-management OAuth app still authenticates through the same path.
+    let credential = Credential::from_bytes([43; 32]);
+    let verifier = credential.verifier();
+    t.store
+        .transaction(move |tx| {
+            tx.insert_app(&App {
+                id: AppId([53; 32]),
+                verifier: [53; 32],
+                expires_at: i64::MAX,
+                revoked: false,
+                grants: Grants {
+                    read: Some(Filter::All),
+                    ..Grants::default()
+                },
+            })?;
+            tx.put_oauth_client(&harmion_node::oauth::Client {
+                id: AppId([53; 32]),
+                name: "oauth-control".into(),
+                redirect: String::new(),
+            })?;
+            tx.put_oauth_family([53; 32], AppId([53; 32]), i64::MAX)?;
+            tx.put_oauth_access(verifier, [53; 32], now + 60_000_000)
+        })
+        .unwrap();
+    assert_eq!(
+        access::permissions(&mut t.store, &credential, now)
+            .unwrap()
+            .read,
+        Some(Filter::All)
+    );
+}
