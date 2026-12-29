@@ -19,6 +19,7 @@ use harmion_protocol::{
     https_peer::{Body, Commitment, Common, ExchangeContext, Frame, PayloadClass, ResponseResult},
     membership::{Action, Binding, Certificate, Member, Statement},
 };
+use harmion_worker::outbound::{outbound_peer_hexes, outbound_sync_target};
 use harmion_worker::{
     HostContext, MemoryKv, Request, SqlHost, SqlTransaction, SqlValue, StoreCache,
     WorkerChallenges, WorkerStore, entry,
@@ -1335,7 +1336,11 @@ fn cached_open_skips_probe_only_for_the_same_identity() {
     let reads = host.read_counter();
     let ddl = host.ddl_counter();
     {
-        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+        let store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+        assert!(
+            store.initialized(),
+            "a cold cache initializes the absent schema"
+        );
         assert_eq!(cache.cached_identity(), Some(identity));
     }
     assert!(reads.get() > 0, "a cold cache probes");
@@ -1347,7 +1352,8 @@ fn cached_open_skips_probe_only_for_the_same_identity() {
         let reads = host.read_counter();
         let writes = host.write_counter();
         let ddl = host.ddl_counter();
-        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+        let store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+        assert!(!store.initialized(), "a cache hit runs no initializer");
         assert_eq!(reads.get(), 0, "a cache hit skips the schema probe");
         assert_eq!(writes.get(), 0, "a cache hit runs no DDL");
         assert_eq!(ddl.get(), 0);
@@ -1401,7 +1407,11 @@ fn store_cache_reprobes_and_repairs_after_a_schema_change() {
     let reads = host.read_counter();
     let ddl = host.ddl_counter();
     {
-        let _store = WorkerStore::open_cached(host, identity, &mut restarted).unwrap();
+        let store = WorkerStore::open_cached(host, identity, &mut restarted).unwrap();
+        assert!(
+            !store.initialized(),
+            "a current schema needs no initializer"
+        );
     }
     assert!(reads.get() > 0, "a cold activation probes");
     assert_eq!(ddl.get(), 0, "a current schema runs no DDL");
@@ -1421,7 +1431,8 @@ fn store_cache_reprobes_and_repairs_after_a_schema_change() {
     let reads = host.read_counter();
     let ddl = host.ddl_counter();
     {
-        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+        let store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+        assert!(!store.initialized());
     }
     assert_eq!(reads.get(), 0);
     assert_eq!(ddl.get(), 0);
@@ -1432,7 +1443,11 @@ fn store_cache_reprobes_and_repairs_after_a_schema_change() {
     let reads = host.read_counter();
     let ddl = host.ddl_counter();
     {
-        let _store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+        let store = WorkerStore::open_cached(host, identity, &mut cache).unwrap();
+        assert!(
+            store.initialized(),
+            "repairing an outdated schema is a write"
+        );
     }
     assert!(reads.get() > 0);
     assert!(
@@ -1715,4 +1730,64 @@ fn invalid_data_signature_is_rejected_before_membership_evaluation() {
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn outbound_peer_listing_propagates_storage_and_corrupt_log_errors() {
+    let mut t = Test::new();
+    let peers = t.store.transaction(outbound_peer_hexes).unwrap();
+    assert_eq!(peers, vec![hex(&node(3).0)]);
+
+    // A storage failure while checking membership must fail the listing
+    // instead of silently dropping the peer.
+    let db = t.path.join("do.db");
+    Connection::open(&db)
+        .unwrap()
+        .execute("DROP TABLE membership_log", [])
+        .unwrap();
+    let result = t.store.transaction(outbound_peer_hexes);
+    assert!(matches!(result, Err(Error::Storage(_))), "{result:?}");
+
+    // A corrupt membership state must also propagate.
+    let mut corrupt = Test::new();
+    let corrupt_db = corrupt.path.join("do.db");
+    Connection::open(&corrupt_db)
+        .unwrap()
+        .execute("DELETE FROM meta WHERE key='membership_identity'", [])
+        .unwrap();
+    let result = corrupt.store.transaction(outbound_peer_hexes);
+    assert!(matches!(result, Err(Error::CorruptLog)), "{result:?}");
+}
+
+#[test]
+fn outbound_sync_target_propagates_storage_and_corrupt_log_errors() {
+    let mut t = Test::new();
+    let target = outbound_sync_target(&mut t.store, node(3).0).unwrap();
+    assert_eq!(target.map(|peer| peer.node), Some(node(3)));
+    assert!(
+        outbound_sync_target(&mut t.store, node(9).0)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut corrupt = Test::new();
+    let corrupt_db = corrupt.path.join("do.db");
+    Connection::open(&corrupt_db)
+        .unwrap()
+        .execute(
+            "UPDATE peers SET endpoint = x'00' WHERE node = ?",
+            rusqlite::params![node(3).0.to_vec()],
+        )
+        .unwrap();
+    let result = outbound_sync_target(&mut corrupt.store, node(3).0);
+    assert!(matches!(result, Err(Error::CorruptLog)), "{result:?}");
+
+    let mut storage = Test::new();
+    let storage_db = storage.path.join("do.db");
+    Connection::open(&storage_db)
+        .unwrap()
+        .execute("DROP TABLE peers", [])
+        .unwrap();
+    let result = outbound_sync_target(&mut storage.store, node(3).0);
+    assert!(matches!(result, Err(Error::Storage(_))), "{result:?}");
 }

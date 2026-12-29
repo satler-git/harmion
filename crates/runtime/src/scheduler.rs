@@ -14,7 +14,7 @@ mod state;
 mod tests;
 
 #[allow(unused_imports)]
-pub(crate) use failures::{failure_code, is_reachability};
+pub(crate) use failures::{failure_code, is_reachability, is_unreachable};
 pub(crate) use policy::ManualOutcome;
 pub use policy::{BlockReason, OpenGate, PolicyGate, SyncControl, SyncGate, SyncTrigger};
 pub use runner::Scheduler;

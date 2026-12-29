@@ -7,9 +7,9 @@
 //! held across an await.
 use harmion_node::{
     Error,
-    membership::{self, Peer},
+    membership::{self, Peer, PeerKey},
     membership_log, replication,
-    storage::{Identity, OriginalScan, OriginalStream, Store},
+    storage::{Identity, OriginalScan, OriginalStream, Store, Transaction},
 };
 use harmion_protocol::{
     Page, PeerCommand, PeerReply,
@@ -454,6 +454,56 @@ fn validate_membership_page(page: &Page<Certificate>) -> Result<(), OutboundErro
     Ok(())
 }
 
+/// Errors that only mean this peer is not a sync target in its current state.
+/// Everything else, especially `Storage` and `CorruptLog`, must fail the caller
+/// instead of silently dropping the peer from the round.
+fn is_expected_peer_skip(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::PeerRetired
+            | Error::MembershipConflict
+            | Error::Unauthenticated
+            | Error::IdentityMismatch
+            | Error::NotFound
+    )
+}
+
+/// Enumerates the active signed-HTTPS peers for a scheduled outbound round.
+/// Retired, non-signed-HTTPS, and membership-inactive peers are skipped; any
+/// storage failure propagates to the caller.
+pub fn outbound_peer_hexes(tx: &mut dyn Transaction) -> Result<Vec<String>, Error> {
+    let mut result = Vec::new();
+    for peer in tx.peers()? {
+        if peer.retired {
+            continue;
+        }
+        if !matches!(peer.key, PeerKey::SignedHttps(_)) {
+            continue;
+        }
+        match membership::active_peer(tx, peer.node) {
+            Ok(_) => {}
+            Err(error) if is_expected_peer_skip(&error) => continue,
+            Err(error) => return Err(error),
+        }
+        result.push(harmion_protocol::hex(&peer.node.0));
+    }
+    Ok(result)
+}
+
+/// Resolves one peer id requested by `outbound_sync_list`. A missing or
+/// expected-inactive peer returns `None`; storage failures propagate.
+pub fn outbound_sync_target(
+    store: &mut impl Store,
+    peer_id: [u8; 32],
+) -> Result<Option<Peer>, Error> {
+    match store.transaction(|tx| tx.peer(harmion_domain::NodeId(peer_id))) {
+        Ok(Some(peer)) => Ok(Some(peer)),
+        Ok(None) => Ok(None),
+        Err(error) if is_expected_peer_skip(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod fetch_transport {
     use super::{OutboundError, Transport};
@@ -689,22 +739,7 @@ mod fetch_transport {
         let (mut store, _) =
             crate::do_bridge::open(&handle, &cluster, &node, &epoch, &schema_token)?;
         let peers = store
-            .transaction(|tx| {
-                let mut result = Vec::new();
-                for peer in tx.peers()? {
-                    if peer.retired {
-                        continue;
-                    }
-                    if !matches!(peer.key, PeerKey::SignedHttps(_)) {
-                        continue;
-                    }
-                    if harmion_node::membership::active_peer(tx, peer.node).is_err() {
-                        continue;
-                    }
-                    result.push(harmion_protocol::hex(&peer.node.0));
-                }
-                Ok(result)
-            })
+            .transaction(|tx| super::outbound_peer_hexes(tx))
             .map_err(|error| JsValue::from_str(&format!("peers: {error}")))?;
         Ok(
             js_sys::Array::from_iter(peers.into_iter().map(|value| JsValue::from_str(&value)))
@@ -713,6 +748,7 @@ mod fetch_transport {
     }
 
     #[wasm_bindgen]
+    #[allow(clippy::too_many_arguments)] // flat wasm boundary; each argument is a host-supplied scalar
     pub async fn outbound_sync_list(
         handle: JsValue,
         cluster: String,
@@ -743,9 +779,12 @@ mod fetch_transport {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            let target = match store.transaction(|tx| tx.peer(harmion_domain::NodeId(peer_id))) {
+            let target = match super::outbound_sync_target(&mut store, peer_id) {
                 Ok(Some(peer)) => peer,
-                _ => continue,
+                Ok(None) => continue,
+                Err(error) => {
+                    return Err(JsValue::from_str(&format!("peer: {error}")));
+                }
             };
             let value = match super::sync(&mut store, &transport, local, target).await {
                 Ok(report) => serde_json::json!({
@@ -770,6 +809,7 @@ mod fetch_transport {
     }
 
     #[wasm_bindgen]
+    #[allow(clippy::too_many_arguments)] // flat wasm boundary; each argument is a host-supplied scalar
     pub async fn outbound_sync(
         handle: JsValue,
         cluster: String,

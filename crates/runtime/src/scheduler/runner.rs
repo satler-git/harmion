@@ -1,5 +1,5 @@
 use super::{
-    failures::{failure_code, is_reachability, retry_delay, retrying_of},
+    failures::{failure_code, is_reachability, is_unreachable, retry_delay, retrying_of},
     policy::{ManualOutcome, SyncControl, SyncGate, SyncTrigger},
     schedule::{AUTO_SYNC_DEADLINE, SyncSchedule, restore_due_micros},
     state::SchedulerState,
@@ -63,8 +63,11 @@ impl Scheduler {
                         let failed = failure
                             .as_ref()
                             .is_some_and(|failure| is_reachability(&failure.code));
+                        let unreachable = failure
+                            .as_ref()
+                            .is_some_and(|failure| is_unreachable(&failure.code));
                         let due = restore_due_micros(failure.as_ref(), interval_micros, seed_now);
-                        entries.push((peer.node, due, failed));
+                        entries.push((peer.node, due, failed, unreachable));
                     }
                     Ok(entries)
                 })

@@ -33,6 +33,13 @@ pub(crate) fn is_reachability(code: &str) -> bool {
     matches!(code, "timeout" | "transport_error" | "capacity")
 }
 
+/// Failure classes that count as the peer itself being unreachable. Capacity
+/// (429) is a temporary rate limit: it keeps its short retry backoff but must
+/// not accumulate toward the offline/unreachable status.
+pub(crate) fn is_unreachable(code: &str) -> bool {
+    matches!(code, "timeout" | "transport_error")
+}
+
 /// Stable failure codes; never persist transport messages or payloads.
 pub(crate) fn failure_code(error: &harmion_net_native::Error) -> &'static str {
     use harmion_net_native::Error as E;

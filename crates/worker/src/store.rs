@@ -65,6 +65,9 @@ impl StoreCache {
 pub struct WorkerStore<H: SqlHost> {
     host: H,
     identity: Identity,
+    /// Whether this open ran the schema initializer (DDL) against durable
+    /// storage. The host must flush after a dispatch that included this write.
+    initialized: bool,
 }
 
 impl<H: SqlHost> WorkerStore<H> {
@@ -74,11 +77,18 @@ impl<H: SqlHost> WorkerStore<H> {
     /// the schema is absent, behind, or incomplete, so an unauthenticated peer
     /// cannot make the DO pay for schema creation on every request.
     pub fn open(mut host: H, identity: Identity) -> Result<Self, Error> {
-        match probe(&mut host, identity)? {
-            schema::State::Ready => {}
-            schema::State::Outdated => initialize(&mut host, identity)?,
-        }
-        Ok(Self { host, identity })
+        let initialized = match probe(&mut host, identity)? {
+            schema::State::Ready => false,
+            schema::State::Outdated => {
+                initialize(&mut host, identity)?;
+                true
+            }
+        };
+        Ok(Self {
+            host,
+            identity,
+            initialized,
+        })
     }
 
     /// Opens the store through a caller-owned cache. A hit for the same identity
@@ -86,7 +96,11 @@ impl<H: SqlHost> WorkerStore<H> {
     /// clears the cache and re-verifies through [`WorkerStore::open`].
     pub fn open_cached(host: H, identity: Identity, cache: &mut StoreCache) -> Result<Self, Error> {
         if cache.is_ready(identity) {
-            return Ok(Self { host, identity });
+            return Ok(Self {
+                host,
+                identity,
+                initialized: false,
+            });
         }
         cache.invalidate();
         match Self::open(host, identity) {
@@ -110,6 +124,11 @@ impl<H: SqlHost> WorkerStore<H> {
 
     pub fn identity(&self) -> Identity {
         self.identity
+    }
+
+    /// True when the open that produced this store ran DDL initialization.
+    pub fn initialized(&self) -> bool {
+        self.initialized
     }
 
     /// Reclaims abandoned attachment staging rows. The host calls this at DO

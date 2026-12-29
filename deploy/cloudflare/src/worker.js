@@ -192,6 +192,11 @@ export class Node {
             this.env.NODE_ID,
             this.env.EPOCH,
           );
+          try {
+            await this.syncStorage();
+          } catch (error) {
+            console.error("staging reclaim flush failed", error);
+          }
         } catch (error) {
           console.error("staging reclaim failed", error);
         }
@@ -288,6 +293,27 @@ export class Node {
     this.schemaIdentity = schemaIdentity(this.env);
   }
 
+  // Every durable flush and write goes through these helpers. A failure means
+  // the cached schema token may no longer match durable storage, so rotate it
+  // before propagating the error and let the next wasm call re-probe.
+  async syncStorage() {
+    try {
+      await this.storage.sync();
+    } catch (error) {
+      this.rotateSchemaToken();
+      throw error;
+    }
+  }
+
+  async putStorage(key, value) {
+    try {
+      await this.storage.put(key, value);
+    } catch (error) {
+      this.rotateSchemaToken();
+      throw error;
+    }
+  }
+
   ensureSchemaToken() {
     if (
       typeof this.schemaToken !== "string" ||
@@ -366,7 +392,7 @@ export class Node {
       // Contract §6.4: the challenge consumption must be physically durable
       // before the node handler runs. On a flush failure the handler is never
       // invoked; the exception becomes the response.
-      await this.storage.sync();
+      await this.syncStorage();
       const dispatched = await this.callRust(
         rust.peer_dispatch,
         this.env.CLUSTER,
@@ -389,7 +415,7 @@ export class Node {
       // ACK leaves the isolate. A read-only dispatch and throttled metadata
       // write committed nothing after the challenge gate above.
       if (dispatched.wrote !== false || inboundWrote) {
-        await this.storage.sync();
+        await this.syncStorage();
       }
       return new Response(dispatched.body, {
         status: dispatched.status,
@@ -400,7 +426,7 @@ export class Node {
       await this.recordInbound();
     }
     // A challenge row was committed (or nothing changed); flush before release.
-    await this.storage.sync();
+    await this.syncStorage();
     return new Response(result.body, {
       status: result.status,
       headers: { "content-type": PEER, "cache-control": "no-store" },
@@ -420,7 +446,7 @@ export class Node {
       ) {
         return false;
       }
-      await this.storage.put("sync/last_inbound", { at: now });
+      await this.putStorage("sync/last_inbound", { at: now });
       return true;
     } catch (error) {
       console.error("last inbound metadata failed", error);
@@ -522,7 +548,7 @@ export class Node {
       // Admin writes (transport reset, stats backfill) must be durable before
       // the response leaves the isolate, even when the handler throws after a
       // partial commit.
-      await this.storage.sync();
+      await this.syncStorage();
     }
     return new Response(result.body, {
       status: result.status,
@@ -548,14 +574,14 @@ export class Node {
       if (result.pending) {
         const schedule = (await this.storage.get("sync/schedule")) ?? {};
         schedule[peer] = { ...schedule[peer], pending: true, next: Date.now() + 4000 };
-        await this.storage.put("sync/schedule", schedule);
+        await this.putStorage("sync/schedule", schedule);
         await this.wakeAt(schedule[peer].next);
       }
       return Response.json(result);
     } finally {
       // The outbound sync commits cursor/transport writes before it returns.
       // Always flush them, including when a throw follows a partial commit.
-      await this.storage.sync();
+      await this.syncStorage();
     }
   }
 
@@ -637,11 +663,11 @@ export class Node {
         if (entry.pending) await this.wakeAt(entry.next);
       }
       if (results.length < due.length) await this.wakeAt(Date.now() + 4000);
-      await this.storage.put("sync/schedule", schedule);
+      await this.putStorage("sync/schedule", schedule);
       return { results };
     } finally {
       // Partial commits from the outbound round must still be flushed.
-      await this.storage.sync();
+      await this.syncStorage();
     }
   }
 
@@ -670,11 +696,11 @@ export class Node {
       manifest,
     );
     // One write makes the provisioned marker and its identity atomic.
-    await this.storage.put("provisioned_state", {
+    await this.putStorage("provisioned_state", {
       identity: await identityFingerprint(this.env),
       provisioned_at: Date.now(),
     });
-    await this.storage.sync();
+    await this.syncStorage();
     return Response.json({ configured: true });
   }
 }

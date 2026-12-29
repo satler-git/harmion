@@ -87,10 +87,20 @@ impl Response {
 }
 
 fn mutates_node(command: &PeerCommand) -> bool {
-    matches!(
-        command,
-        PeerCommand::Accept(_) | PeerCommand::MembershipAccept(_) | PeerCommand::OriginalPut { .. }
-    )
+    match command {
+        PeerCommand::Accept(_)
+        | PeerCommand::MembershipAccept(_)
+        | PeerCommand::OriginalPut { .. } => true,
+        PeerCommand::OriginalOffer(_)
+        | PeerCommand::OriginalList { .. }
+        | PeerCommand::OriginalChunk { .. }
+        | PeerCommand::Status
+        | PeerCommand::Cursor { .. }
+        | PeerCommand::Page { .. }
+        | PeerCommand::MembershipStatus
+        | PeerCommand::MembershipCursor { .. }
+        | PeerCommand::MembershipPage { .. } => false,
+    }
 }
 
 fn authority(origin: &str) -> Option<String> {
