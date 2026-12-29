@@ -234,6 +234,7 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
   }
   ```
 * `watch_epoch` はノード起動ごとに生成されるランダムな 32 バイト hex、`sequence` は起動内で単調増加する 10 進文字列。
+* `owner_app_name` は OAuth クライアントを持たないアプリでは `null` を許容する（`Option<String>`）。表示側は `null` の場合に `app_id` の短縮表示へフォールバックする。
 
 #### `POST /app/v1/interpreter-describe`
 
@@ -455,9 +456,10 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 
 管理操作は App API ではなく管理プレーン（UDS / SSH stdio / Android in-process）で提供する。R2 操作は `enforce=1` で所有者 SSH 署名（SSHSIG）と `owner_audit` 記録を必須とする。
 
-* `interpreter-list` / `interpreter-describe`（R0）: 全アプリ・全状態（`pending` / `approved` / `superseded` / `unregistered` / `revoked`）と接続状態、`owner_app_id` / `owner_app_name`、および名前ごとの tombstone 状態を返す。
+* `interpreter-list` / `interpreter-describe`（R0）: 全アプリ・全状態（`pending` / `approved` / `superseded` / `unregistered` / `revoked`）と接続状態、`owner_app_id` / `owner_app_name`（OAuth クライアントを持たないアプリでは `null` 許容、表示側は `app_id` 短縮へフォールバック）、および名前ごとの tombstone 状態を返す。
 * `interpreter-approve`（R2）: `{"provider_id": "hex32", "expected_manifest_digest": "hex32", "replace": false}`。
   * `pending` のみ対象（`superseded` / `unregistered` / `revoked` は不可）。
+  * `pending` 以外の状態（すでに `approved` 等）に対する `interpreter-approve` は冪等成功とせず、409（状態不正エラー）で拒否する。
   * `expected_manifest_digest` が現在の登録の `manifest_digest` と一致しない場合は 409 `interpreter_mismatch` で拒否し、所有者に再確認させる（TOCTOU 対策）。
   * 同名の `approved` 登録が存在し `replace: false` なら 409 `interpreter_name_conflict`。`replace: true` なら既存を `superseded` にし、旧セッションへ `interpreter.detached`（`reason: "superseded"`, `draining: true`）を送る。
   * 対象名に `revoked` tombstone がある場合は TUI で「過去に revoke された名前の再許可」を明示表示し、承認成功時に tombstone を解除する。
@@ -486,8 +488,10 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 ```
 
 * 未認証エンドポイントの DoS 緩和のため、**要求本文全体の上限は 512 KiB**、`providers` は最大 16 件までとする。多数の大きな manifest を登録するランタイム（`systemw` 等）は `providers: []` で接続承認を先に完了し、取得した資格情報で `interpreter-register` を 1 件ずつ呼ぶ運用とする。
+* `grants.write` を省略した場合は書き込み権限なしとして扱う。
 * `providers` 全件が `provide_patterns` に一致し、`reads ⊆ grants.read` を満たすことを検証する。
 * 既存の `connect-status`・`connect-cancel`・`connect-complete`・`POST /app/v1/oauth-token` の状態機械は `app-api.md` と同一。TUI の承認画面で既存占有名と衝突する場合は置換を明示確認し `replace: true` を送る。
+* `connect-approve` で既存占有名の置換（`replace: true`）を承認する場合、任意フィールド `expected_manifest_digests`（`name -> manifest_digest` マップ）を指定できる。指定時は各置換対象の `manifest_digest` 一致を検証し、不一致なら 409 `interpreter_mismatch` を返す。
 
 ## 8. エラーコード一覧（v2 追加・変更分）
 
@@ -513,6 +517,7 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 * **廃止**: `interpreter-call` の `contents` 引数（編集トークン押し込み）、`default_query`、`interpreter-call-stream`、`MAX_CALL_CONTENTS = 256`、boolean `call` / `provide` / `provide_names`、単数 `display`（テキスト 64 KiB 限定）、ブラウザ Provider・OAuth ticket・`manage_apps` 参照。
 * **追加**: 階層名前空間、対称な `provide_patterns` / `call_patterns`、C 案動的登録（OAuth 非失効）と `revoked` tombstone、`interpreter-unregister` / 管理プレーン `interpreter-revoke`、`interpreter-approve` の `expected_manifest_digest`、`interpreter-list`/`watch` の `watch_epoch`＋`sequence` 連携（可視範囲フィルタ）、`owner_app_id`/`owner_app_name` 開示、LSP/MCP 向け manifest 拡張、`displays` 配列（テキスト・ラスター画像、合計 32 MiB）、1 接続 WS 多重化と `manifest_digest` 結合、ノード発 `interpreter.detached`、ノード発行 `call_id`、Pong タイムアウト、グレースフル drain、呼び出し元採番 `invocation_id`、`provider_id` / `manifest_digest` ピン留め。
 * **一斉移行と正本文書の同時更新**: `node-management.md` D-68 と同様、v1 と v2 の長期二重運用は行わず、ノード・`harmion-client`・`wiki-server`・Folio Desktop を一斉に v2 へ切り替える。契約確定・実装切替と同時に、`docs/core/requirements.md` §7 および `docs/core/app-api.md` §5 に残る旧 v1 記述（「Provider に Read 権限を渡さない」「呼び出し元がスナップショットを渡す」等）も本契約に合わせて更新する。
+* **既存 DB 移行**: 既存 v1 DB（v25→v26）からの移行時、旧 v1 `interpreters` の `approved` / `pending` 行はすべて `superseded` へ遷移させ（`revoked` tombstone は立てない）、v1 manifest の legacy decode は保持しない。
 
 ## 10. 設計根拠（Rationale / レビュー論点への回答）
 

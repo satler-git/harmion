@@ -67,12 +67,18 @@ pub struct GrantSpec {
     pub read: Option<FilterSpec>,
     #[serde(default)]
     pub write: Option<FilterSpec>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub call: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub provide: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub provide_names: Vec<String>,
+    /// Namespace patterns this app may register and provide.
+    #[serde(default)]
+    pub provide_patterns: Vec<String>,
+    /// Namespace patterns of Interpreter providers this app may call.
+    #[serde(default)]
+    pub call_patterns: Vec<String>,
+}
+
+pub fn validate_grant_spec(grants: &GrantSpec) -> Result<(), CodecError> {
+    crate::interpreter::validate_patterns(&grants.provide_patterns)?;
+    crate::interpreter::validate_patterns(&grants.call_patterns)?;
+    Ok(())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,8 +120,4 @@ pub fn unhex<const N: usize>(text: &str) -> Result<[u8; N], CodecError> {
     unhex_bytes(text, N)?
         .try_into()
         .map_err(|_| CodecError::InvalidHex)
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }

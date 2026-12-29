@@ -52,6 +52,7 @@ pub fn risk(operation: &str) -> Risk {
         | "provision-manifest"
         | "connect-approve"
         | "interpreter-approve"
+        | "interpreter-revoke"
         | "export"
         | "owner-enroll"
         | "owner-revoke"
@@ -73,8 +74,8 @@ pub fn risk(operation: &str) -> Risk {
         | "merge-input"
         | "sync"
         | "interpreter-register"
+        | "interpreter-unregister"
         | "interpreter-call"
-        | "interpreter-call-stream"
         | "interpreter-cancel"
         | "revoke-self"
         | "subscribe"
@@ -101,6 +102,7 @@ pub fn risk(operation: &str) -> Risk {
         | "connect-list"
         | "interpreter-list"
         | "interpreter-describe"
+        | "interpreter-watch"
         | "owner-status"
         | "owner-challenge" => Risk::Read,
         _ => Risk::Owner,
@@ -194,6 +196,7 @@ mod tests {
             "retire",
             "connect-approve",
             "interpreter-approve",
+            "interpreter-revoke",
             "export",
             "owner-enroll",
             "owner-rotate-recovery",
@@ -204,9 +207,12 @@ mod tests {
         assert_eq!(risk("create"), Risk::Content);
         assert_eq!(risk("merge-plan"), Risk::Content);
         assert_eq!(risk("sync"), Risk::Content);
+        assert_eq!(risk("interpreter-unregister"), Risk::Content);
         assert_eq!(risk("get"), Risk::Read);
         assert_eq!(risk("query"), Risk::Read);
         assert_eq!(risk("search"), Risk::Read);
+        assert_eq!(risk("interpreter-watch"), Risk::Read);
+        assert_ne!(risk("interpreter-call-stream"), Risk::Content);
         assert!(!requires_assertion("owner-recover"));
         assert!(!requires_assertion("owner-challenge"));
     }

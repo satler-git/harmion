@@ -1,14 +1,20 @@
-use crate::interpreter::{ProviderRegistration, validate_provider_name};
-use crate::{CodecError, GrantSpec, hex, unhex};
+use crate::interpreter::{
+    ProviderManifest, patterns_match, validate_manifest, validate_manifest_digest,
+    validate_provider_name,
+};
+use crate::{CodecError, FilterSpec, GrantSpec, hex, unhex};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-pub const CONNECTION_VERSION: u32 = 2;
-pub const MAX_OFFER_BYTES: usize = 192 * 1024;
+pub const CONNECTION_VERSION: u32 = 3;
+pub const MAX_OFFER_BYTES: usize = 512 * 1024;
 pub const MAX_CONNECTION_NAME: usize = 128;
 pub const CONNECTION_TTL_SECONDS: i64 = 15 * 60;
 pub const MAX_PENDING_CONNECTIONS: usize = 32;
 /// One connection offer may register at most this many Provider manifests.
-pub const MAX_CONNECTION_PROVIDERS: usize = 8;
+pub const MAX_OFFER_PROVIDERS: usize = 16;
+/// Retained name for callers that used the previous constant.
+pub const MAX_CONNECTION_PROVIDERS: usize = MAX_OFFER_PROVIDERS;
 /// Authorization code lifetime after an approved connection completes.
 pub const AUTHORIZATION_CODE_TTL_SECONDS: i64 = 60;
 
@@ -26,24 +32,18 @@ pub struct ConnectionOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
     pub grants: GrantSpec,
-    /// Legacy single-Provider manifest. New clients send `providers` instead;
-    /// the two fields are mutually exclusive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ProviderRegistration>,
-    /// Provider manifests registered by one approved connection. Serialized only
-    /// when non-empty; legacy `provider` remains accepted.
+    /// Provider manifests registered by one approved connection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub providers: Vec<ProviderRegistration>,
-    /// Applies to every manifest in the offer (`provider` or `providers`).
+    pub providers: Vec<ProviderManifest>,
+    /// Applies to every manifest in the offer.
     #[serde(default)]
     pub provider_replace: bool,
 }
 
 impl ConnectionOffer {
-    /// Every requested manifest, legacy singular first and then the vector.
-    /// Validation rejects offers where both sources are non-empty.
-    pub fn all_providers(&self) -> impl Iterator<Item = &ProviderRegistration> {
-        self.provider.iter().chain(self.providers.iter())
+    /// Every requested manifest, in offer order.
+    pub fn all_providers(&self) -> impl Iterator<Item = &ProviderManifest> {
+        self.providers.iter()
     }
 }
 
@@ -105,6 +105,28 @@ pub struct ConnectionStatusView {
     pub expires_at: String,
 }
 
+fn validate_reads_subset(reads: &[String], read: &Option<FilterSpec>) -> Result<(), CodecError> {
+    match read {
+        None => {
+            if reads.is_empty() {
+                Ok(())
+            } else {
+                Err(CodecError::InvalidFieldValue)
+            }
+        }
+        Some(FilterSpec::All) => Ok(()),
+        Some(FilterSpec::Kinds { kinds }) => {
+            if reads
+                .iter()
+                .any(|kind| kind == "*" || !kinds.contains(kind))
+            {
+                return Err(CodecError::InvalidFieldValue);
+            }
+            Ok(())
+        }
+    }
+}
+
 pub fn validate_offer(offer: &ConnectionOffer) -> Result<(), CodecError> {
     if offer.version != CONNECTION_VERSION {
         return Err(CodecError::UnsupportedVersion(offer.version));
@@ -118,39 +140,28 @@ pub fn validate_offer(offer: &ConnectionOffer) -> Result<(), CodecError> {
     if let Some(client) = &offer.client_id {
         unhex::<32>(client)?;
     }
+    crate::validate_grant_spec(&offer.grants)?;
     let grants = &offer.grants;
-    if grants.read.is_none() && grants.write.is_none() && !grants.call && !grants.provide {
+    if grants.read.is_none()
+        && grants.write.is_none()
+        && grants.provide_patterns.is_empty()
+        && grants.call_patterns.is_empty()
+    {
         return Err(CodecError::InvalidFieldValue);
     }
-    if grants.provide {
-        if grants.provide_names.is_empty() || grants.provide_names.len() > 32 {
-            return Err(CodecError::InvalidFieldValue);
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for name in &grants.provide_names {
-            validate_provider_name(name)?;
-            if !seen.insert(name) {
-                return Err(CodecError::Duplicate);
-            }
-        }
-    } else if !grants.provide_names.is_empty() {
-        return Err(CodecError::InvalidFieldValue);
-    }
-    if offer.provider.is_some() && !offer.providers.is_empty() {
-        return Err(CodecError::InvalidFieldValue);
-    }
-    if offer.providers.len() > MAX_CONNECTION_PROVIDERS {
+    if offer.providers.len() > MAX_OFFER_PROVIDERS {
         return Err(CodecError::InvalidFieldValue);
     }
     let mut names = std::collections::BTreeSet::new();
-    for provider in offer.all_providers() {
-        crate::interpreter::validate_registration(provider)?;
-        if !grants.provide_names.contains(&provider.name) {
+    for provider in &offer.providers {
+        validate_manifest(provider)?;
+        if !patterns_match(&grants.provide_patterns, &provider.name) {
             return Err(CodecError::InvalidFieldValue);
         }
         if !names.insert(provider.name.as_str()) {
             return Err(CodecError::Duplicate);
         }
+        validate_reads_subset(&provider.reads, &grants.read)?;
     }
     Ok(())
 }
@@ -216,6 +227,23 @@ pub struct ConnectionApproval {
     /// Optional authorization deadline (unix micros) chosen by the owner.
     #[serde(default)]
     pub expires_at: Option<String>,
+    /// Optional TOCTOU check for replaced names: `name -> manifest_digest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_manifest_digests: Option<BTreeMap<String, String>>,
+}
+
+pub fn validate_connection_approval(approval: &ConnectionApproval) -> Result<(), CodecError> {
+    unhex::<32>(&approval.connection_id)?;
+    if let Some(expected) = &approval.expected_manifest_digests {
+        if expected.len() > MAX_OFFER_PROVIDERS {
+            return Err(CodecError::InvalidFieldValue);
+        }
+        for (name, digest) in expected {
+            validate_provider_name(name)?;
+            validate_manifest_digest(digest)?;
+        }
+    }
+    Ok(())
 }
 
 /// Local token endpoint request. Authorization codes are single-use and bound
