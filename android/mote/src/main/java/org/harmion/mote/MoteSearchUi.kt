@@ -276,7 +276,7 @@ internal fun SearchResults(
     onMenu: (Capture) -> Unit,
 ) {
     val rows = remember(hits, byId, archiveView, capturePreviews) {
-        hits.mapNotNull { hit ->
+        distinctSearchHits(hits).mapNotNull { hit ->
             val raw = byId[hit.id] ?: return@mapNotNull null
             val capture = capturePreviews.apply(raw) ?: return@mapNotNull null
             val inView = if (archiveView == ArchiveView.Archived) capture.archived else !capture.archived

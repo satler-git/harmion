@@ -68,6 +68,23 @@ internal fun parseSearchHits(items: List<JSONObject>): List<CaptureSearchHit> =
         CaptureSearchHit(id = id, excerpt = excerpt, matched = matched)
     }
 
+/** Appends only IDs not seen before, keeping the node's rank order. */
+internal fun mergeSearchHits(
+    hits: MutableList<CaptureSearchHit>,
+    seen: MutableSet<String>,
+    page: List<CaptureSearchHit>,
+) {
+    for (hit in page) {
+        if (seen.add(hit.id)) hits += hit
+    }
+}
+
+/** First occurrence in rank order wins when pages repeat an ID. */
+internal fun distinctSearchHits(hits: List<CaptureSearchHit>): List<CaptureSearchHit> {
+    val seen = HashSet<String>()
+    return hits.filter { seen.add(it.id) }
+}
+
 /** Ranges of the query terms in [text], matched case-insensitively, for display emphasis. */
 internal fun searchHighlightRanges(text: String, query: String): List<IntRange> {
     if (text.isEmpty()) return emptyList()

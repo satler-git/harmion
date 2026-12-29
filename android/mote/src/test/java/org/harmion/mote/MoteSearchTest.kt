@@ -105,4 +105,29 @@ class MoteSearchTest {
         assertEquals(1_500L, nextSnoozeDeadline(captures, nowMicros = 1_000L))
         assertEquals(2_500L, nextSnoozeDeadline(captures.take(2), nowMicros = 2_000L))
     }
+
+    @Test
+    fun repeatedIdsAcrossSearchPagesKeepOnlyTheFirstRankedHit() {
+        val hits = mutableListOf<CaptureSearchHit>()
+        val seen = mutableSetOf<String>()
+        mergeSearchHits(
+            hits,
+            seen,
+            listOf(
+                CaptureSearchHit("a", "first-a", true),
+                CaptureSearchHit("b", "first-b", true),
+            ),
+        )
+        mergeSearchHits(
+            hits,
+            seen,
+            listOf(
+                CaptureSearchHit("b", "second-b", false),
+                CaptureSearchHit("c", "first-c", true),
+            ),
+        )
+        assertEquals(listOf("a", "b", "c"), hits.map { it.id })
+        assertEquals("first-b", hits[1].excerpt)
+        assertEquals(hits, distinctSearchHits(hits + CaptureSearchHit("a", "duplicate-a", false)))
+    }
 }

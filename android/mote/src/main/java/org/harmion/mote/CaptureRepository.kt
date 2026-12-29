@@ -15,6 +15,7 @@ import org.harmion.sdk.CachedSubscriptionEvent
 import org.harmion.sdk.HarmionException
 import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
+import org.harmion.sdk.PreloadedSubscription
 import org.harmion.sdk.Requests
 import org.json.JSONObject
 
@@ -52,9 +53,14 @@ internal class CaptureRepository(
     override val identity: AuthorizationIdentity,
     /** Serializes node calls with session close and the writes that share this session. */
     private val sessionUse: Mutex,
+    private val preloaded: PreloadedSubscription? = null,
 ) : LongCaptureNode, WikiCopyNode {
     fun observe(): Flow<CaptureSnapshot> =
-        captureSnapshots(session.observeCached(captureCondition(), identity))
+        captureSnapshots(session.observeCached(captureCondition(), identity, preloaded))
+
+    fun closePreloaded() {
+        preloaded?.close()
+    }
 
     fun prepareCreate(body: String, replyTo: String? = null, photoId: String? = null): PendingCapture {
         require(body.isNotBlank() || photoId != null)
@@ -84,12 +90,13 @@ internal class CaptureRepository(
     ) {
         val fields = listOf(Requests.searchBody())
         var hits = mutableListOf<CaptureSearchHit>()
+        val seen = mutableSetOf<String>()
         var restarted = false
         var condition = captureSearchCondition(view, pinnedOnly, nowMicros())
         var page = sessionUse.withLock { session.search(query, fields, condition, SEARCH_PAGE) }
         while (true) {
             currentCoroutineContext().ensureActive()
-            hits += parseSearchHits(page.items)
+            mergeSearchHits(hits, seen, parseSearchHits(page.items))
             if (hits.size > MAX_SEARCH_HITS) {
                 throw HarmionException("search_too_many", "too many search results")
             }
@@ -103,6 +110,7 @@ internal class CaptureRepository(
                     if (error.code == "http_410" && !restarted) {
                         restarted = true
                         hits = mutableListOf()
+                        seen.clear()
                         condition = captureSearchCondition(view, pinnedOnly, nowMicros())
                         session.search(query, fields, condition, SEARCH_PAGE)
                     } else {
@@ -144,17 +152,15 @@ internal class CaptureRepository(
     }
 
     suspend fun prepareWikiCopy(captures: List<Capture>, date: LocalDate): PendingWikiCopy {
-        if (captures.size !in 1..127) throw HarmionException("capture_too_large", "too many selected captures")
-        if (!session.supportsSaveBatch(identity)) throw HarmionException("batch_unsupported", "unsupported node")
-        val pending = freezeWikiCopy(identity, captures, date, ZoneId.systemDefault())
-        val requests = mutableListOf(pending.requestJson)
-        val now = nowMicros()
-        for (capture in captures) {
-            val current = currentView(capture.id).capture()
-            if (!current.canCopyToWiki(nowMicros()) || current.body != capture.body || current.photoId != capture.photoId) changed()
-            requests += Requests.edit(current.id, current.token, archiveEditFields(true, now))
-        }
-        return pending.copy(batch = session.prepareBatch(requests))
+        return preparePendingWikiCopy(
+            identity = identity,
+            captures = captures,
+            date = date,
+            zone = ZoneId.systemDefault(),
+            supportsBatch = { session.supportsSaveBatch(identity) },
+            readCurrent = { id -> currentView(id) },
+            encodeBatch = { requests -> session.prepareBatch(requests) },
+        )
     }
 
     override suspend fun saveWikiBatch(encoded: String, count: Int) { session.saveBatch(encoded, count, identity) }
@@ -292,6 +298,32 @@ internal class CaptureRepository(
         session.save(Requests.delete(capture.id, current.token), identity)
     }
 
+    /**
+     * Compares a fresh node read against the fixed create request. Only an
+     * exact match of the create contents with no visible conflict is adoptable.
+     */
+    suspend fun verifyPendingCreate(pending: PendingCapture): PendingCreateVerification {
+        if (pending.identity != identity) {
+            throw HarmionException("pending_authorization_changed", "pending capture belongs to another approval")
+        }
+        val id = pending.contentId
+        if (id.isEmpty()) return PendingCreateVerification.Mismatch
+        val view =
+            try {
+                session.get(id, identity)
+            } catch (error: HarmionException) {
+                if (error.code == "http_404" || error.code == "not_found") {
+                    return PendingCreateVerification.NotFound
+                }
+                throw error
+            }
+        return if (pendingCreateMatches(pending, view, id)) {
+            PendingCreateVerification.Matched
+        } else {
+            PendingCreateVerification.Mismatch
+        }
+    }
+
     /** Closes an open draft session and deletes its Content, with the displayed values checked first. */
     suspend fun deleteDraftSession(capture: Capture) = deleteSession(capture.id, capture)
 
@@ -377,7 +409,7 @@ internal fun boundedRequest(request: String): String {
     return request
 }
 
-private fun changed(): Nothing = throw HarmionException("capture_changed", "capture changed before the operation")
+internal fun changed(): Nothing = throw HarmionException("capture_changed", "capture changed before the operation")
 
 private fun nowMicros(): Long = System.currentTimeMillis() * 1_000L
 
@@ -433,7 +465,7 @@ internal fun captureTimestamp(value: Any?): Long? {
     return integer.takeIf { it.toDouble() == value }
 }
 
-private class CaptureReadView(view: JSONObject, expectedId: String) {
+internal class CaptureReadView(view: JSONObject, expectedId: String) {
     private val content = view.getJSONObject("content")
     private val id = (content.get("id") as? String)?.takeIf { it == expectedId } ?: invalidSnapshot()
     val token = (view.get("edit_token") as? String)?.takeIf { it.isNotEmpty() } ?: invalidSnapshot()
@@ -516,4 +548,30 @@ private class CaptureReadView(view: JSONObject, expectedId: String) {
         conflictFields = conflictFields,
         deletionConflict = hasDeletionConflict,
     )
+}
+
+internal enum class PendingCreateVerification { Matched, Mismatch, NotFound }
+
+/**
+ * True only when the fresh view matches every fixed value of the create:
+ * body, creation time, reply target, photo reference, capture visibility and
+ * no field/deletion conflict.
+ */
+internal fun pendingCreateMatches(pending: PendingCapture, view: JSONObject, id: String): Boolean {
+    val expected = pendingCreateContent(pending) ?: return false
+    val current =
+        try {
+            CaptureReadView(view, id)
+        } catch (_: Exception) {
+            return false
+        }
+    if (current.hasConflicts || current.hasDeletionConflict) return false
+    val capture = current.capture()
+    val expectedBody = expected.body ?: return false
+    val expectedCreatedAt = expected.createdAtMicros ?: return false
+    return capture.id == pending.contentId &&
+        capture.body == expectedBody &&
+        capture.createdAtMicros == expectedCreatedAt &&
+        capture.replyTo == expected.replyTo &&
+        capture.photoId == expected.photoId
 }

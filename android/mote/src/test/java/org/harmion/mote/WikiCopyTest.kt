@@ -140,6 +140,46 @@ class WikiCopyTest {
         assertNull(journal)
     }
 
+    @Test
+    fun initialContinuousSendUsesPreparedBatchWithoutResumingOrRegettingSources() = runBlocking {
+        val reads = mutableListOf<String>()
+        val pending =
+            preparePendingWikiCopy(
+                identity = identity,
+                captures = listOf(text, photo),
+                date = date,
+                zone = zone,
+                supportsBatch = { true },
+                readCurrent = { id ->
+                    reads += id
+                    CaptureReadView(viewFor(id), id)
+                },
+                encodeBatch = { requests -> "batch:${requests.size}" },
+                nowMicros = { 1L },
+            )
+        assertEquals(listOf(text.id, photo.id), reads)
+        assertEquals("batch:3", pending.batch)
+
+        val node = FakeNode()
+        var journal: PendingWikiCopy? = writeAndRead(pending)
+        finishWikiCopy(checkNotNull(journal), node, freshBatch = true) { journal = writeAndRead(it) }
+        assertEquals(listOf(text.id, photo.id), reads)
+        assertEquals(0, node.resumeCalls)
+        assertEquals(listOf("batch:3" to 3), node.batchCalls)
+        assertNull(journal)
+    }
+
+    @Test
+    fun resumedBatchStillVerifiesThroughResumeWikiBatch() = runBlocking {
+        val pending = freezeWikiCopy(identity, listOf(text, photo), date, zone).copy(batch = "encoded")
+        val node = FakeNode()
+        var journal: PendingWikiCopy? = writeAndRead(pending)
+        finishWikiCopy(checkNotNull(journal), node) { journal = writeAndRead(it) }
+        assertEquals(1, node.resumeCalls)
+        assertEquals(listOf("encoded" to 3), node.batchCalls)
+        assertNull(journal)
+    }
+
     private fun capture(id: Char, body: String, at: String) = Capture(
         id = id.toString().repeat(64),
         body = body,
@@ -155,12 +195,35 @@ class WikiCopyTest {
         return WikiCopyJournalCodec.read(bytes.toByteArray().inputStream())
     }
 
+    private fun viewFor(id: String): JSONObject {
+        val source = if (id == text.id) text else photo
+        val attributes = org.json.JSONArray()
+        source.photoId?.let {
+            attributes.put(
+                JSONObject().put("namespace", "capture").put("key", "photo_id").put("value", it),
+            )
+        }
+        return JSONObject()
+            .put("edit_token", "token")
+            .put("conflicts", org.json.JSONArray())
+            .put("deletion_conflict", false)
+            .put(
+                "content",
+                JSONObject()
+                    .put("id", id)
+                    .put("body", source.body)
+                    .put("kinds", org.json.JSONArray(listOf("capture")))
+                    .put("attributes", attributes),
+            )
+    }
+
     private inner class FakeNode : WikiCopyNode {
         override val identity = this@WikiCopyTest.identity
         var failCreateBeforeCommit = false
         var loseCreateReceipt = false
         var loseArchiveReceipt: String? = null
         var resume: WikiBatchResume? = null
+        var resumeCalls = 0
         val current = mutableMapOf(text.id to text, photo.id to photo)
         val creates = mutableListOf<String>()
         val created = mutableSetOf<String>()
@@ -170,8 +233,10 @@ class WikiCopyTest {
         override suspend fun saveWikiBatch(encoded: String, count: Int) { batchCalls += encoded to count }
         val batchCalls = mutableListOf<Pair<String,Int>>()
 
-        override suspend fun resumeWikiBatch(pending: PendingWikiCopy): WikiBatchResume =
-            resume ?: pending.batch?.let { WikiBatchResume.Send(it) } ?: WikiBatchResume.Fallback
+        override suspend fun resumeWikiBatch(pending: PendingWikiCopy): WikiBatchResume {
+            resumeCalls++
+            return resume ?: pending.batch?.let { WikiBatchResume.Send(it) } ?: WikiBatchResume.Fallback
+        }
 
         override suspend fun createWikiCopy(requestJson: String) {
             creates.add(requestJson)

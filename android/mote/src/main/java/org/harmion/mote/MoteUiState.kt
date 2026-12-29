@@ -26,7 +26,7 @@ internal data class MoteUiState(
     /** True while the queue holds a create the node has not confirmed. */
     val pending: Boolean = false,
     /** The rows for queued creates, oldest first; they sit at the newest end of the timeline. */
-    val sending: List<Capture> = emptyList(),
+    val sending: List<PendingRowUi> = emptyList(),
     /** Writes this device has in flight. The composer and the send button are not gated by it. */
     val writesInFlight: Int = 0,
     val message: String? = null,

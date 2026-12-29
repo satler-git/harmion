@@ -89,21 +89,28 @@ data class CaptureFilter(
     val pinnedOnly: Boolean = false,
     val nowMicros: Long = System.currentTimeMillis() * 1_000L,
 ) {
-    fun applyTo(captures: Iterable<Capture>): List<Capture> {
-        val matched = captures.filter { capture ->
-            val inView = when (view) {
-                ArchiveView.Snoozed -> capture.isSnoozed(nowMicros)
-                ArchiveView.Inbox -> !capture.archived && !capture.isSnoozed(nowMicros)
-                ArchiveView.Archived -> capture.archived
-            }
-            inView && (!pinnedOnly || capture.pinned)
+    fun matches(capture: Capture): Boolean {
+        val inView = when (view) {
+            ArchiveView.Snoozed -> capture.isSnoozed(nowMicros)
+            ArchiveView.Inbox -> !capture.archived && !capture.isSnoozed(nowMicros)
+            ArchiveView.Archived -> capture.archived
         }
-        return matched.sortedWith(
-            when (view) {
-                ArchiveView.Snoozed -> snoozedOrder
-                ArchiveView.Inbox -> inboxOrder(nowMicros)
-                ArchiveView.Archived -> archiveOrder
-            },
-        )
+        return inView && (!pinnedOnly || capture.pinned)
+    }
+
+    private fun order(): Comparator<Capture> =
+        when (view) {
+            ArchiveView.Snoozed -> snoozedOrder
+            ArchiveView.Inbox -> inboxOrder(nowMicros)
+            ArchiveView.Archived -> archiveOrder
+        }
+
+    fun applyTo(captures: Iterable<Capture>): List<Capture> =
+        captures.filter(::matches).sortedWith(order())
+
+    /** Filters and sorts arbitrary rows by their [Capture] projection. */
+    fun <T> applyTo(items: Iterable<T>, capture: (T) -> Capture): List<T> {
+        val comparator = Comparator<T> { a, b -> order().compare(capture(a), capture(b)) }
+        return items.filter { matches(capture(it)) }.sortedWith(comparator)
     }
 }

@@ -55,7 +55,7 @@ internal fun MoteViewModel.openLong() {
             // Continue the short draft in the long capture instead of leaving a duplicate.
             change { copy(draft = "", replyTo = null) }
             // Keep the queue: moving the draft into the long capture must not drop an unconfirmed create.
-            runCatchingCancellable { persist(journalRecord("", replyTo = null)) }
+            runCatchingCancellable { persistJournal { it.copy(body = "", replyTo = null) } }
         }
         change { copy(longCaptureVisible = true, longCapture = longCapture?.copy(message = null)) }
     }

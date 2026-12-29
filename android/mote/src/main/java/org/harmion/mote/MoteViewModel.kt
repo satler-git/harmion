@@ -37,6 +37,7 @@ import org.harmion.sdk.Harmion
 import org.harmion.sdk.HarmionException
 import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
+import org.harmion.sdk.PreloadedSubscription
 import org.harmion.sdk.Requests
 
 internal class MoteViewModel(application: Application) : AndroidViewModel(application) {
@@ -87,6 +88,10 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
     internal var searchPinnedOnly = false
     /** Identity of the preloaded SDK cache; compared with the bound node. */
     internal var cachedIdentity: AuthorizationIdentity? = null
+    /** Opened cache handle handed to the first live subscription. */
+    internal var preloadedCache: PreloadedSubscription? = null
+    /** Ephemeral verification result for each pending queue key. */
+    internal val pendingChecks = mutableMapOf<String, PendingCheck>()
 
     init {
         // Connection failures are the only signal that can wake the retry loop. Saves and
@@ -98,20 +103,25 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
         }
         viewModelScope.launch {
             // Restore the SDK's last complete snapshot first so a cold start does not
-            // flash the connection screen. The SDK scopes it to the stored principal.
+            // flash the connection screen. Keep its cache handle for the first live
+            // subscription instead of reopening the same file.
             try {
-                val saved = withContext(Dispatchers.IO) {
-                    Harmion.loadSaved(application, captureCondition())?.let { cached ->
-                        Triple(cached.identity, captureItems(cached.items), cached.savedAtMicros)
+                val saved =
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        Harmion.openSaved(application, captureCondition())
                     }
+                if (!isActive) {
+                    saved?.close()
+                    throw CancellationException()
                 }
                 if (saved != null) {
-                    cachedIdentity = saved.first
+                    preloadedCache = saved
+                    cachedIdentity = saved.identity
                     change {
                         copy(
-                            captures = saved.second,
+                            captures = captureItems(saved.items),
                             cacheLoaded = true,
-                            cacheSavedAtMicros = saved.third,
+                            cacheSavedAtMicros = saved.savedAtMicros,
                         )
                     }
                 }
@@ -122,52 +132,77 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
             } catch (_: LinkageError) {
                 // The native bridge is checked again when the session connects.
             }
+            connect()
+        }
+        viewModelScope.launch {
             try {
                 val draft = withContext(Dispatchers.IO) { journal.load() }
                 draftOnDisk = draft
                 val now = System.currentTimeMillis() * 1_000L
-                for (pending in draft.pendings) {
-                    val row = pendingCaptureRow(pending, draft, now)
-                    queue[row.id] = QueuedCapture(pending, row)
-                }
+                val restored = restorePendingQueue(draft.pendings, draft, now)
+                queue.clear()
+                queue.putAll(restored)
                 change {
                     copy(
                         draft = draft.body, photoId = draft.photoId,
                         pending = queue.isNotEmpty(),
-                        sending = queue.values.map { it.row },
+                        sending = pendingRows(),
                         draftAvailable = true,
                         replyTo = draft.replyTo,
                     )
                 }
+            } catch (error: CancellationException) {
+                throw error
             } catch (_: IOException) {
                 // Do not overwrite a journal we could not recover.
                 change { copy(message = "端末の下書きを読み込めないため入力を停止しました。") }
+            } finally {
+                draftLoaded.complete(Unit)
             }
-            draftLoaded.complete(Unit)
+            if (_state.value.connection == MoteConnection.Ready) drainQueue()
+        }
+        viewModelScope.launch {
             try {
                 longRecord = withContext(Dispatchers.IO) { longJournal.load() }
                 change { copy(longCaptureAvailable = true, longCapture = longRecord?.toUi()) }
+            } catch (error: CancellationException) {
+                throw error
             } catch (_: IOException) {
                 change { copy(longCaptureStorageFailed = true) }
             }
+        }
+        viewModelScope.launch {
             try {
                 sharedOnDisk = withContext(Dispatchers.IO) { shareJournal.load() }
                 change { copy(sharedAvailable = true, sharedDraft = sharedOnDisk.body, sharedPending = sharedOnDisk.pending != null) }
+            } catch (error: CancellationException) {
+                throw error
             } catch (_: IOException) {
                 change { copy(sharedMessage = "前の共有メモを読み込めないため保存を停止しています。") }
             } finally {
                 shareLoaded.complete(Unit)
             }
+        }
+        viewModelScope.launch {
             try {
                 wikiCopy = withContext(Dispatchers.IO) { wikiCopyJournal.load() }
                 resumeWikiCopyOnSnapshot = wikiCopy?.let { it.batch == null } == true
                 change { copy(wikiCopyAvailable = true, wikiCopyPending = wikiCopy != null) }
+                if (resumeWikiCopyOnSnapshot &&
+                    _state.value.connection == MoteConnection.Ready &&
+                    _state.value.snapshotLoaded &&
+                    _state.value.wikiCopyGranted &&
+                    repository != null &&
+                    !_state.value.busy
+                ) {
+                    resumeWikiCopyOnSnapshot = false
+                    resumeWikiCopy()
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
                 change { copy(message = "端末の Wiki 送信記録を読み込めません。") }
             }
-            connect()
         }
     }
 
@@ -182,6 +217,8 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
      * screen.
      */
     override fun onCleared() {
+        preloadedCache?.close()
+        preloadedCache = null
         val state = _state.value
         val draft = journalRecord(state.draft, state.replyTo, state.photoId)
         val flushDraft = draftFlushNeeded(state.draftAvailable, draft, draftOnDisk)
@@ -235,23 +272,43 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
     }
 
     /** The journal record for the composer: the body on screen plus every unconfirmed create. */
+    internal fun pendingRows(): List<PendingRowUi> =
+        queue.values.map { entry ->
+            PendingRowUi(
+                key = entry.key,
+                row = entry.row,
+                state = entry.pending.state,
+                check = pendingChecks[entry.key] ?: PendingCheck.Idle,
+            )
+        }
+
     internal fun journalRecord(
         body: String,
         replyTo: String? = null,
         photoId: String? = null,
-    ): CaptureDraft = CaptureDraft(body, queue.values.map { it.pending }, replyTo, photoId)
+    ): CaptureDraft = journalRecord(body, replyTo, photoId, queue.values)
+
+    internal fun journalRecord(
+        body: String,
+        replyTo: String?,
+        photoId: String?,
+        entries: Collection<QueuedCapture>,
+    ): CaptureDraft = CaptureDraft(body, entries.map { it.pending }, replyTo, photoId)
 
     /** Rebuilds the visible rows from the queue. The composer is never part of this. */
     internal fun syncQueue() {
-        change { copy(pending = queue.isNotEmpty(), sending = queue.values.map { it.row }) }
+        pendingChecks.keys.retainAll(queue.keys)
+        change { copy(pending = queue.isNotEmpty(), sending = pendingRows()) }
     }
 
     /** Commits one create locally and shows its row ahead of the node's receipt. */
     internal fun enqueue(pending: PendingCapture, draft: CaptureDraft): String {
         val row = pendingCaptureRow(pending, draft, System.currentTimeMillis() * 1_000L)
-        queue[row.id] = QueuedCapture(pending, row)
+        val used = queue.keys.toMutableSet()
+        val key = uniquePendingKey(row.id, used)
+        queue[key] = QueuedCapture(key, pending, row)
         syncQueue()
-        return row.id
+        return key
     }
 
     internal fun dequeue(rowId: String) {

@@ -170,7 +170,9 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
             cachedIdentity?.let { saved ->
                 if (saved != identity) clearCachedReads()
             }
-            val captures = CaptureRepository(session, identity, sessionUse)
+            val preloaded = preloadedCache
+            preloadedCache = null
+            val captures = CaptureRepository(session, identity, sessionUse, preloaded)
             bound = captures
             if (generation != connectionGeneration) return@launch
             repository = captures
@@ -300,6 +302,7 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
         } finally {
             phaseWatchdog?.cancel()
             watchdog?.cancel()
+            bound?.closePreloaded()
             if (bound != null && repository === bound) repository = null
             if (generation == connectionGeneration) {
                 syncPollJob?.cancel()
@@ -322,6 +325,9 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
  */
 internal fun MoteViewModel.clearCachedReads() {
     cachedIdentity = null
+    preloadedCache?.close()
+    preloadedCache = null
+    pendingChecks.clear()
     // The previous principal's reservations must not fire after switching.
     MoteSnoozes.reset(getApplication())
     cancelSearch()
@@ -332,6 +338,7 @@ internal fun MoteViewModel.clearCachedReads() {
             cacheLoaded = false,
             cacheSavedAtMicros = null,
             previews = CapturePreviews(),
+            sending = pendingRows(),
             search = MoteSearchUi(query = requestedSearchQuery),
         )
     }
@@ -348,6 +355,9 @@ internal fun MoteViewModel.updateConnection(
     val clearReads = connection == MoteConnection.NeedsApproval
     if (clearReads) {
         cachedIdentity = null
+        preloadedCache?.close()
+        preloadedCache = null
+        pendingChecks.clear()
         MoteSnoozes.reset(getApplication())
     }
     if (connection != MoteConnection.Ready) cancelSearch()
@@ -360,6 +370,7 @@ internal fun MoteViewModel.updateConnection(
             cacheSavedAtMicros = if (clearReads) null else cacheSavedAtMicros,
             archiveNotice = if (preserveTransient) archiveNotice else null,
             previews = if (preserveTransient) previews else CapturePreviews(),
+            sending = pendingRows(),
             message = if (preserveTransient) message else reason ?: message,
             sync = if (connection == MoteConnection.Ready) sync else sync.copy(inFlight = false, retrying = 0),
             syncRequestBusy = if (connection == MoteConnection.Ready) syncRequestBusy else false,

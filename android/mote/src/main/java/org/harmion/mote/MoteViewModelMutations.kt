@@ -217,6 +217,29 @@ internal fun MoteViewModel.mutate(
     }
 }
 
+/**
+ * Writes the current composer and queue snapshot under the journal lock.
+ * [excludeQueueKey] omits one entry while still keeping it in memory until the
+ * write succeeds; [transform] can override composer fields atomically with the
+ * queue state. Returns the written record, or null when [skipIfUnchanged]
+ * found nothing new to write.
+ */
+internal suspend fun MoteViewModel.persistJournal(
+    excludeQueueKey: String? = null,
+    skipIfUnchanged: Boolean = false,
+    transform: (CaptureDraft) -> CaptureDraft = { it },
+): CaptureDraft? {
+    return journalUse.withLock {
+        val state = _state.value
+        val entries = queue.values.filter { it.key != excludeQueueKey }
+        val draft = transform(journalRecord(state.draft, state.replyTo, state.photoId, entries))
+        if (skipIfUnchanged && draft == draftOnDisk) return@withLock null
+        withContext(Dispatchers.IO) { journal.write(draft) }
+        draftOnDisk = draft
+        draft
+    }
+}
+
 internal suspend fun MoteViewModel.persist(draft: CaptureDraft) {
     journalUse.withLock {
         withContext(Dispatchers.IO) { journal.write(draft) }

@@ -58,6 +58,35 @@ internal fun freezeWikiCopy(
     return PendingWikiCopy(identity, id, request, sorted.map(Capture::id), sorted.associate { it.id to it.wikiSourceDigest() })
 }
 
+/**
+ * Prepares the initial Wiki copy batch with one fresh read per source. The
+ * returned batch is sent directly on this continuous path; only a persisted
+ * resume goes through [CaptureRepository.resumeWikiBatch] again.
+ */
+internal suspend fun preparePendingWikiCopy(
+    identity: AuthorizationIdentity,
+    captures: List<Capture>,
+    date: LocalDate,
+    zone: ZoneId,
+    supportsBatch: suspend () -> Boolean,
+    readCurrent: suspend (String) -> CaptureReadView,
+    encodeBatch: (List<String>) -> String,
+    nowMicros: () -> Long = { System.currentTimeMillis() * 1_000L },
+): PendingWikiCopy {
+    if (captures.size !in 1..127) throw HarmionException("capture_too_large", "too many selected captures")
+    if (!supportsBatch()) throw HarmionException("batch_unsupported", "unsupported node")
+    val pending = freezeWikiCopy(identity, captures, date, zone)
+    val requests = mutableListOf(pending.requestJson)
+    val now = nowMicros()
+    for (capture in captures) {
+        val current = readCurrent(capture.id)
+        val view = current.capture()
+        if (!view.canCopyToWiki(now) || view.body != capture.body || view.photoId != capture.photoId) changed()
+        requests += Requests.edit(view.id, view.token, archiveEditFields(true, now))
+    }
+    return pending.copy(batch = encodeBatch(requests))
+}
+
 internal data class PendingWikiCopy(
     val identity: AuthorizationIdentity,
     val contentId: String,
@@ -98,6 +127,7 @@ internal interface WikiCopyNode {
 internal suspend fun finishWikiCopy(
     pending: PendingWikiCopy,
     node: WikiCopyNode,
+    freshBatch: Boolean = false,
     persist: suspend (PendingWikiCopy?) -> Unit,
 ): Int {
     if (pending.identity != node.identity) {
@@ -105,6 +135,20 @@ internal suspend fun finishWikiCopy(
     }
     var progress = pending
     if (progress.batch != null) {
+        if (freshBatch) {
+            // The initial continuous path has already read and frozen every
+            // source in preparePendingWikiCopy. Send that exact batch once;
+            // restart/response-loss resumption still verifies with gets.
+            val encoded = progress.batch
+            try {
+                node.saveWikiBatch(encoded, 1 + progress.sourceIds.size)
+            } catch (failure: HarmionException) {
+                if (failure.code in WIKI_BATCH_CLEAR_CODES) persist(null)
+                throw failure
+            }
+            persist(null)
+            return 0
+        }
         when (val resume = node.resumeWikiBatch(progress)) {
             is WikiBatchResume.Completed -> {
                 persist(null)
@@ -122,7 +166,7 @@ internal suspend fun finishWikiCopy(
                 try {
                     node.saveWikiBatch(resume.encoded, 1 + progress.sourceIds.size)
                 } catch (failure: HarmionException) {
-                    if (failure.code in setOf("http_400","http_403","http_404","http_409","http_410","http_413","invalid_request","token_expired","request_id_reuse")) persist(null)
+                    if (failure.code in WIKI_BATCH_CLEAR_CODES) persist(null)
                     throw failure
                 }
                 persist(null)
@@ -144,3 +188,16 @@ internal suspend fun finishWikiCopy(
     persist(null)
     return progress.skipped
 }
+
+private val WIKI_BATCH_CLEAR_CODES =
+    setOf(
+        "http_400",
+        "http_403",
+        "http_404",
+        "http_409",
+        "http_410",
+        "http_413",
+        "invalid_request",
+        "token_expired",
+        "request_id_reuse",
+    )

@@ -43,7 +43,7 @@ internal fun MoteViewModel.copyToWiki(selected: List<Capture>, date: LocalDate) 
     if (!state.wikiCopyAvailable || !state.wikiCopyGranted || wikiCopy != null || selected.isEmpty()) return
     val now = System.currentTimeMillis() * 1_000L
     if (selected.any { !it.canCopyToWiki(now) || it.id in state.previews.ids }) return
-    runWikiCopy { captures ->
+    runWikiCopy(freshBatch = true) { captures ->
         captures.prepareWikiCopy(selected, date).also { persistWikiCopy(it) }
     }
 }
@@ -54,7 +54,10 @@ internal fun MoteViewModel.resumeWikiCopy() {
     runWikiCopy { pending }
 }
 
-internal fun MoteViewModel.runWikiCopy(prepare: suspend (CaptureRepository) -> PendingWikiCopy) {
+internal fun MoteViewModel.runWikiCopy(
+    freshBatch: Boolean = false,
+    prepare: suspend (CaptureRepository) -> PendingWikiCopy,
+) {
     mutate(
         onBegin = { change { copy(wikiCopyBusy = true) } },
         onFinished = { change { copy(wikiCopyBusy = false) } },
@@ -71,7 +74,13 @@ internal fun MoteViewModel.runWikiCopy(prepare: suspend (CaptureRepository) -> P
             change { copy(message = message) }
         },
     ) { captures ->
-        val skipped = finishWikiCopy(prepare(captures), captures, ::persistWikiCopy)
+        val skipped =
+            finishWikiCopy(
+                prepare(captures),
+                captures,
+                freshBatch = freshBatch,
+                persist = ::persistWikiCopy,
+            )
         haptic(MoteHapticEvent.Saved)
         change { copy(message = if (skipped == 0) "Wiki に送りました。" else "Wiki に送りました。変更された${skipped}件はアーカイブしていません。") }
     }

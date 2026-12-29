@@ -96,8 +96,10 @@ internal fun MoteScreen(
     archiveNotice: ArchiveNotice?,
     onUndoArchive: (ArchiveNotice) -> Unit,
     onDismissArchive: (ArchiveNotice) -> Unit,
-    onRetryPending: () -> Unit,
-    onCancelPending: (Capture) -> Unit,
+    onRetryPending: (String) -> Unit,
+    onCancelPending: (String) -> Unit,
+    onCheckPending: (String) -> Unit,
+    onAdoptPending: (String) -> Unit,
     onOpenLong: () -> Unit,
     onLeaveLong: () -> Unit,
     onLongDraft: (String) -> Unit,
@@ -208,11 +210,15 @@ internal fun MoteScreen(
         state.previews,
         localLongId,
     ) {
-        val projected = allCaptures.mapNotNull { item ->
-            if (item.sessionOpen && item.id == localLongId) null else state.previews.apply(item)
-        }
-        // A queued create has no node row yet; it takes the newest position the filter would give it.
-        CaptureFilter(archiveView, pinnedOnly, nowMicros).applyTo(state.sending + projected)
+        buildTimelineEntries(
+            captures = allCaptures,
+            sending = state.sending,
+            previews = state.previews,
+            archiveView = archiveView,
+            pinnedOnly = pinnedOnly,
+            nowMicros = nowMicros,
+            localLongId = localLongId,
+        )
     }
     val timeOf: (Capture) -> Long? = remember(archiveView, nowMicros) {
         { capture -> capture.displayTime(archiveView, nowMicros) }
@@ -393,7 +399,7 @@ internal fun MoteScreen(
     }
 
     LaunchedEffect(filtered) {
-        val ids = filtered.mapTo(HashSet(), Capture::id)
+        val ids = filtered.mapTo(HashSet()) { it.key }
         selectedIds.retainAll { it in ids }
         if (selecting && selectedIds.isEmpty()) selecting = false
     }
@@ -466,7 +472,7 @@ internal fun MoteScreen(
             return@LaunchedEffect
         }
         val submitted = state.submittedCaptureId
-        if (submitted != previousSubmission && filtered.any { it.id == submitted }) {
+        if (submitted != previousSubmission && filtered.any { it.capture.id == submitted }) {
             homeList.requestScrollToItem(0)
             followSubmission = false
         }
@@ -696,7 +702,7 @@ internal fun MoteScreen(
                     } else {
                         key(archiveView, pinnedOnly) {
                             CaptureTimeline(
-                                captures = filtered,
+                                entries = filtered,
                                 previews = previews,
                                 onLinkPreview = onLinkPreview,
                                 listState = homeList,
@@ -707,7 +713,6 @@ internal fun MoteScreen(
                                 timeOf = timeOf,
                                 enabled = canMutate,
                                 updating = state.previews.ids,
-                                pendingIds = state.sending.mapTo(HashSet(), Capture::id),
                                 hapticsEnabled = preferences.haptics,
                                 selecting = selecting,
                                 selectedIds = selectedIds,
@@ -733,8 +738,10 @@ internal fun MoteScreen(
                                 onToggleExpand = { toggleExpand(it.id) },
                                 onOpenReplyTarget = { dismissInput(); jumpToReplyTarget(it) },
                                 onMenu = { dismissInput(); menuTargetId = it.id },
-                                onRetry = { onRetryPending() },
-                                onCancelPending = { onCancelPending(it) },
+                                onRetryPending = onRetryPending,
+                                onCancelPending = onCancelPending,
+                                onCheckPending = onCheckPending,
+                                onAdoptPending = onAdoptPending,
                             )
                         }
                     }

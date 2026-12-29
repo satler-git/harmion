@@ -90,7 +90,7 @@ internal fun gapPadding(micros: Long?): Dp = when {
 }
 @Composable
 internal fun CaptureTimeline(
-    captures: List<Capture>,
+    entries: List<TimelineEntry>,
     previews: Map<String, LinkPreviewState>,
     onLinkPreview: (String) -> Unit,
     listState: LazyListState,
@@ -101,8 +101,6 @@ internal fun CaptureTimeline(
     timeOf: (Capture) -> Long?,
     enabled: Boolean,
     updating: Set<String>,
-    /** Queued creates: shown at the newest end and not writable until the node confirms them. */
-    pendingIds: Set<String>,
     hapticsEnabled: Boolean,
     selecting: Boolean,
     selectedIds: List<String>,
@@ -124,27 +122,29 @@ internal fun CaptureTimeline(
     onToggleExpand: (Capture) -> Unit,
     onOpenReplyTarget: (Capture) -> Unit,
     onMenu: (Capture) -> Unit,
-    onRetry: (Capture) -> Unit,
-    onCancelPending: (Capture) -> Unit,
+    onRetryPending: (String) -> Unit,
+    onCancelPending: (String) -> Unit,
+    onCheckPending: (String) -> Unit,
+    onAdoptPending: (String) -> Unit,
 ) {
     val zone = ZoneId.systemDefault()
     val today = LocalDate.now(zone)
-    val groups: List<Pair<LocalDate?, List<Capture>>> = remember(captures, zone, groupByDay, timeOf) {
+    val groups: List<Pair<LocalDate?, List<TimelineEntry>>> = remember(entries, zone, groupByDay, timeOf) {
         if (groupByDay) {
-            captures.asReversed().groupBy { timeOf(it)?.atZone(zone)?.toLocalDate() }.toList()
+            entries.asReversed().groupBy { timeOf(it.capture)?.atZone(zone)?.toLocalDate() }.toList()
         } else {
-            listOf(null to captures.asReversed())
+            listOf(null to entries.asReversed())
         }
     }
-    val gaps = remember(captures, zone, groupByDay, timeOf) {
+    val gaps = remember(entries, zone, groupByDay, timeOf) {
         val result = HashMap<String, Long?>()
         if (groupByDay) {
             var previous: Long? = null
             var previousDay: LocalDate? = null
-            for (capture in captures) {
-                val time = timeOf(capture)
+            for (entry in entries) {
+                val time = timeOf(entry.capture)
                 val day = time?.atZone(zone)?.toLocalDate()
-                result[capture.id] = if (time != null && previous != null && day == previousDay) time - previous else null
+                result[entry.key] = if (time != null && previous != null && day == previousDay) time - previous else null
                 if (time != null) {
                     previous = time
                     previousDay = day
@@ -156,7 +156,7 @@ internal fun CaptureTimeline(
         }
         result
     }
-    val latest = captures.lastOrNull()?.id
+    val latest = entries.lastOrNull()?.key
     // The timeline is recreated when the filter changes. Do not treat that first value as a
     // new arrival: only follow a capture that appears after this timeline was already shown.
     var observedLatest by remember { mutableStateOf(latest) }
@@ -188,24 +188,28 @@ internal fun CaptureTimeline(
                 verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom),
             ) {
                 groups.forEach { (day, entries) ->
-                    items(entries, key = Capture::id, contentType = { "capture" }) { capture ->
-                        val pending = capture.id in pendingIds
+                    items(entries, key = TimelineEntry::key, contentType = { "capture" }) { entry ->
+                        val capture = entry.capture
+                        val pending = entry.pending
                         CaptureRow(
                             capture = capture,
                             pending = pending,
+                            needsReview = entry.needsReview,
+                            pendingKey = entry.pendingKey,
+                            pendingCheck = entry.check,
                             previews = previews,
                             onLinkPreview = onLinkPreview,
                             timeMicros = timeOf(capture),
                             enabled = enabled && capture.id !in updating && !pending,
                             canReply = canReply && capture.id !in updating && !pending,
                             hapticsEnabled = hapticsEnabled,
-                            gapBeforeMicros = gaps[capture.id],
+                            gapBeforeMicros = gaps[entry.key],
                             selecting = selecting,
-                            selected = capture.id in selectedIds,
-                            expanded = capture.id in expandedIds,
-                            isReplyTarget = replyTo == capture.id,
+                            selected = !pending && capture.id in selectedIds,
+                            expanded = !pending && capture.id in expandedIds,
+                            isReplyTarget = !pending && replyTo == capture.id,
                             replyTarget = capture.replyTo?.let(byId::get),
-                            highlighted = capture.id == highlightId,
+                            highlighted = !pending && capture.id == highlightId,
                             onSelect = onSelect,
                             onReply = onReply,
                             onArchive = onArchive,
@@ -219,8 +223,10 @@ internal fun CaptureTimeline(
                             onToggleExpand = onToggleExpand,
                             onOpenReplyTarget = onOpenReplyTarget,
                             onMenu = onMenu,
-                            onRetry = onRetry,
+                            onRetryPending = onRetryPending,
                             onCancelPending = onCancelPending,
+                            onCheckPending = onCheckPending,
+                            onAdoptPending = onAdoptPending,
                         )
                     }
                     if (groupByDay) {
@@ -233,21 +239,21 @@ internal fun CaptureTimeline(
 }
 
 internal fun timelineItemIndex(
-    captures: List<Capture>,
-    targetId: String,
+    entries: List<TimelineEntry>,
+    targetKey: String,
     zone: ZoneId,
     groupByDay: Boolean,
     timeOf: (Capture) -> Long?,
 ): Int? {
     if (!groupByDay) {
-        val index = captures.asReversed().indexOfFirst { it.id == targetId }
+        val index = entries.asReversed().indexOfFirst { it.key == targetKey }
         return index.takeIf { it >= 0 }
     }
-    val days = captures.asReversed().groupBy { timeOf(it)?.atZone(zone)?.toLocalDate() }
+    val days = entries.asReversed().groupBy { timeOf(it.capture)?.atZone(zone)?.toLocalDate() }
     var index = 0
-    for ((_, entries) in days) {
-        for (capture in entries) {
-            if (capture.id == targetId) return index
+    for ((_, group) in days) {
+        for (entry in group) {
+            if (entry.key == targetKey) return index
             index++
         }
         index++
@@ -315,6 +321,9 @@ internal fun TimelineDay(day: LocalDate?, today: LocalDate) {
 internal fun CaptureRow(
     capture: Capture,
     pending: Boolean = false,
+    needsReview: Boolean = false,
+    pendingKey: String? = null,
+    pendingCheck: PendingCheck = PendingCheck.Idle,
     previews: Map<String, LinkPreviewState> = emptyMap(),
     onLinkPreview: (String) -> Unit = {},
     timeMicros: Long?,
@@ -344,8 +353,10 @@ internal fun CaptureRow(
     onToggleExpand: (Capture) -> Unit,
     onOpenReplyTarget: (Capture) -> Unit,
     onMenu: (Capture) -> Unit,
-    onRetry: (Capture) -> Unit = {},
-    onCancelPending: (Capture) -> Unit = {},
+    onRetryPending: (String) -> Unit = {},
+    onCancelPending: (String) -> Unit = {},
+    onCheckPending: (String) -> Unit = {},
+    onAdoptPending: (String) -> Unit = {},
 ) {
     var foldable by remember(capture.id, capture.body) { mutableStateOf(false) }
     var bubbleWidthPx by remember(capture.id) { mutableIntStateOf(0) }
@@ -576,20 +587,54 @@ internal fun CaptureRow(
                                 if (!selecting && !searchMode) {
                                     when {
                                         pending -> {
+                                            val key = pendingKey ?: capture.id
                                             Row(
                                                 Modifier.fillMaxWidth(),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                             ) {
-                                                Text("未送信", color = colors.tertiary, style = MaterialTheme.typography.labelSmall)
+                                                val label = when {
+                                                    !needsReview -> "未送信"
+                                                    pendingCheck == PendingCheck.Matched -> "一致"
+                                                    else -> "要確認"
+                                                }
+                                                Text(
+                                                    label,
+                                                    color = if (needsReview) colors.error else colors.tertiary,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                )
                                                 Spacer(Modifier.weight(1f))
+                                                when {
+                                                    needsReview && pendingCheck == PendingCheck.Matched -> {
+                                                        TextButton(
+                                                            onClick = { onAdoptPending(key) },
+                                                            modifier = Modifier.heightIn(min = 28.dp),
+                                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                        ) { Text("現在値を採用", style = MaterialTheme.typography.labelSmall) }
+                                                    }
+                                                    needsReview -> {
+                                                        TextButton(
+                                                            onClick = { onCheckPending(key) },
+                                                            enabled = pendingCheck != PendingCheck.Checking,
+                                                            modifier = Modifier.heightIn(min = 28.dp),
+                                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                        ) {
+                                                            Text(
+                                                                if (pendingCheck == PendingCheck.Checking) "確認中" else "確認",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                            )
+                                                        }
+                                                    }
+                                                    else -> {
+                                                        TextButton(
+                                                            onClick = { onRetryPending(key) },
+                                                            modifier = Modifier.heightIn(min = 28.dp),
+                                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                        ) { Text("再送", style = MaterialTheme.typography.labelSmall) }
+                                                    }
+                                                }
                                                 TextButton(
-                                                    onClick = { onRetry(capture) },
-                                                    modifier = Modifier.heightIn(min = 28.dp),
-                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                                ) { Text("再送", style = MaterialTheme.typography.labelSmall) }
-                                                TextButton(
-                                                    onClick = { onCancelPending(capture) },
+                                                    onClick = { onCancelPending(key) },
                                                     modifier = Modifier.heightIn(min = 28.dp),
                                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                                 ) { Text("取り消し", style = MaterialTheme.typography.labelSmall) }
