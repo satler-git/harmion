@@ -2046,6 +2046,16 @@ fn list_dot_view(metrics: ListMetrics) -> View {
         .into_view()
 }
 
+/// A numbered list marker on an inactive line. The text inherits the body
+/// line height, so cancelling its descent keeps the inline widget's margin
+/// box on the body line instead of growing the row and floating the number.
+fn list_number_view(shown: String, metrics: ListMetrics) -> View {
+    text(shown)
+        .text_color(TEXT_FAINT)
+        .mb(-metrics.descent())
+        .into_view()
+}
+
 /// Fixed-width indentation for a nested list line, so the proportional body
 /// font's narrow spaces do not collapse the hierarchy.
 fn indent_view(width: f32, metrics: ListMetrics) -> View {
@@ -3076,9 +3086,7 @@ fn decorate_rows(
                                         look.replace.push((
                                             start..end,
                                             Some(Widget::new(key, move || {
-                                                text(shown.clone())
-                                                    .text_color(TEXT_FAINT)
-                                                    .into_view()
+                                                list_number_view(shown.clone(), metrics)
                                             })),
                                         ));
                                     }
@@ -10296,6 +10304,38 @@ mod tests {
         })
     }
 
+    fn row_text_node(proof: &Proof, row: usize) -> anti_webui::core::tree::NodeId {
+        let host = proof.host.get().expect("editor node");
+        with_doc(|d| {
+            let row_id = d.nodes[host].children[row];
+            d.nodes[row_id]
+                .children
+                .iter()
+                .copied()
+                .find(|&child| d.nodes[child].is_text())
+                .expect("row text node")
+        })
+    }
+
+    /// The window y of a text node's first baseline.
+    fn text_first_baseline_y(node: anti_webui::core::tree::NodeId) -> f32 {
+        with_doc(|d| {
+            let rect = d.window_rect(node).expect("text laid out");
+            let NodeKind::Text(t) = &d.nodes[node].kind else {
+                panic!("text node");
+            };
+            let baseline = t
+                .layout
+                .layout
+                .lines()
+                .next()
+                .expect("text has a line")
+                .metrics()
+                .baseline;
+            rect.y as f32 + baseline
+        })
+    }
+
     fn text_font_family(proof: &Proof, wanted: &str) -> Option<String> {
         let host = proof.host.get().expect("editor node");
         with_doc(|d| {
@@ -16542,6 +16582,123 @@ mod tests {
         assert!(
             offsets[1] > offsets[0] + 1.0,
             "continuation lines use the hanging indent: {offsets:?}"
+        );
+    }
+
+    #[test]
+    fn ordered_markers_sit_on_the_body_baseline_without_growing_the_row() {
+        let proof = Proof::new();
+        proof.source.set("intro\n1. item\n- bullet\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let marker = find_text_node(&proof, "1. ").expect("numbered marker text");
+        let ordered_body = row_text_node(&proof, 1);
+        let marker_baseline = text_first_baseline_y(marker);
+        let body_baseline = text_first_baseline_y(ordered_body);
+        assert!(
+            (marker_baseline - body_baseline).abs() <= 1.0,
+            "the number sits on the body baseline: marker {marker_baseline}, body {body_baseline}"
+        );
+        let ordered_row = row_rect(&proof, 1);
+        let bullet_row = row_rect(&proof, 2);
+        assert!(
+            (ordered_row.height - bullet_row.height).abs() <= 1,
+            "the numbered row stays as tall as a bullet row: {ordered_row:?} vs {bullet_row:?}"
+        );
+    }
+
+    #[test]
+    fn multi_digit_ordered_markers_keep_the_body_column_and_wrap_indent() {
+        let proof = Proof::new();
+        let long = "長い番号付きリストの行を折り返しても本文の開始位置に揃える。".repeat(12);
+        proof
+            .source
+            .set(format!("intro\n9. nine\n10. {long}\n100. hundred\n"));
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let marker_right =
+            |node| with_doc(|d| d.window_rect(node).expect("marker rect laid out").right());
+        let nine = find_text_node(&proof, "9. ").expect("9 marker");
+        let ten = find_text_node(&proof, "10. ").expect("10 marker");
+        let hundred = find_text_node(&proof, "100. ").expect("100 marker");
+        let nine_start = body_start_x(&proof, 1);
+        let ten_start = body_start_x(&proof, 2);
+        let hundred_start = body_start_x(&proof, 3);
+        assert!(
+            ten_start > nine_start,
+            "a two-digit number widens its column: 9 starts at {nine_start}, 10 at {ten_start}"
+        );
+        assert!(
+            hundred_start > ten_start,
+            "a three-digit number widens its column: 10 starts at {ten_start}, 100 at {hundred_start}"
+        );
+        assert!(
+            ten_start >= marker_right(ten) && hundred_start >= marker_right(hundred),
+            "the body never overlaps the marker: 9 ends at {}, 10 starts at {ten_start}, 10 ends at {}, 100 starts at {hundred_start}, 100 ends at {}",
+            marker_right(nine),
+            marker_right(ten),
+            marker_right(hundred)
+        );
+
+        let wrapped = row_text_node(&proof, 2);
+        let (text_x, offsets) = with_doc(|d| {
+            let rect = d.window_rect(wrapped).expect("wrapped body laid out");
+            let NodeKind::Text(t) = &d.nodes[wrapped].kind else {
+                panic!("row text node");
+            };
+            let offsets: Vec<f32> = t
+                .layout
+                .layout
+                .lines()
+                .map(|line| line.metrics().offset)
+                .collect();
+            (rect.x as f32, offsets)
+        });
+        assert!(offsets.len() >= 2, "the two-digit item wraps: {offsets:?}");
+        let continuation = text_x + offsets[1];
+        assert!(
+            (continuation - ten_start as f32).abs() <= 1.0,
+            "the wrapped line starts at the body column: {continuation} vs {ten_start}"
+        );
+    }
+
+    #[test]
+    fn active_ordered_line_keeps_the_raw_marker_and_aligns_with_the_inactive_line() {
+        let proof = Proof::new();
+        proof.source.set("intro\n1. item\n".to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let body_byte = proof.source.get_untracked().find("item").expect("body");
+        let inactive_body_x = glyph_x(&proof, 1, body_byte);
+        let inactive_baseline = text_first_baseline_y(row_text_node(&proof, 1));
+
+        proof.editor.select(body_byte, body_byte);
+        ui.update();
+
+        let rows = displayed_rows(&proof);
+        assert!(
+            rows[1].starts_with("1. "),
+            "the active line shows the raw marker: {:?}",
+            rows[1]
+        );
+        let active_body_x = glyph_x(&proof, 1, body_byte);
+        let active_baseline = text_first_baseline_y(row_text_node(&proof, 1));
+        assert!(
+            (active_body_x - inactive_body_x).abs() <= 1,
+            "the body column is stable across the active/inactive line: {active_body_x} vs {inactive_body_x}"
+        );
+        assert!(
+            (active_baseline - inactive_baseline).abs() <= 1.0,
+            "the body baseline is stable across the active/inactive line: {active_baseline} vs {inactive_baseline}"
         );
     }
 
