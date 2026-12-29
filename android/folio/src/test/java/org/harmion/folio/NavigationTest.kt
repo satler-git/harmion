@@ -246,7 +246,7 @@ class NavigationTest {
                 ),
             ),
         )
-        flow.mergePageSnapshot(emptyList(), LinkIndex(emptyList()), live = true) { LinkIndex(it) }
+        flow.mergePageSnapshot(emptyList(), live = true) { LinkIndex(it) }
         assertEquals(2L, flow.value.activeTab)
         assertNull(flow.value.open)
     }
@@ -258,7 +258,7 @@ class NavigationTest {
             tabs = listOf(FolioViewModel.Tab(1, "c", listOf("a", "b")), FolioViewModel.Tab(2, null, emptyList())),
             activeTab = 2L, search = true,
         ))
-        flow.mergePageSnapshot(remaining, LinkIndex(remaining), live = true) { LinkIndex(it) }
+        flow.mergePageSnapshot(remaining, live = true) { LinkIndex(it) }
         assertEquals(listOf("a"), flow.value.tabs.first().history)
         assertEquals(2L, flow.value.activeTab)
     }
@@ -272,7 +272,7 @@ class NavigationTest {
             tabs = listOf(FolioViewModel.Tab(1, "a", emptyList()), FolioViewModel.Tab(2, "b", emptyList())),
             activeTab = 1L, open = "a", savedBody = "a\n",
         ))
-        flow.mergePageSnapshot(remote, LinkIndex(remote), live = true) { merged ->
+        flow.mergePageSnapshot(remote, live = true) { merged ->
             flow.value = flow.value.copy(activeTab = 2L, open = "b", savedBody = "b\n", draft = "new text")
             LinkIndex(merged)
         }

@@ -39,6 +39,7 @@ import org.harmion.sdk.Harmion
 import org.harmion.sdk.HarmionException
 import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
+import org.harmion.sdk.PreloadedSubscription
 import org.harmion.sdk.Requests
 import org.harmion.sdk.SaveResult
 import java.time.LocalDate
@@ -171,6 +172,10 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     internal var startupOpen = false
     /** Identity of the preloaded cache; the bound node must match it. */
     internal var cachedIdentity: AuthorizationIdentity? = null
+    /** The stored snapshot is already visible from the preload or an earlier flow. */
+    internal var preloadedCache = false
+    /** The unused preloaded cache handle for the first matching live observation. */
+    internal val preloadedHandoff = PreloadedHandoff<PreloadedSubscription> { it.identity }
 
     internal val pendingImages = PendingImages(java.io.File(app.noBackupFilesDir, "pending-images"))
     /**
@@ -328,6 +333,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         job?.cancel()
+        preloadedHandoff.discard()
         // The debounced write-log save lives in viewModelScope, which dies with
         // this ViewModel; write the last snapshot once on the flush thread.
         writeLogJob?.cancel()

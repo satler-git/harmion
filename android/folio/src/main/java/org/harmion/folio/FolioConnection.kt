@@ -76,14 +76,23 @@ internal fun FolioViewModel.start(forceAuthorize: Boolean = false) {
 internal suspend fun FolioViewModel.preloadCache() {
     val saved =
         withContext(Dispatchers.IO) {
-            runCatchingCancellable { Harmion.loadSaved(getApplication(), wikiCondition()) }.getOrNull()
+            runCatchingCancellable { Harmion.openSaved(getApplication(), wikiCondition()) }.getOrNull()
         } ?: return
-    if (saved.items.isEmpty()) return
-    cachedIdentity = saved.identity
-    val pages =
-        withContext(Dispatchers.Default) { saved.items.values.mapNotNull(::pageFrom) }
-    if (pages.isEmpty() || _state.value.live) return
-    publish(pages, live = false)
+    var retained = false
+    try {
+        if (saved.items.isEmpty()) return
+        cachedIdentity = saved.identity
+        val pages =
+            withContext(Dispatchers.Default) { saved.items.values.mapNotNull(::pageFrom) }
+        if (pages.isEmpty() || _state.value.live) return
+        publish(pages, live = false)
+        if (_state.value.live) return
+        preloadedHandoff.hold(saved)
+        retained = true
+        preloadedCache = true
+    } finally {
+        if (!retained) saved.close()
+    }
 }
 
 /**
@@ -93,9 +102,11 @@ internal suspend fun FolioViewModel.preloadCache() {
 internal fun FolioViewModel.clearCachedPages() {
     val state = _state.value
     cachedIdentity = null
+    preloadedCache = false
+    preloadedHandoff.discard()
     unresolvedBodyWrites.clear()
     pendingCreates.clear()
-    if (!state.cached) return
+    if (!state.cached && !state.live && state.pages.isEmpty()) return
     positions.clear()
     _state.value =
         state.copy(
@@ -130,8 +141,8 @@ internal fun FolioViewModel.clearCachedPages() {
 internal suspend fun FolioViewModel.runSession(forceAuthorize: Boolean) {
     val self = currentCoroutineContext()[Job]
     var watchdog: Job? = null
-    try {
-        _state.value = _state.value.copy(status = Status.Connecting)
+    fun startWatchdog() {
+        watchdog?.cancel()
         // Cover the whole connection attempt, not only the subscription:
         // a blocked binder call for node start can outlive withTimeout and
         // otherwise leave the status spinner up indefinitely. The loop checks
@@ -157,6 +168,10 @@ internal suspend fun FolioViewModel.runSession(forceAuthorize: Boolean) {
                 }
             }
         }
+    }
+    try {
+        _state.value = _state.value.copy(status = Status.Connecting)
+        startWatchdog()
         val opened = withTimeout(CONNECT_TIMEOUT_MS) { Harmion.connect(getApplication()) }
         session = opened
         opened.setForeground(!backgrounded)
@@ -172,27 +187,45 @@ internal suspend fun FolioViewModel.runSession(forceAuthorize: Boolean) {
                 clearCachedPages()
             }
         }
-        val authorized = withTimeout(STATUS_TIMEOUT_MS) {
-            withContext(Dispatchers.IO) { !forceAuthorize && opened.isAuthorized() } && opened.hasReadAllGrant()
-        }
-        if (!authorized) {
-            if (self?.isActive != true) return
-            _state.value = _state.value.copy(status = Status.AwaitingApproval)
-            val scope = Filter.Kinds(listOf(WIKI))
-            approvalInFlight = true
+        var authorized = !forceAuthorize
+        if (authorized) {
             try {
-                opened.authorize(
-                    AuthorizationRequest(read = Filter.All, write = scope),
-                    "Folio",
-                )
-            } finally {
-                approvalInFlight = false
+                authorized =
+                    withTimeout(STATUS_TIMEOUT_MS) {
+                        withContext(Dispatchers.IO) {
+                            authorizedForRead(
+                                isAuthorized = { opened.isAuthorized() },
+                                hasReadAllGrant = { opened.hasReadAllGrant() },
+                            )
+                        }
+                    }
+            } catch (failure: HarmionException) {
+                if (!requiresReapproval(failure.code)) throw failure
+                authorized = false
             }
-            // Approval is done; waiting for the first live snapshot is an
-            // ordinary connection phase and must be covered by the watchdog.
-            _state.value = _state.value.copy(status = Status.Connecting)
         }
-        observeCached(opened)
+        var needsApproval = !authorized
+        while (true) {
+            if (needsApproval) {
+                if (self?.isActive != true) return
+                // A live session may have already ended its first watchdog;
+                // the reapproval connection needs the same Connecting bound.
+                startWatchdog()
+                authorizeSession(opened)
+                needsApproval = false
+            }
+            try {
+                observeCached(opened)
+                return
+            } catch (failure: HarmionException) {
+                // Stored credentials can look authorized while the node rejects
+                // the first real call (for example an old refresh family). Run
+                // the approval flow, which resumes a pending approval if one
+                // exists, instead of stopping at a failure screen.
+                if (!requiresReapproval(failure.code)) throw failure
+                needsApproval = true
+            }
+        }
     } catch (timeout: TimeoutCancellationException) {
         publishFailure("timeout")
     } catch (cancelled: CancellationException) {
@@ -204,6 +237,33 @@ internal suspend fun FolioViewModel.runSession(forceAuthorize: Boolean) {
     } finally {
         watchdog?.cancel()
     }
+}
+
+/**
+ * Runs the owner approval flow and drops pages from the previous principal when
+ * the new approval identifies a different client.
+ */
+private suspend fun FolioViewModel.authorizeSession(opened: HarmionSession) {
+    val previousIdentity = cachedIdentity
+    // Re-approval may identify a different principal, so the preloaded handle
+    // must not survive into the new authorization.
+    preloadedHandoff.discard()
+    _state.value = _state.value.copy(status = Status.AwaitingApproval)
+    val scope = Filter.Kinds(listOf(WIKI))
+    approvalInFlight = true
+    try {
+        opened.authorize(
+            AuthorizationRequest(read = Filter.All, write = scope),
+            "Folio",
+        )
+    } finally {
+        approvalInFlight = false
+    }
+    val identity = withTimeout(STATUS_TIMEOUT_MS) { opened.authorizationIdentity() }
+    if (previousIdentity != null && previousIdentity != identity) clearCachedPages()
+    // Approval is done; waiting for the first live snapshot is an ordinary
+    // connection phase and must be covered by the watchdog.
+    _state.value = _state.value.copy(status = Status.Connecting)
 }
 
 /** Bounded status read for the identity check; a slow node must not hang the UI. */
@@ -227,6 +287,9 @@ internal fun FolioViewModel.onBackground() {
     backgrounded = true
     // Stop the subscription/retry loop. Otherwise its ensureRunning calls
     // keep refreshing the node lease and defeat the background grace.
+    // An approval screen transition leaves the activity briefly, but the
+    // approval owns this job; cancelling it would abort authorize().
+    if (!backgroundStopsSession(approvalInFlight)) return
     job?.cancel()
     session?.setForeground(false)
 }
@@ -240,7 +303,7 @@ internal fun FolioViewModel.onForeground() {
     if (!backgrounded) return
     backgrounded = false
     session?.setForeground(true)
-    if (approvalInFlight || !reconnectOnReturn(_state.value.status)) return
+    if (!foregroundResumesSession(approvalInFlight) || !reconnectOnReturn(_state.value.status)) return
     resyncWhenLive = true
     // The init loader calls start() once drafts and recents are in memory; a
     // foreground that lands before it must not open a session against an empty
@@ -250,52 +313,77 @@ internal fun FolioViewModel.onForeground() {
 
 internal suspend fun FolioViewModel.observeCached(initial: HarmionSession) {
     val identity = withTimeout(STATUS_TIMEOUT_MS) { initial.authorizationIdentity() }
+    var pendingPreload = preloadedHandoff.take(identity)
     var connected = initial
     var retries = 0
     var needsBinding = false
-    flow {
-        if (needsBinding) {
-            connected = rebind(identity)
-            needsBinding = false
-        }
-        emitAll(connected.observeCached(wikiCondition(), identity))
-    }
-        .retryWhen { error, _ ->
-            // A short interruption should neither move the page nor flash the offline banner.
-            val code = (error as? HarmionException)?.code
-            if (code !in SUBSCRIPTION_RETRY_CODES) return@retryWhen false
-            if (retries >= 2) {
-                if (code == "reauthorize" || cachedIdentity != identity) return@retryWhen false
-                publishFailure(code)
+    try {
+        flow {
+            if (needsBinding) {
+                connected = rebind(identity)
+                needsBinding = false
             }
-            retries = (retries + 1).coerceAtMost(6)
-            if (code == "node_unavailable") needsBinding = true
-            delay(500L shl (retries - 1))
-            true
+            // Hand the handle to the first flow collection only. The SDK owns it
+            // from then on; a retry must open the cache normally instead of
+            // receiving an already consumed wrapper.
+            val handoff = pendingPreload
+            pendingPreload = null
+            try {
+                emitAll(connected.observeCached(wikiCondition(), identity, handoff))
+            } finally {
+                handoff?.close()
+            }
         }
-        .collect { event ->
-            when (event) {
-                CachedSubscriptionEvent.Unavailable -> {
-                    if (!_state.value.live && _state.value.pages.isEmpty()) {
-                        _state.value = _state.value.copy(cached = false)
-                    }
+            .retryWhen { error, _ ->
+                // A short interruption should neither move the page nor flash the offline banner.
+                val code = (error as? HarmionException)?.code
+                if (code !in SUBSCRIPTION_RETRY_CODES) return@retryWhen false
+                if (retries >= 2) {
+                    if (code == "reauthorize" || cachedIdentity != identity) return@retryWhen false
+                    publishFailure(code)
                 }
-                // The flow keeps the stored snapshot visible while it refetches;
-                // there is nothing to publish until the new snapshot arrives.
-                CachedSubscriptionEvent.Refetching -> Unit
-                is CachedSubscriptionEvent.Snapshot -> {
-                    if (event.live) retries = 0
-                    // A flow restart can replay the stored copy after a live
-                    // snapshot; never let the older file rewind the page set.
-                    if (event.live || !_state.value.live) {
-                        paged(event.items).let { pages ->
-                            cachedIdentity = identity
-                            publish(pages, live = event.live, confirmCreates = event.live)
+                retries = (retries + 1).coerceAtMost(6)
+                if (code == "node_unavailable") needsBinding = true
+                delay(500L shl (retries - 1))
+                true
+            }
+            .collect { event ->
+                when (event) {
+                    CachedSubscriptionEvent.Unavailable -> {
+                        if (!_state.value.live && _state.value.pages.isEmpty()) {
+                            _state.value = _state.value.copy(cached = false)
+                        }
+                    }
+                    // The flow keeps the stored snapshot visible while it refetches;
+                    // there is nothing to publish until the new snapshot arrives.
+                    CachedSubscriptionEvent.Refetching -> Unit
+                    is CachedSubscriptionEvent.Snapshot -> {
+                        if (event.live) {
+                            retries = 0
+                            preloadedCache = false
+                        }
+                        // A flow restart can replay the stored copy after a live
+                        // snapshot, and the preload already published it once.
+                        if (
+                            shouldPublishCachedSnapshot(
+                                live = event.live,
+                                stateLive = _state.value.live,
+                                preloaded = preloadedCache,
+                            )
+                        ) {
+                            if (!event.live) preloadedCache = true
+                            paged(event.items).let { pages ->
+                                cachedIdentity = identity
+                                publish(pages, live = event.live, confirmCreates = event.live)
+                            }
                         }
                     }
                 }
             }
-        }
+    } finally {
+        // The flow may be cancelled before its first collection starts.
+        pendingPreload?.close()
+    }
 }
 
 internal suspend fun FolioViewModel.rebind(identity: AuthorizationIdentity): HarmionSession {
@@ -392,21 +480,12 @@ internal suspend fun FolioViewModel.publishLocked(
     val sorted = withContext(Dispatchers.Default) {
         effectivePages.sortedWith(compareByDescending<Page> { it.updatedAt }.thenBy { it.id })
     }
-    // An unchanged page set keeps the existing graph: a new one would copy
-    // every body into native memory again. The index is also the page store,
-    // so only a set equal in every field (token, kinds, attributes) may reuse
-    // it; older Page objects would be served from it otherwise.
-    val before = _state.value
-    val snapshotIndex =
-        if (sorted == before.pages) {
-            before.index
-        } else {
-            withContext(Dispatchers.Default) { LinkIndex(sorted) }
-        }
+    // The merge builds the graph once for the final page set. It reuses the
+    // existing graph when that set is unchanged, so every other case copies the
+    // bodies into native memory once.
     val previous =
         _state.mergePageSnapshot(
             sorted,
-            snapshotIndex,
             live,
             writeLog = localWrites,
         ) { merged ->
@@ -414,7 +493,7 @@ internal suspend fun FolioViewModel.publishLocked(
         }
     if (!live && previous.live) return
     if ((watchedRemote(previous) && !previous.externalChange) ||
-        (previous.editing && previous.open != null && snapshotIndex.page(previous.open) == null)
+        (previous.editing && previous.open != null && sorted.none { it.id == previous.open })
     ) editEpoch++
     // Reopen the last page only once a live snapshot has arrived. Restoring it
     // from disk would show a stale body with a remote-change banner.
@@ -602,6 +681,8 @@ internal fun FolioViewModel.publishFailure(code: String?) {
         positions.clear()
         unresolvedBodyWrites.clear()
         pendingCreates.clear()
+        preloadedCache = false
+        preloadedHandoff.discard()
         // A denial or expired approval ends this principal's reads; do not keep
         // showing what the previous grant allowed.
         _state.value =
@@ -644,5 +725,6 @@ internal suspend fun FolioViewModel.closeSession() {
     searchJob = null
     val current = session ?: return
     session = null
+    preloadedHandoff.discard()
     withContext(NonCancellable + Dispatchers.IO) { current.close() }
 }

@@ -63,7 +63,6 @@ class SyncReconcileTest {
         ownVersions.forEach { log.recordVersion(state.open!!, it) }
         flow.mergePageSnapshot(
             incoming,
-            LinkIndex(incoming),
             live = true,
             writeLog = log,
         ) { LinkIndex(it) }
@@ -265,5 +264,55 @@ class SyncReconcileTest {
         assertEquals("two\n", merged.savedBody)
         assertEquals("two\n", merged.index.page("a")?.body)
         assertEquals("t5", merged.editToken)
+    }
+
+    @Test
+    fun `keeping a local body builds the merged link index once`() = runBlocking {
+        val local = page("a", "same\n", 5, "t5", version = "v1")
+        val state = State(local)
+        val incoming = listOf(page("a", "same\n", 2, "t9", version = "v1"))
+        val flow = MutableStateFlow(state)
+        var builds = 0
+
+        flow.mergePageSnapshot(incoming, live = true, writeLog = WriteLog()) { pages ->
+            builds += 1
+            LinkIndex(pages)
+        }
+        val merged = flow.value
+
+        assertEquals(1, builds)
+        assertEquals("t9", merged.editToken)
+        assertEquals("t9", merged.index.page("a")?.token)
+        assertEquals(5L, merged.index.page("a")?.updatedAt)
+    }
+
+    @Test
+    fun `a cached snapshot never marks the session live or ready`() = runBlocking {
+        val saved = page("a", "cached\n", 1, "t1")
+        val flow =
+            MutableStateFlow(
+                FolioViewModel.State(
+                    status = FolioViewModel.Status.Connecting,
+                    cached = true,
+                ),
+            )
+
+        flow.mergePageSnapshot(listOf(saved), live = false) { LinkIndex(it) }
+        val cached = flow.value
+
+        assertFalse(cached.live)
+        assertEquals(FolioViewModel.Status.Connecting, cached.status)
+        assertTrue(cached.cached)
+        assertTrue(shouldPublishCachedSnapshot(live = false, stateLive = false, preloaded = false))
+        assertFalse(shouldPublishCachedSnapshot(live = false, stateLive = false, preloaded = true))
+        assertFalse(shouldPublishCachedSnapshot(live = false, stateLive = true, preloaded = false))
+        assertTrue(shouldPublishCachedSnapshot(live = true, stateLive = true, preloaded = true))
+
+        flow.mergePageSnapshot(listOf(saved), live = true) { LinkIndex(it) }
+        val live = flow.value
+
+        assertTrue(live.live)
+        assertEquals(FolioViewModel.Status.Ready, live.status)
+        assertFalse(live.cached)
     }
 }

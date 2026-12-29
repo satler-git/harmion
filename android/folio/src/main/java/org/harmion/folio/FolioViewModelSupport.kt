@@ -61,6 +61,47 @@ internal const val SEARCH_LIMIT = 50
 internal val SUBSCRIPTION_RETRY_CODES =
     setOf("transport", "io", "timeout", "node_unavailable", "http_503", "reauthorize")
 
+/** Failures that invalidate the stored authorization and require a fresh approval flow. */
+internal val REAPPROVAL_CODES =
+    setOf("oauth_invalid_grant", "not_authorized", "http_401", "reauthorize")
+
+internal fun requiresReapproval(code: String?): Boolean = code in REAPPROVAL_CODES
+
+/**
+ * Checks the stored grant. A rejected or expired credential reports false so the
+ * session can enter the approval flow; transient failures still propagate.
+ */
+internal suspend fun authorizedForRead(
+    isAuthorized: suspend () -> Boolean,
+    hasReadAllGrant: suspend () -> Boolean,
+): Boolean =
+    try {
+        isAuthorized() && hasReadAllGrant()
+    } catch (failure: HarmionException) {
+        if (requiresReapproval(failure.code)) false else throw failure
+    }
+
+/**
+ * A visible approval screen moves the activity to the background. The approval
+ * owns the session then; normal backgrounding still cancels the loop and drops
+ * the node lease.
+ */
+internal fun backgroundStopsSession(approvalInFlight: Boolean): Boolean = !approvalInFlight
+
+/** Returning while an approval owns the session must not start a second one. */
+internal fun foregroundResumesSession(approvalInFlight: Boolean): Boolean = !approvalInFlight
+
+/**
+ * The stored snapshot is shown once. A repeated non-live copy from the SDK flow
+ * must not republish what the preload already displayed, and only a live
+ * snapshot may replace a live page set.
+ */
+internal fun shouldPublishCachedSnapshot(
+    live: Boolean,
+    stateLive: Boolean,
+    preloaded: Boolean,
+): Boolean = live || (!stateLive && !preloaded)
+
 /** The node answers a stale or missing edit token with one of these. */
 internal val TOKEN_RETRY_CODES =
     setOf("http_400", "invalid_request", "http_410", "token_expired")
@@ -179,7 +220,6 @@ internal fun afterDeletion(
 /** Retry a merge when the editor or tab changes while its index is being built. */
 internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
     pages: List<Page>,
-    snapshotIndex: LinkIndex,
     live: Boolean,
     writeLog: WriteLog = WriteLog(),
     buildIndex: suspend (List<Page>) -> LinkIndex,
@@ -187,7 +227,7 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
     getAndUpdate { state ->
         if (!live && state.live) return@getAndUpdate state
         val openId = state.open
-        val openIncoming = openId?.let(snapshotIndex::page)
+        val openIncoming = openId?.let { id -> pages.firstOrNull { it.id == id } }
         val localOpen = openId?.let(state.index::page)
         val incomingBody = openIncoming?.body
         // The first live snapshot after a disk cache is authoritative for the
@@ -266,10 +306,10 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
                 pages
             }
         val mergedIndex =
-            when {
-                mergedPages == pages -> snapshotIndex
-                mergedPages == state.pages -> state.index
-                else -> buildIndex(mergedPages)
+            if (mergedPages == state.pages) {
+                state.index
+            } else {
+                buildIndex(mergedPages)
             }
         val openPage = state.open?.let(mergedIndex::page)
         val openDeleted = state.open != null && state.editing && openPage == null
