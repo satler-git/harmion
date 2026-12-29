@@ -381,7 +381,7 @@ internal suspend fun FolioViewModel.observeCached(initial: HarmionSession) {
                                 preloaded = preloadedCache,
                             )
                         ) {
-                            if (!event.live) preloadedCache = true
+                            if (!event.live && !_state.value.live) preloadedCache = true
                             paged(event.items).let { pages ->
                                 cachedIdentity = identity
                                 publish(pages, live = event.live, confirmCreates = event.live)
@@ -428,6 +428,47 @@ internal fun changedPages(
         items[id]?.let(convert)?.takeIf { it.id == id }
     }
 
+internal data class PageDeltaResult(
+    val pages: List<Page>,
+    val changed: Boolean,
+)
+
+/** Merge only the changed and removed pages into the current live page set. */
+internal fun applyPageDelta(
+    state: FolioViewModel.State,
+    changedPages: List<Page>,
+    removedIds: List<String>,
+    pendingIds: Set<String>,
+): PageDeltaResult {
+    val removed = removedIds.toSet()
+    val effective =
+        changedPages.filter { page ->
+            page.id !in removed &&
+                (page.id in pendingIds || state.index.page(page.id) != page)
+        }
+    val effectiveRemoved =
+        removedIds.any { id -> id in pendingIds || state.index.page(id) != null }
+    if (effective.isEmpty() && !effectiveRemoved) {
+        return PageDeltaResult(state.pages, changed = false)
+    }
+    val changedById = effective.associateBy(Page::id)
+    // Pending local creates are re-added by publishLocked unless the node
+    // explicitly changed or removed that ID in this event.
+    val base = state.pages.filterNot { it.id in pendingIds }
+    val baseIds = HashSet<String>(base.size)
+    val incoming = ArrayList<Page>(base.size + effective.size)
+    for (page in base) {
+        baseIds += page.id
+        if (page.id in removed) continue
+        incoming += changedById[page.id] ?: page
+    }
+    for (page in effective) {
+        if (page.id in removed || page.id in baseIds) continue
+        incoming += page
+    }
+    return PageDeltaResult(incoming, changed = true)
+}
+
 /**
  * Apply a differential subscription event. Only [changedPages] are converted
  * by the caller; existing unchanged [Page] instances stay in the page set.
@@ -439,36 +480,14 @@ internal suspend fun FolioViewModel.publishDelta(
 ) {
     pageSetMutex.withLock {
         val state = _state.value
-        val removed = removedIds.toSet()
         val pendingIds = pendingCreates.keys.toSet()
-        val effective =
-            changedPages.filter { page ->
-                page.id !in removed &&
-                    (page.id in pendingIds || state.index.page(page.id) != page)
-            }
-        val effectiveRemoved =
-            removedIds.any { id -> id in pendingIds || state.index.page(id) != null }
-        if (effective.isEmpty() && !effectiveRemoved) {
+        val delta = applyPageDelta(state, changedPages, removedIds, pendingIds)
+        if (!delta.changed) {
             if (live && !state.live) publishLocked(state.pages, live, confirmCreates = false)
             return@publishDelta
         }
-        for (id in removed) pendingCreates.remove(id)
-        val changedById = effective.associateBy(Page::id)
-        // Pending local creates are re-added by publishLocked unless the node
-        // explicitly changed or removed that ID in this event.
-        val base = state.pages.filterNot { it.id in pendingIds }
-        val baseIds = HashSet<String>(base.size)
-        val incoming = ArrayList<Page>(base.size + effective.size)
-        for (page in base) {
-            baseIds += page.id
-            if (page.id in removed) continue
-            incoming += changedById[page.id] ?: page
-        }
-        for (page in effective) {
-            if (page.id in removed || page.id in baseIds) continue
-            incoming += page
-        }
-        publishLocked(incoming, live, confirmCreates = true)
+        for (id in removedIds) pendingCreates.remove(id)
+        publishLocked(delta.pages, live, confirmCreates = true)
     }
 }
 
@@ -490,7 +509,6 @@ internal suspend fun FolioViewModel.publishLocked(
     live: Boolean,
     confirmCreates: Boolean,
 ) {
-    if (!live && _state.value.live) return
     // A snapshot captured before a create can arrive after it. Keep the page
     // the app just made until the node's snapshot includes it. Only a live
     // subscription snapshot confirms it; local saves must not.
@@ -555,7 +573,6 @@ internal suspend fun FolioViewModel.publishLocked(
         ) { merged, previousIndex ->
             withContext(Dispatchers.Default) { previousIndex.reconcile(merged) }
         }
-    if (!live && previous.live) return
     if ((watchedRemote(previous) && !previous.externalChange) ||
         (previous.editing && previous.open != null && sorted.none { it.id == previous.open })
     ) editEpoch++

@@ -93,14 +93,15 @@ internal fun foregroundResumesSession(approvalInFlight: Boolean): Boolean = !app
 
 /**
  * The stored snapshot is shown once. A repeated non-live copy from the SDK flow
- * must not republish what the preload already displayed, and only a live
- * snapshot may replace a live page set.
+ * must not republish what the preload already displayed. A non-live copy is
+ * still applied to an already-live page set so a change committed to the disk
+ * cache while the UI was live is reconciled instead of dropped.
  */
 internal fun shouldPublishCachedSnapshot(
     live: Boolean,
     stateLive: Boolean,
     preloaded: Boolean,
-): Boolean = live || (!stateLive && !preloaded)
+): Boolean = live || stateLive || !preloaded
 
 /** The node answers a stale or missing edit token with one of these. */
 internal val TOKEN_RETRY_CODES =
@@ -234,7 +235,9 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
     buildIndex: suspend (List<Page>, LinkIndex) -> LinkIndex,
 ): FolioViewModel.State =
     getAndUpdate { state ->
-        if (!live && state.live) return@getAndUpdate state
+        // A non-live disk snapshot may still carry a committed change the UI
+        // missed. Merge its contents while keeping an already-live connection
+        // state and presentation untouched.
         val openId = state.open
         val openIncoming = openId?.let { id -> pages.firstOrNull { it.id == id } }
         val localOpen = openId?.let(state.index::page)

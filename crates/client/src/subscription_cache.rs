@@ -352,19 +352,34 @@ impl SubscriptionCache {
                 }
                 if upserted.is_empty() && removed.is_empty() {
                     if let Some(error) = drain_error {
+                        // The resumption has not been published yet. Keep the
+                        // restored checkpoint immediate so the retry still
+                        // confirms it with SnapshotEnd (or a visible Changes)
+                        // instead of silently degrading to a long poll.
+                        self.needs_publish = resuming;
                         self.subscription = Some(subscription);
                         return Err(error);
                     }
+                    let advanced = self.advanced_checkpoint(&subscription);
                     if resuming {
                         let saved = self.saved.as_ref().ok_or(Error::InvalidResponse)?;
                         let contents = saved.checkpoint.contents.clone();
-                        let saved_at_micros = saved.saved_at_micros;
+                        let mut saved_at_micros = saved.saved_at_micros;
+                        if let Some(checkpoint) = advanced {
+                            saved_at_micros = self.commit(checkpoint).0;
+                        }
                         self.subscription = Some(subscription);
                         return Ok(CacheNotification::SnapshotEnd {
                             contents,
                             saved_at_micros,
                             stored: true,
                         });
+                    }
+                    // The visible set did not change, but an advanced cursor or
+                    // sequence must still survive a restart so the next process
+                    // does not replay already-applied changes.
+                    if let Some(checkpoint) = advanced {
+                        self.commit(checkpoint);
                     }
                     self.subscription = Some(subscription);
                     return Ok(CacheNotification::Idle);
@@ -391,7 +406,10 @@ impl SubscriptionCache {
                     self.needs_publish = false;
                     let saved = self.saved.as_ref().ok_or(Error::InvalidResponse)?;
                     let contents = saved.checkpoint.contents.clone();
-                    let saved_at_micros = saved.saved_at_micros;
+                    let mut saved_at_micros = saved.saved_at_micros;
+                    if let Some(checkpoint) = self.advanced_checkpoint(&subscription) {
+                        saved_at_micros = self.commit(checkpoint).0;
+                    }
                     self.subscription = Some(subscription);
                     return Ok(CacheNotification::SnapshotEnd {
                         contents,
@@ -434,6 +452,21 @@ impl SubscriptionCache {
             .lock()
             .expect("active cache scopes")
             .insert(self.path.clone(), self.generation);
+    }
+
+    /// The checkpoint to persist when the subscription moved past the stored
+    /// cursor or sequence, even if the visible contents did not change.
+    fn advanced_checkpoint(&self, subscription: &Subscription) -> Option<SubscriptionCheckpoint> {
+        let checkpoint = subscription.checkpoint()?;
+        match &self.saved {
+            Some(saved)
+                if checkpoint.cursor == saved.checkpoint.cursor
+                    && checkpoint.sequence == saved.checkpoint.sequence =>
+            {
+                None
+            }
+            _ => Some(checkpoint),
+        }
     }
 
     fn commit(&mut self, checkpoint: SubscriptionCheckpoint) -> (u64, bool) {
@@ -1454,7 +1487,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_change_that_does_not_alter_contents_skips_the_commit_and_publication() {
+    async fn a_change_that_does_not_alter_contents_persists_the_cursor_without_publication() {
         let directory = temp_dir();
         let socket = directory.join("app.sock");
         let id = content_id(1);
@@ -1497,11 +1530,90 @@ mod tests {
             cache.next(&client).await.unwrap(),
             CacheNotification::Idle
         ));
-        assert_eq!(cache.commit_calls, 0);
+        assert_eq!(cache.commit_calls, 1);
         assert_eq!(cache.snapshot().contents, contents);
-        assert_eq!(cache.snapshot().saved_at_micros, Some(10));
+        let reopened = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        let restored = reopened.saved.unwrap();
+        assert_eq!(restored.checkpoint.cursor, ResumeCursor([3; 32]));
+        assert_eq!(restored.checkpoint.sequence, 1);
+        assert_eq!(restored.checkpoint.contents, contents);
         let recorded = requests.lock().unwrap();
         assert_eq!(recorded.len(), 1);
+        drop(recorded);
+        server.abort();
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn a_drain_error_keeps_needs_publish_for_the_same_handle_retry() {
+        let directory = temp_dir();
+        let socket = directory.join("app.sock");
+        let contents: BTreeMap<ContentId, Value> = (0..32_u64)
+            .map(|index| {
+                let id = content_id(index);
+                (id, value_for(id, &format!("body-{index}")))
+            })
+            .collect();
+        let saved = SavedSnapshot {
+            saved_at_micros: 10,
+            checkpoint: SubscriptionCheckpoint {
+                id: SubscriptionId([1; 32]),
+                cursor: ResumeCursor([2; 32]),
+                sequence: 0,
+                contents: contents.clone(),
+            },
+        };
+        let seed = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        write_snapshot(
+            &seed.directory,
+            &seed.path,
+            &seed.principal,
+            seed.condition_key,
+            &saved,
+        )
+        .unwrap();
+        let upserts = contents.values().cloned().collect();
+        let responses = vec![
+            changes_response(1, [3; 32], upserts, Vec::new()),
+            r#"{"type":"invalid"}"#.to_owned(),
+            r#"{"type":"idle"}"#.to_owned(),
+        ];
+        let (requests, server) = scripted_app_server(socket.clone(), responses).await;
+        let client = Client {
+            transport: crate::Transport::Unix(socket),
+            credential: [1; 32],
+            token_format: protocol::TokenFormat::V1,
+        };
+        let mut cache = SubscriptionCache::open(&directory, principal("app"), condition()).unwrap();
+        assert!(cache.subscribe(&client).await.unwrap());
+        assert!(cache.needs_publish);
+
+        assert!(cache.next(&client).await.is_err());
+        assert!(
+            cache.needs_publish,
+            "the failed drain must keep the resumption pending"
+        );
+
+        let retried = cache.next(&client).await.unwrap();
+        let CacheNotification::SnapshotEnd {
+            contents: returned,
+            stored,
+            ..
+        } = retried
+        else {
+            panic!("the retry must publish the resumed snapshot");
+        };
+        assert_eq!(returned, contents);
+        assert!(stored);
+        assert_eq!(cache.commit_calls, 1);
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(
+            recorded[2]
+                .to_ascii_lowercase()
+                .contains("x-harmion-resume-wait: none"),
+            "the retry must still confirm the restored checkpoint immediately"
+        );
         drop(recorded);
         server.abort();
         let _ = fs::remove_dir_all(directory);
