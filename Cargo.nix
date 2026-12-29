@@ -7141,6 +7141,7 @@ let
           }
           "harmion-client"
           "harmion-local"
+          "harmion-wiki-core"
           {
             name = "ratatui";
             packageId = "ratatui";
@@ -8095,6 +8096,7 @@ let
           "membership"
           "original_staging"
           "owner"
+          "peer_membership"
           "provisioning"
           "snapshot"
           "startup"
@@ -8152,6 +8154,11 @@ let
             requiredFeatures = [ ];
           }
           {
+            name = "peer_membership";
+            path = "tests/peer_membership.rs";
+            requiredFeatures = [ ];
+          }
+          {
             name = "provisioning";
             path = "tests/provisioning.rs";
             requiredFeatures = [ ];
@@ -8193,6 +8200,7 @@ let
           "tests/membership.rs"
           "tests/original_staging.rs"
           "tests/owner.rs"
+          "tests/peer_membership.rs"
           "tests/provisioning.rs"
           "tests/snapshot.rs"
           "tests/startup.rs"
