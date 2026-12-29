@@ -1,8 +1,8 @@
 use harmion_domain::*;
 use harmion_net_native::{
     SharedStore, SystemHost,
-    iroh_peer::{self, IrohTransport},
-    sync::{self, PeerTransport},
+    iroh_peer::{self, ALPN_V1, IrohTransport},
+    sync::{self, PeerSession, PeerTransport},
 };
 use harmion_node::{
     application,
@@ -12,6 +12,10 @@ use harmion_node::{
 use harmion_protocol::*;
 use harmion_store_sqlite::SqliteStore;
 use iroh::{Endpoint, SecretKey, address_lookup::MemoryLookup};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio::sync::watch;
 
 async fn bounded_sync(
@@ -140,6 +144,142 @@ async fn endpoint(key: u8, ip: &str, lookup: MemoryLookup) -> Endpoint {
         .await
         .unwrap()
 }
+
+/// A legacy endpoint that accepts only the single-stream `harmion/peer/1`
+/// protocol.
+async fn legacy_endpoint(key: u8, ip: &str, lookup: MemoryLookup) -> Endpoint {
+    iroh::endpoint::Builder::empty()
+        .crypto_provider(std::sync::Arc::new(harmion_net_native::crypto_provider()))
+        .secret_key(SecretKey::from_bytes(&[key; 32]))
+        .alpns(vec![ALPN_V1.to_vec()])
+        .clear_ip_transports()
+        .bind_addr(format!("{ip}:0"))
+        .unwrap()
+        .address_lookup(lookup)
+        .bind()
+        .await
+        .unwrap()
+}
+
+/// Minimal legacy server: exactly one stream per QUIC connection, like the
+/// pre-reuse `harmion/peer/1` implementation.
+async fn legacy_v1_server(
+    endpoint: Endpoint,
+    store: SharedStore<SqliteStore>,
+    accepted: Arc<AtomicUsize>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() { break; }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                let store = store.clone();
+                let accepted = accepted.clone();
+                tasks.spawn(async move {
+                    let Ok(connection) = incoming.await else { return };
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let Ok((mut send, mut recv)) = connection.accept_bi().await else { return };
+                    let Ok(bytes) = recv.read_to_end(MAX_PEER_BYTES).await else { return };
+                    let Ok(request) = decode_peer_request(&bytes) else { return };
+                    let key = PeerKey::Iroh(*connection.remote_id().as_bytes());
+                    let reply = store
+                        .run(move |s| membership::handle(s, &key, &request))
+                        .await;
+                    if let Ok(reply) = reply
+                        && let Ok(bytes) = encode_peer_response(&reply)
+                    {
+                        let _ = send.write_all(&bytes).await;
+                        let _ = send.finish();
+                    }
+                    // The legacy server expects the client to close the
+                    // connection after its single exchange; wait for that
+                    // instead of racing the response with a local close.
+                    let _ = connection.closed().await;
+                });
+            }
+        }
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+#[tokio::test]
+async fn new_client_exchanges_repeatedly_with_a_legacy_v1_single_stream_server() {
+    let lookup = MemoryLookup::default();
+    let a = endpoint(12, "127.0.0.1", lookup.clone()).await;
+    let b = legacy_endpoint(13, "127.0.0.1", lookup.clone()).await;
+    lookup.set_endpoint_info(a.addr());
+    lookup.set_endpoint_info(b.addr());
+    let (sa, ia, _admin_a) = store(12);
+    let (sb, ib, _admin_b) = store(13);
+    let pa = Peer {
+        node: ia.node,
+        key: PeerKey::Iroh(*a.id().as_bytes()),
+        endpoint: String::new(),
+        retired: false,
+    };
+    let pb = Peer {
+        node: ib.node,
+        key: PeerKey::Iroh(*b.id().as_bytes()),
+        endpoint: String::new(),
+        retired: false,
+    };
+    let approve_b = pb.clone();
+    sa.run(move |s| {
+        membership::approve(
+            s,
+            0,
+            harmion_node::access::Actor::Owner,
+            ia.cluster,
+            approve_b,
+        )
+    })
+    .await
+    .unwrap();
+    let approve_a = pa.clone();
+    sb.run(move |s| {
+        membership::approve(
+            s,
+            0,
+            harmion_node::access::Actor::Owner,
+            ib.cluster,
+            approve_a,
+        )
+    })
+    .await
+    .unwrap();
+    let (stop, rx) = watch::channel(false);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn(legacy_v1_server(b.clone(), sb, accepted.clone(), rx));
+    let transport = IrohTransport {
+        endpoint: a.clone(),
+    };
+    let mut session = transport.session(ia, pb).unwrap();
+    // Two or more consecutive exchanges succeed without timing out; each one
+    // falls back to a fresh connection because only v1 is available.
+    for _ in 0..3 {
+        assert!(matches!(
+            session.exchange(PeerCommand::Status).await.unwrap(),
+            PeerReply::Status { .. }
+        ));
+    }
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        3,
+        "a v1 server handles exactly one exchange per connection"
+    );
+    drop(session);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    a.close().await;
+    b.close().await;
+}
+
 fn store(
     n: u8,
 ) -> (

@@ -37,6 +37,8 @@ use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 /// Reclaim edit tokens and request receipts older than this.
 pub const TOKEN_RETENTION_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
 pub const TOKEN_GC_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often a gated sweep re-checks a custom gate that has no notification.
+const SYNC_BLOCK_POLL: Duration = Duration::from_millis(50);
 #[derive(Clone, Debug, Serialize)]
 pub struct ReadyInfo {
     /// Bound local App API Unix socket path.
@@ -506,6 +508,50 @@ impl NodeRuntime {
         }
         self.sync_peers(SyncTrigger::Periodic).await
     }
+
+    /// Waits until the host gate blocks sync. A policy change is observed
+    /// immediately through the gate's notification; a custom gate is polled
+    /// at a short interval.
+    async fn wait_until_sync_blocked(&self) -> BlockReason {
+        loop {
+            if let Err(reason) = self.gate.permit() {
+                return reason;
+            }
+            tokio::select! {
+                _ = self.policy.changed() => {}
+                _ = tokio::time::sleep(SYNC_BLOCK_POLL) => {}
+            }
+        }
+    }
+
+    /// Reflects a manual round outcome in the shared status immediately. The
+    /// scheduler refreshes the in-memory schedule when it is running.
+    fn apply_manual_state(&self, node: NodeId, outcome: scheduler::ManualOutcome) {
+        let node_hex = hex(&node.0);
+        let mut state = self.state.lock().expect("scheduler state");
+        match outcome {
+            scheduler::ManualOutcome::Success => {
+                state.last_success_at = Some(SystemHost.now_micros());
+                if state.last_error_peer.as_deref().is_none()
+                    || state.last_error_peer.as_deref() == Some(node_hex.as_str())
+                {
+                    state.last_error = None;
+                    state.last_error_peer = None;
+                }
+                state.retrying.remove(&node_hex);
+            }
+            scheduler::ManualOutcome::Failure(code) => {
+                let failures = state.retrying.entry(node_hex.clone()).or_insert(0);
+                *failures = failures.saturating_add(1);
+                if !scheduler::is_reachability(code) {
+                    state.last_error = Some(format!("{node_hex}: {code}"));
+                    state.last_error_peer = Some(node_hex);
+                }
+            }
+            scheduler::ManualOutcome::Cleared => {}
+        }
+    }
+
     async fn sync_peers(&self, trigger: SyncTrigger) -> Result<SyncReportSummary> {
         if self.is_stopped() {
             return Err(Error::Stopped);
@@ -586,11 +632,36 @@ impl NodeRuntime {
                     (index, node, result)
                 });
             }
-            let Some(joined) = tasks.join_next().await else {
+            let joined = if manual || tasks.is_empty() {
+                tasks.join_next().await
+            } else {
+                tokio::select! {
+                    joined = tasks.join_next() => joined,
+                    reason = self.wait_until_sync_blocked() => {
+                        // The host blocked sync while rounds were in flight.
+                        // Abort them; the durable cursors resume later (SR-2).
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        return Err(Error::SyncBlocked(reason.code));
+                    }
+                }
+            };
+            let Some(joined) = joined else {
                 break;
             };
             let (index, node, result) =
                 joined.map_err(|error| Error::Start(format!("sync task failed: {error}")))?;
+            if manual {
+                let outcome = match &result {
+                    Ok(_) => scheduler::ManualOutcome::Success,
+                    Err(harmion_net_native::Error::Node(
+                        harmion_node::Error::PeerRetired | harmion_node::Error::MembershipConflict,
+                    )) => scheduler::ManualOutcome::Cleared,
+                    Err(error) => scheduler::ManualOutcome::Failure(scheduler::failure_code(error)),
+                };
+                self.control.record_manual(node, outcome);
+                self.apply_manual_state(node, outcome);
+            }
             let outcome = match result {
                 Ok(report) => {
                     uploaded = uploaded.saturating_add(report.uploaded);

@@ -1,6 +1,6 @@
 use super::{
     failures::{failure_code, is_reachability, retry_delay, retrying_of},
-    policy::{SyncControl, SyncGate, SyncTrigger},
+    policy::{ManualOutcome, SyncControl, SyncGate, SyncTrigger},
     schedule::{AUTO_SYNC_DEADLINE, SyncSchedule, restore_due_micros},
     state::SchedulerState,
 };
@@ -91,6 +91,44 @@ impl Scheduler {
             if *stop.borrow() {
                 rounds.abort_all();
                 return;
+            }
+            // A manual round runs outside the scheduler. Apply its per-peer
+            // outcome here so an old backoff does not keep a repaired peer
+            // excluded, and status reflects the latest manual attempt.
+            let manual = control.take_manual();
+            if !manual.is_empty() {
+                let now = Instant::now();
+                let now_micros = SystemHost.now_micros();
+                let mut state = state.lock().expect("scheduler state");
+                for (node, outcome) in manual {
+                    let node_hex = harmion_protocol::hex(&node.0);
+                    match outcome {
+                        ManualOutcome::Success => {
+                            schedule.manual_complete(node, None, now, base);
+                            state.last_success_at = Some(now_micros);
+                            // Only the peer that failed clears its own error; a
+                            // healthy peer succeeding does not hide a real problem.
+                            if state.last_error_peer.as_deref().is_none()
+                                || state.last_error_peer.as_deref() == Some(node_hex.as_str())
+                            {
+                                state.last_error = None;
+                                state.last_error_peer = None;
+                            }
+                        }
+                        ManualOutcome::Cleared => {
+                            schedule.manual_complete(node, None, now, base);
+                        }
+                        ManualOutcome::Failure(code) => {
+                            schedule.manual_complete(node, Some(code), now, base);
+                            if !is_reachability(code) {
+                                state.last_error = Some(format!("{node_hex}: {code}"));
+                                state.last_error_peer = Some(node_hex);
+                            }
+                        }
+                    }
+                }
+                state.retrying = retrying_of(&schedule);
+                state.unreachable = schedule.unreachable();
             }
             // Host policy is checked before every round and on every wake.
             match gate.permit() {

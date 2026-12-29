@@ -17,7 +17,25 @@ pub mod sync;
 pub mod tls;
 
 use harmion_node::{application::Host, storage::Store};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+/// Bounds for a reused peer connection. A synchronization round can keep one
+/// connection alive across many exchanges for up to a minute, so a single
+/// fixed connection lifetime must not cut an active round short. These limits
+/// separate the per-exchange deadline from the idle gap between exchanges and
+/// from an absolute anti-abuse cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionLimits {
+    /// Deadline for one request/response exchange.
+    pub exchange: Duration,
+    /// Maximum silence between two exchanges on the same connection.
+    pub idle: Duration,
+    /// Absolute lifetime cap, well above a full synchronization round budget.
+    pub lifetime: Duration,
+}
 type RoundLocks =
     std::collections::BTreeMap<harmion_domain::NodeId, std::sync::Weak<tokio::sync::Mutex<()>>>;
 

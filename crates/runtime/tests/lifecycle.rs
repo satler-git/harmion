@@ -219,6 +219,184 @@ async fn join_approve_and_sync_both_directions_through_the_app_api() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gated_sync_aborts_inflight_rounds_when_policy_becomes_blocked() {
+    let base = Base::new();
+    let a_root = base.node("a");
+    let a = initialize(&a_root, &InitializeOptions::default()).unwrap();
+    let join = InitializeOptions {
+        cluster_id: Some(a.config.cluster_id.clone()),
+        sync_seconds: 0,
+        ..InitializeOptions::default()
+    };
+    let mut peer_roots = Vec::new();
+    for index in 0..4 {
+        let root = base.node(&format!("peer{index}"));
+        initialize(&root, &join).unwrap();
+        peer_roots.push(root);
+    }
+    // A has no scheduler wave of its own; the only rounds are sync_gated's.
+    let mut a_options = options(&a_root);
+    a_options.overrides.sync_seconds = Some(0);
+    let a_runtime = Arc::new(NodeRuntime::start(&a_root, a_options).await.unwrap());
+    let a_admin = admin(&a_root);
+    let a_registration = std::fs::read(a_root.join("peer.json")).unwrap();
+
+    // Every approved peer points at a listener that accepts TCP and holds the
+    // connection without completing TLS, keeping four rounds in flight.
+    let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall.local_addr().unwrap();
+    let stall_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stall.accept().await {
+            held.push(stream);
+        }
+    });
+    for root in &peer_roots {
+        let peer_runtime = NodeRuntime::start(root, options(root)).await.unwrap();
+        let joined = admin(root).call("join", &a_registration).await.unwrap();
+        let mut registration = joined;
+        registration["binding"]["endpoint"] = serde_json::Value::String(stall_addr.to_string());
+        let approved = a_admin
+            .call("approve", &serde_json::to_vec(&registration).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(approved["approved"], true);
+        peer_runtime.shutdown().await.unwrap();
+    }
+
+    let runtime = a_runtime.clone();
+    let sync = tokio::spawn(async move { runtime.sync_gated().await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !sync.is_finished(),
+        "the gated sweep must still have rounds in flight"
+    );
+    a_runtime.set_sync_policy(false, Some(BlockReason::new("wifi_only")));
+    let result = tokio::time::timeout(Duration::from_secs(2), sync)
+        .await
+        .expect("a blocked policy aborts in-flight rounds promptly")
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(harmion_runtime::Error::SyncBlocked(ref code)) if code == "wifi_only"
+        ),
+        "{result:?}"
+    );
+    a_runtime.shutdown().await.unwrap();
+    stall_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_sync_success_refreshes_scheduler_backoff_and_status() {
+    let base = Base::new();
+    let a_root = base.node("a");
+    let b_root = base.node("b");
+    let a = initialize(
+        &a_root,
+        &InitializeOptions {
+            sync_seconds: 1,
+            ..InitializeOptions::default()
+        },
+    )
+    .unwrap();
+    let b = initialize(
+        &b_root,
+        &InitializeOptions {
+            cluster_id: Some(a.config.cluster_id.clone()),
+            sync_seconds: 0,
+            ..InitializeOptions::default()
+        },
+    )
+    .unwrap();
+    let mut a_options = options(&a_root);
+    a_options.overrides.sync_seconds = Some(1);
+    let a_runtime = Arc::new(NodeRuntime::start(&a_root, a_options).await.unwrap());
+    let a_admin = admin(&a_root);
+    let a_registration = std::fs::read(a_root.join("peer.json")).unwrap();
+
+    // B joins, then stops so A's automatic rounds fail with a reachability
+    // error and accumulate backoff/unreachable status.
+    let b_runtime = NodeRuntime::start(&b_root, options(&b_root)).await.unwrap();
+    let b_admin = admin(&b_root);
+    let b_directory = ProtectedDir::open(&b_root).unwrap();
+    let joined = b_admin.call("join", &a_registration).await.unwrap();
+    b_directory
+        .replace("peer.json", &serde_json::to_vec(&joined).unwrap())
+        .unwrap();
+    let b_registration = serde_json::from_slice::<serde_json::Value>(
+        &std::fs::read(b_root.join("peer.json")).unwrap(),
+    )
+    .unwrap();
+    a_admin
+        .call("approve", &serde_json::to_vec(&b_registration).unwrap())
+        .await
+        .unwrap();
+    b_runtime.shutdown().await.unwrap();
+    let b_hex = hex(&b.config.identity().unwrap().node.0);
+
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(45);
+    loop {
+        let state = a_runtime.sync_state();
+        if state.unreachable >= 1 && state.retrying.contains_key(&b_hex) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer did not reach backoff/unreachable state: {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let before = a_runtime.sync_state();
+
+    // Bring B back and repair it through the manual path.
+    let b_runtime = NodeRuntime::start(&b_root, options(&b_root)).await.unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(30), a_runtime.sync_now())
+        .await
+        .expect("manual sync converges")
+        .unwrap();
+    assert!(
+        report.peers.iter().all(|peer| peer.error.is_none()),
+        "{report:?}"
+    );
+
+    // The scheduler ingests the manual outcome: the old backoff is cleared,
+    // the peer is no longer reported as retrying/unreachable, and the next
+    // automatic attempt is placed one interval out rather than hours away.
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(3);
+    loop {
+        let state = a_runtime.sync_state();
+        if state.unreachable == 0
+            && !state.retrying.contains_key(&b_hex)
+            && state.last_success_at > before.last_success_at
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "manual success did not refresh scheduler state: {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_manual = a_runtime.sync_state();
+    let rounds_before = after_manual.rounds_completed;
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(6);
+    loop {
+        let state = a_runtime.sync_state();
+        if state.rounds_completed > rounds_before {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the next automatic round did not follow the refreshed interval: {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a_runtime.shutdown().await.unwrap();
+    b_runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manual_sync_runs_peers_concurrently_despite_an_offline_peer() {
     let base = Base::new();
     let a_root = base.node("a");

@@ -1,4 +1,4 @@
-use super::failures::is_reachability;
+use super::failures::{is_reachability, retry_delay};
 use harmion_domain::NodeId;
 use harmion_node::{Error, storage::Transaction};
 use std::{
@@ -261,6 +261,53 @@ impl SyncSchedule {
                 next,
             },
         );
+    }
+
+    /// Applies the outcome of a caller-driven manual round to the in-memory
+    /// schedule. Manual rounds do not touch `inflight`: a scheduler round for
+    /// the same peer, if any, still reports through [`Self::complete`].
+    ///
+    /// A success clears the failure streak and places the next automatic
+    /// attempt one interval out, so a peer repaired by manual sync is no
+    /// longer excluded by an old backoff. A failure advances the same backoff
+    /// the scheduler would have applied. Pending recovery and pending saves
+    /// for a peer just synchronized are dropped so it is not repeated right
+    /// away for no new data.
+    pub(super) fn manual_complete(
+        &mut self,
+        node: NodeId,
+        code: Option<&'static str>,
+        now: Instant,
+        base: Duration,
+    ) {
+        let previous = self
+            .retries
+            .get(&node)
+            .map(|retry| (retry.failures, retry.reachability_streak));
+        let failures = match code {
+            None => 0,
+            Some(_) => previous.map_or(1, |(failures, _)| failures.saturating_add(1)),
+        };
+        let reachability_streak = match code {
+            Some(code) if is_reachability(code) => {
+                previous.map_or(1, |(_, streak)| streak.saturating_add(1))
+            }
+            _ => 0,
+        };
+        let next = now + retry_delay(base, failures, code);
+        self.retries.insert(
+            node,
+            Retry {
+                failures,
+                reachability_streak,
+                next,
+            },
+        );
+        self.ready.retain(|ready| *ready != node);
+        if failures == 0 {
+            self.pending_recovery.remove(&node);
+            self.pending_saves.remove(&node);
+        }
     }
 
     /// Release every round the scheduler believes is running. The caller has

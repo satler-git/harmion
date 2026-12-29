@@ -1,6 +1,6 @@
 //! Bounded HTTPS peer transport and fixed-high bidirectional sync rounds.
 use crate::{
-    Error, SharedStore,
+    ConnectionLimits, Error, SharedStore,
     tls::{SERVER_NAME, TlsIdentity},
     transport,
 };
@@ -70,16 +70,39 @@ pub(crate) fn validate_membership_page(
 }
 
 const DEADLINE: Duration = Duration::from_secs(15);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(600);
 const CONNECTION_LIMIT: usize = 128;
 const REQUEST_LIMIT: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 type Body = Full<Bytes>;
 
+/// Default bounds for peer TLS connections: a 15-second per-exchange deadline,
+/// a 30-second idle gap between exchanges, and a 10-minute lifetime cap well
+/// above the 60-second round budget.
+pub const LIMITS: ConnectionLimits = ConnectionLimits {
+    exchange: DEADLINE,
+    idle: IDLE_TIMEOUT,
+    lifetime: CONNECTION_LIFETIME,
+};
+
 pub async fn serve<S: Store + Send + 'static>(
     listener: TcpListener,
     store: SharedStore<S>,
     identity: Arc<TlsIdentity>,
+    stop: watch::Receiver<bool>,
+) -> Result<(), Error> {
+    serve_with_limits(listener, store, identity, stop, LIMITS).await
+}
+
+/// Peer TLS server with explicit connection bounds. Production uses [`LIMITS`];
+/// tests use shorter bounds to exercise reuse, idle closure and lifetime caps.
+pub async fn serve_with_limits<S: Store + Send + 'static>(
+    listener: TcpListener,
+    store: SharedStore<S>,
+    identity: Arc<TlsIdentity>,
     mut stop: watch::Receiver<bool>,
+    limits: ConnectionLimits,
 ) -> Result<(), Error> {
     let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
     let request_slots = Arc::new(Semaphore::new(REQUEST_LIMIT));
@@ -105,7 +128,9 @@ pub async fn serve<S: Store + Send + 'static>(
         let request_slots = request_slots.clone();
         connections.spawn(async move {
             let _permit = permit;
-            let result = timeout(DEADLINE, async {
+            // The lifetime bounds the whole connection; individual exchanges
+            // and idle gaps have their own limits below.
+            let result = timeout(limits.lifetime, async {
                 let peers = store.run(|s| s.transaction(|tx| tx.peers())).await?;
                 let config = identity.peer_server_config(&peers)?;
                 let tls = timeout(
@@ -123,16 +148,28 @@ pub async fn serve<S: Store + Send + 'static>(
                     .ok_or(Error::InvalidResponse)?
                     .to_vec();
                 let service = service_fn(move |request| {
-                    respond(
-                        store.clone(),
-                        certificate.clone(),
-                        request_slots.clone(),
-                        request,
-                    )
+                    let store = store.clone();
+                    let certificate = certificate.clone();
+                    let request_slots = request_slots.clone();
+                    async move {
+                        match timeout(
+                            limits.exchange,
+                            respond(store, certificate, request_slots, request),
+                        )
+                        .await
+                        {
+                            Ok(response) => response,
+                            Err(_) => Ok(response(
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "peer exchange timed out",
+                            )),
+                        }
+                    }
                 });
                 hyper::server::conn::http1::Builder::new()
                     .timer(TokioTimer::new())
-                    .header_read_timeout(HANDSHAKE_TIMEOUT)
+                    // Also enforces the idle gap between keep-alive requests.
+                    .header_read_timeout(limits.idle)
                     .max_headers(32)
                     .max_buf_size(16 * 1024)
                     .serve_connection(TokioIo::new(tls), service)
@@ -291,10 +328,24 @@ pub struct TlsSession {
     pinned: Vec<u8>,
     config: Arc<rustls::ClientConfig>,
     connection: Option<HttpConnection>,
+    limits: ConnectionLimits,
 }
 
 impl TlsSession {
     pub fn new(identity: &TlsIdentity, local: Identity, peer: &Peer) -> Result<Self, Error> {
+        Self::with_limits(identity, local, peer, LIMITS)
+    }
+
+    /// Session with explicit bounds. The connection itself is not subject to a
+    /// fixed lifetime; `exchange` bounds each exchange and `idle`/`lifetime`
+    /// describe the server's policy for deciding when a stale connection is
+    /// detected and replaced.
+    pub fn with_limits(
+        identity: &TlsIdentity,
+        local: Identity,
+        peer: &Peer,
+        limits: ConnectionLimits,
+    ) -> Result<Self, Error> {
         let endpoint: SocketAddr = peer.endpoint.parse().map_err(transport)?;
         let pinned = peer.key.tls_certificate()?.to_vec();
         let config = Arc::new(identity.peer_client_config(peer)?);
@@ -305,6 +356,7 @@ impl TlsSession {
             pinned,
             config,
             connection: None,
+            limits,
         })
     }
 
@@ -328,74 +380,99 @@ impl TlsSession {
             .await
             .map_err(transport)?;
         let task = tokio::spawn(async move {
-            let result = timeout(DEADLINE, connection).await;
-            crate::trace_connection(
-                "outgoing peer HTTPS",
-                result.map(|result| result.map_err(transport)),
-            );
+            // The connection task lives as long as the session wants it. The
+            // per-exchange deadline is enforced by `TlsSession::run`, so a long
+            // round is not cut off at a fixed connection lifetime here.
+            let result = connection.await;
+            crate::trace_connection("outgoing peer HTTPS", Ok(result.map_err(transport)));
         });
         Ok(HttpConnection { sender, task })
     }
 
     async fn exchange_command(&mut self, command: PeerCommand) -> Result<PeerReply, Error> {
-        if self
-            .connection
-            .as_ref()
-            .is_none_or(|connection| !connection.usable())
-        {
-            self.connection = None;
-            self.connection = Some(self.connect().await?);
-        }
         let bytes = encode_peer_request(&PeerRequest {
             cluster: self.local.cluster,
             node: self.local.node,
             command,
         })?;
-        let request = Request::post("/peer/v1")
-            .header("host", SERVER_NAME)
-            .header("content-type", "application/vnd.harmion.peer-v1")
-            .body(Full::new(Bytes::from(bytes)))
-            .map_err(transport)?;
-        let sender = &mut self
-            .connection
-            .as_mut()
-            .expect("connection established")
-            .sender;
-        let response = match sender.send_request(request).await {
-            Ok(response) => response,
-            Err(error) => {
-                self.connection = None;
-                return Err(transport(error));
+        let mut retried_stale = false;
+        loop {
+            let reused = match self.connection.as_ref() {
+                Some(connection) if connection.usable() => true,
+                Some(_) => {
+                    self.connection = None;
+                    false
+                }
+                None => false,
+            };
+            if self.connection.is_none() {
+                self.connection = Some(self.connect().await?);
             }
-        };
-        if response.status() != StatusCode::OK {
-            self.connection = None;
-            return Err(Error::Transport(format!("peer HTTP {}", response.status())));
-        }
-        let body = match Limited::new(response.into_body(), MAX_PEER_BYTES)
-            .collect()
-            .await
-        {
-            Ok(body) => body.to_bytes(),
-            Err(error) => {
+            let request = Request::post("/peer/v1")
+                .header("host", SERVER_NAME)
+                .header("content-type", "application/vnd.harmion.peer-v1")
+                .body(Full::new(Bytes::from(bytes.clone())))
+                .map_err(transport)?;
+            let attempt = {
+                let sender = &mut self
+                    .connection
+                    .as_mut()
+                    .expect("connection established")
+                    .sender;
+                sender.try_send_request(request).await
+            };
+            let response = match attempt {
+                Ok(response) => response,
+                Err(error) => {
+                    // A returned message proves the request was never written
+                    // to the stale connection, so retrying it once on a fresh
+                    // connection is safe. After serialization the outcome may
+                    // be unknown and the request is never resent.
+                    let unsent = error.message().is_some();
+                    let error = error.into_error();
+                    self.connection = None;
+                    if reused && unsent && !retried_stale {
+                        retried_stale = true;
+                        continue;
+                    }
+                    return Err(transport(error));
+                }
+            };
+            if response.status() != StatusCode::OK {
                 self.connection = None;
-                return Err(transport(error));
+                return Err(Error::Transport(format!("peer HTTP {}", response.status())));
             }
-        };
-        let response = decode_peer_response(&body)?;
-        if response.cluster != self.local.cluster || response.node != self.peer.node {
-            return Err(Error::InvalidResponse);
+            let body = match Limited::new(response.into_body(), MAX_PEER_BYTES)
+                .collect()
+                .await
+            {
+                Ok(body) => body.to_bytes(),
+                Err(error) => {
+                    self.connection = None;
+                    return Err(transport(error));
+                }
+            };
+            let response = decode_peer_response(&body)?;
+            if response.cluster != self.local.cluster || response.node != self.peer.node {
+                return Err(Error::InvalidResponse);
+            }
+            if let PeerReply::Rejected { update_id, reason } = response.reply {
+                return Err(Error::RemoteRejected { update_id, reason });
+            }
+            return Ok(response.reply);
         }
-        if let PeerReply::Rejected { update_id, reason } = response.reply {
-            return Err(Error::RemoteRejected { update_id, reason });
-        }
-        Ok(response.reply)
     }
 
     async fn run(&mut self, command: PeerCommand) -> Result<PeerReply, Error> {
-        timeout(DEADLINE, self.exchange_command(command))
-            .await
-            .map_err(|_| Error::Timeout)?
+        match timeout(self.limits.exchange, self.exchange_command(command)).await {
+            Ok(result) => result,
+            Err(_) => {
+                // A timed-out exchange leaves the connection in an unknown
+                // state; discard it instead of reusing it for the next one.
+                self.connection = None;
+                Err(Error::Timeout)
+            }
+        }
     }
 }
 

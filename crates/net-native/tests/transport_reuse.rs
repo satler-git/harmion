@@ -4,7 +4,7 @@
 //! many connections a round opens and closes without terminating TLS itself.
 use harmion_domain::{ClusterId, NodeId};
 use harmion_net_native::{
-    Error, NativeTransport, SharedStore, SystemHost,
+    ConnectionLimits, Error, NativeTransport, SharedStore, SystemHost,
     peer::{self, HttpsTransport},
     peer_v2,
     sync::{self, PeerSession, PeerTransport},
@@ -33,7 +33,7 @@ use std::{
     io::ErrorKind,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -194,6 +194,10 @@ struct SignedPeer {
 
 impl SignedPeer {
     async fn start(server_node: u8, client_node: u8) -> Self {
+        Self::start_with_limits(server_node, client_node, peer_v2::LIMITS).await
+    }
+
+    async fn start_with_limits(server_node: u8, client_node: u8, limits: ConnectionLimits) -> Self {
         let (ca, ca_der) = certificate_authority();
         let tls = leaf(&ca);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -225,7 +229,7 @@ impl SignedPeer {
         .unwrap();
         let store = SharedStore::new(db);
         let (stop, receiver) = watch::channel(false);
-        let task = tokio::spawn(peer_v2::serve(
+        let task = tokio::spawn(peer_v2::serve_with_limits(
             listener,
             Arc::new(tls),
             store.clone(),
@@ -234,6 +238,7 @@ impl SignedPeer {
                 origin: origin.clone(),
             },
             receiver,
+            limits,
         ));
         let peer = Peer {
             node: node(server_node),
@@ -401,6 +406,7 @@ async fn signed_https_reconnects_when_idle_keep_alive_was_closed() {
 enum FaultMode {
     Capacity { retry_after_ms: u32 },
     DropExchange,
+    ReplayCapacity,
 }
 
 struct FaultServer {
@@ -424,11 +430,13 @@ impl FaultServer {
         let signer = Arc::new(signer(2));
         let challenge_requests = Arc::new(AtomicUsize::new(0));
         let exchange_requests = Arc::new(AtomicUsize::new(0));
+        let replay = Arc::new(Mutex::new(None));
         let acceptor = TlsAcceptor::from(Arc::new(tls.app_server_config().unwrap()));
         let (stop, mut stop_rx) = watch::channel(false);
         let origin_task = origin.clone();
         let challenges_task = challenge_requests.clone();
         let exchanges_task = exchange_requests.clone();
+        let replay_task = replay.clone();
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -442,6 +450,7 @@ impl FaultServer {
                         let signer = signer.clone();
                         let challenges = challenges_task.clone();
                         let exchanges = exchanges_task.clone();
+                        let replay = replay_task.clone();
                         tokio::spawn(async move {
                             let Ok(tls) = acceptor.accept(tcp).await else { return };
                             let service = service_fn(move |request: Request<Incoming>| {
@@ -449,9 +458,16 @@ impl FaultServer {
                                 let signer = signer.clone();
                                 let challenges = challenges.clone();
                                 let exchanges = exchanges.clone();
+                                let replay = replay.clone();
                                 async move {
                                     fault_respond(
-                                        request, &origin, &signer, mode, &challenges, &exchanges,
+                                        request,
+                                        &origin,
+                                        &signer,
+                                        mode,
+                                        &challenges,
+                                        &exchanges,
+                                        &replay,
                                     )
                                     .await
                                 }
@@ -497,6 +513,7 @@ async fn fault_respond(
     mode: FaultMode,
     challenges: &AtomicUsize,
     exchanges: &AtomicUsize,
+    replay: &Mutex<Option<Vec<u8>>>,
 ) -> Result<Response<Full<bytes::Bytes>>, std::io::Error> {
     let path = request.uri().path().to_owned();
     let body = Limited::new(request.into_body(), MAX_FRAME_BYTES)
@@ -544,6 +561,28 @@ async fn fault_respond(
                         .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "encode"))?;
                     Ok(frame_response(429, bytes))
                 }
+                FaultMode::ReplayCapacity => {
+                    let mut cached = replay.lock().unwrap();
+                    if let Some(bytes) = cached.as_ref() {
+                        return Ok(frame_response(429, bytes.clone()));
+                    }
+                    let response = signer
+                        .sign_challenge_error(
+                            common,
+                            request_hash,
+                            *client_nonce,
+                            TransportError {
+                                code: ErrorCode::Capacity,
+                                retry_after_ms: 77,
+                            },
+                        )
+                        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "sign"))?;
+                    let bytes = response
+                        .encode()
+                        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "encode"))?;
+                    *cached = Some(bytes.clone());
+                    Ok(frame_response(429, bytes))
+                }
                 FaultMode::DropExchange => {
                     let response = signer
                         .sign_challenge(
@@ -577,6 +616,7 @@ async fn fault_respond(
                     ))
                 }
                 FaultMode::Capacity { .. } => Ok(frame_response(400, Vec::new())),
+                FaultMode::ReplayCapacity => Ok(frame_response(400, Vec::new())),
             }
         }
         _ => Ok(frame_response(400, Vec::new())),
@@ -660,6 +700,10 @@ struct TlsPeer {
 
 impl TlsPeer {
     async fn start(n: u8) -> Self {
+        Self::start_with_limits(n, peer::LIMITS).await
+    }
+
+    async fn start_with_limits(n: u8, limits: ConnectionLimits) -> Self {
         let identity = Identity {
             cluster: CLUSTER,
             node: node(n),
@@ -674,7 +718,13 @@ impl TlsPeer {
         let proxy = CountingProxy::start(target).await;
         let endpoint = proxy.addr.to_string();
         let (stop, receiver) = watch::channel(false);
-        let task = tokio::spawn(peer::serve(listener, store.clone(), tls.clone(), receiver));
+        let task = tokio::spawn(peer::serve_with_limits(
+            listener,
+            store.clone(),
+            tls.clone(),
+            receiver,
+            limits,
+        ));
         let binding = Peer {
             node: identity.node,
             key: PeerKey::TlsCertificate(tls.certificate().to_vec()),
@@ -756,4 +806,260 @@ async fn direct_tls_round_reuses_one_connection_and_closes_it_at_round_end() {
     server.proxy.wait_idle().await;
     server.finish().await;
     client.finish().await;
+}
+
+#[tokio::test]
+async fn tls_reused_connection_outlives_one_exchange_deadline_and_closes_when_idle() {
+    // The server's exchange limit stands in for the old fixed connection
+    // lifetime. A reused connection must survive many exchanges that together
+    // last longer than that limit, and must still close after an idle gap.
+    let server = TlsPeer::start_with_limits(
+        1,
+        ConnectionLimits {
+            exchange: Duration::from_millis(1500),
+            idle: Duration::from_millis(3000),
+            lifetime: Duration::from_secs(20),
+        },
+    )
+    .await;
+    let client = TlsPeer::start(2).await;
+    server.approve(&client).await;
+    client.approve(&server).await;
+    let mut session = peer::TlsSession::with_limits(
+        &client.tls,
+        client.identity,
+        &server.binding,
+        ConnectionLimits {
+            exchange: Duration::from_secs(2),
+            idle: Duration::from_secs(5),
+            lifetime: Duration::from_secs(60),
+        },
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        assert!(matches!(
+            session.exchange(PeerCommand::Status).await.unwrap(),
+            PeerReply::Status { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    assert!(
+        started.elapsed() > Duration::from_millis(1500),
+        "the test must span more than one exchange deadline"
+    );
+    assert_eq!(
+        server.proxy.accepted(),
+        1,
+        "active exchanges keep the same connection despite the per-exchange deadline"
+    );
+
+    // An idle gap beyond the server's idle limit closes the connection, and
+    // the next exchange transparently reconnects.
+    server.proxy.wait_idle().await;
+    assert!(matches!(
+        session.exchange(PeerCommand::Status).await.unwrap(),
+        PeerReply::Status { .. }
+    ));
+    assert_eq!(server.proxy.accepted(), 2);
+    drop(session);
+    server.proxy.wait_idle().await;
+    server.finish().await;
+    client.finish().await;
+}
+
+#[tokio::test]
+async fn signed_https_reused_connection_outlives_one_exchange_deadline_and_closes_when_idle() {
+    let server = SignedPeer::start_with_limits(
+        2,
+        3,
+        ConnectionLimits {
+            exchange: Duration::from_millis(1500),
+            idle: Duration::from_millis(3000),
+            lifetime: Duration::from_secs(20),
+        },
+    )
+    .await;
+    let local = Identity {
+        cluster: CLUSTER,
+        node: node(3),
+        epoch: LogEpoch([3; 32]),
+    };
+    let mut db = SqliteStore::open(":memory:", local).unwrap();
+    provisioning::provision(
+        &mut db,
+        &signer(3),
+        &Manifest {
+            own: member(3, "https://node3.example".to_owned()),
+            root: server.root.clone(),
+            evidence: &server.evidence,
+            contacts: &[],
+        },
+    )
+    .unwrap();
+    let transport = transport(3, vec![server.ca_der.clone()]);
+    let mut session = transport.session(local, server.peer.clone()).unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        assert!(matches!(
+            session
+                .exchange(PeerCommand::MembershipStatus)
+                .await
+                .unwrap(),
+            PeerReply::Status { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    assert!(
+        started.elapsed() > Duration::from_millis(1500),
+        "the test must span more than one exchange deadline"
+    );
+    assert_eq!(
+        server.proxy.accepted(),
+        1,
+        "active signed-HTTPS exchanges keep the same connection"
+    );
+    server.proxy.wait_idle().await;
+    assert!(matches!(
+        session.exchange(PeerCommand::Status).await.unwrap(),
+        PeerReply::Status { .. }
+    ));
+    assert_eq!(server.proxy.accepted(), 2);
+    drop(session);
+    server.proxy.wait_idle().await;
+    server.finish().await;
+}
+
+struct TlsStallServer {
+    proxy: CountingProxy,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl TlsStallServer {
+    async fn start(identity: &TlsIdentity, trusted: &[Peer]) -> Self {
+        let config = identity.peer_server_config(trusted).unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let proxy = CountingProxy::start(target).await;
+        let (stop, mut stop_rx) = watch::channel(false);
+        let client_stop = stop.subscribe();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() { break; }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((tcp, _)) = accepted else { break };
+                        let acceptor = acceptor.clone();
+                        let mut stop = client_stop.clone();
+                        tokio::spawn(async move {
+                            let Ok(tls) = acceptor.accept(tcp).await else { return };
+                            // Complete the TLS handshake, then never answer the
+                            // request so the client's exchange deadline fires.
+                            tokio::select! {
+                                _ = stop.changed() => {}
+                                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                            }
+                            drop(tls);
+                        });
+                    }
+                }
+            }
+        });
+        Self { proxy, stop, task }
+    }
+
+    async fn finish(self) {
+        let _ = self.stop.send(true);
+        let _ = timeout(Duration::from_secs(5), self.task).await;
+    }
+}
+
+#[tokio::test]
+async fn tls_stalled_exchange_times_out_and_discards_the_connection() {
+    let client = TlsPeer::start(2).await;
+    let server_tls = TlsIdentity::generate().unwrap();
+    let stall = TlsStallServer::start(&server_tls, std::slice::from_ref(&client.binding)).await;
+    let stall_peer = Peer {
+        node: node(1),
+        key: PeerKey::TlsCertificate(server_tls.certificate().to_vec()),
+        endpoint: stall.proxy.addr.to_string(),
+        retired: false,
+    };
+    let mut session = peer::TlsSession::with_limits(
+        &client.tls,
+        client.identity,
+        &stall_peer,
+        ConnectionLimits {
+            exchange: Duration::from_millis(200),
+            idle: Duration::from_secs(5),
+            lifetime: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let error = timeout(
+        Duration::from_secs(2),
+        session.exchange(PeerCommand::Status),
+    )
+    .await
+    .expect("stalled exchange is bounded")
+    .unwrap_err();
+    assert!(matches!(error, Error::Timeout), "{error:?}");
+    assert_eq!(stall.proxy.accepted(), 1);
+    // The timed-out connection is discarded (L-10) rather than reused.
+    let error = timeout(
+        Duration::from_secs(2),
+        session.exchange(PeerCommand::Status),
+    )
+    .await
+    .expect("second stalled exchange is bounded")
+    .unwrap_err();
+    assert!(matches!(error, Error::Timeout), "{error:?}");
+    assert_eq!(stall.proxy.accepted(), 2);
+    drop(session);
+    stall.finish().await;
+    client.finish().await;
+}
+
+#[tokio::test]
+async fn signed_https_rejects_a_replayed_capacity_frame_from_another_attempt() {
+    let fault = FaultServer::start(FaultMode::ReplayCapacity).await;
+    let local = Identity {
+        cluster: CLUSTER,
+        node: node(3),
+        epoch: LogEpoch([3; 32]),
+    };
+    let transport = transport(3, vec![fault.ca_der.clone()]);
+    let peer = Peer {
+        node: node(2),
+        key: PeerKey::SignedHttps(signer(2).public_key()),
+        endpoint: fault.origin.clone(),
+        retired: false,
+    };
+    let first = timeout(
+        Duration::from_secs(5),
+        transport.exchange(local, &peer, PeerCommand::Status),
+    )
+    .await
+    .expect("first capacity answer is prompt")
+    .unwrap_err();
+    assert!(
+        matches!(first, Error::Capacity { retry_after_ms: 77 }),
+        "{first:?}"
+    );
+    // The second attempt sends a fresh nonce; the server replays the signed
+    // Capacity frame from the first attempt, which must not be accepted.
+    let second = timeout(
+        Duration::from_secs(5),
+        transport.exchange(local, &peer, PeerCommand::Status),
+    )
+    .await
+    .expect("replayed capacity frame is rejected promptly")
+    .unwrap_err();
+    assert!(matches!(second, Error::InvalidResponse), "{second:?}");
+    assert_eq!(fault.challenge_requests.load(Ordering::SeqCst), 2);
+    fault.finish().await;
 }
