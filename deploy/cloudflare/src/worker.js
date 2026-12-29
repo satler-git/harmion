@@ -388,7 +388,7 @@ export class Node {
       // The node transaction must be physically durable before the signed
       // ACK leaves the isolate. A read-only dispatch and throttled metadata
       // write committed nothing after the challenge gate above.
-      if (dispatched.wrote || inboundWrote) {
+      if (dispatched.wrote !== false || inboundWrote) {
         await this.storage.sync();
       }
       return new Response(dispatched.body, {
@@ -504,18 +504,26 @@ export class Node {
       }
       return this.hostStatus();
     }
-    const result = await this.callRust(
-      rust.admin_handle,
-      this.env.CLUSTER,
-      this.env.NODE_ID,
-      this.env.EPOCH,
-      this.env.SEED,
-      this.env.ORIGIN,
-      Date.now() * 1000,
-      operation,
-      this.env.ADMIN_TOKEN,
-      provided,
-    );
+    let result;
+    try {
+      result = await this.callRust(
+        rust.admin_handle,
+        this.env.CLUSTER,
+        this.env.NODE_ID,
+        this.env.EPOCH,
+        this.env.SEED,
+        this.env.ORIGIN,
+        Date.now() * 1000,
+        operation,
+        this.env.ADMIN_TOKEN,
+        provided,
+      );
+    } finally {
+      // Admin writes (transport reset, stats backfill) must be durable before
+      // the response leaves the isolate, even when the handler throws after a
+      // partial commit.
+      await this.storage.sync();
+    }
     return new Response(result.body, {
       status: result.status,
       headers: { "content-type": JSON_TYPE, "cache-control": "no-store" },
@@ -526,24 +534,29 @@ export class Node {
     if (!this.authorized(request)) {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
-    const peer = new TextDecoder().decode(body).trim();
-    const result = await this.callRust(
-      rust.outbound_sync,
-      this.env.CLUSTER,
-      this.env.NODE_ID,
-      this.env.EPOCH,
-      this.env.SEED,
-      peer,
-      false,
-    );
-    if (result.pending) {
-      const schedule = (await this.storage.get("sync/schedule")) ?? {};
-      schedule[peer] = { ...schedule[peer], pending: true, next: Date.now() + 4000 };
-      await this.storage.put("sync/schedule", schedule);
-      await this.wakeAt(schedule[peer].next);
+    try {
+      const peer = new TextDecoder().decode(body).trim();
+      const result = await this.callRust(
+        rust.outbound_sync,
+        this.env.CLUSTER,
+        this.env.NODE_ID,
+        this.env.EPOCH,
+        this.env.SEED,
+        peer,
+        false,
+      );
+      if (result.pending) {
+        const schedule = (await this.storage.get("sync/schedule")) ?? {};
+        schedule[peer] = { ...schedule[peer], pending: true, next: Date.now() + 4000 };
+        await this.storage.put("sync/schedule", schedule);
+        await this.wakeAt(schedule[peer].next);
+      }
+      return Response.json(result);
+    } finally {
+      // The outbound sync commits cursor/transport writes before it returns.
+      // Always flush them, including when a throw follows a partial commit.
+      await this.storage.sync();
     }
-    await this.storage.sync();
-    return Response.json(result);
   }
 
   async wakeAt(time) {
@@ -573,59 +586,63 @@ export class Node {
   }
 
   async scheduledSync(pendingOnly = false) {
-    const now = Date.now();
-    const storedSchedule = await this.storage.get("sync/schedule");
-    const schedule =
-      storedSchedule && typeof storedSchedule === "object" && !Array.isArray(storedSchedule)
-        ? storedSchedule
-        : {};
-    const peers = await this.callRust(
-      rust.outbound_peers,
-      this.env.CLUSTER,
-      this.env.NODE_ID,
-      this.env.EPOCH,
-    );
-    const due = [];
-    for (const peer of peers) {
-      const entry = schedule[peer] ?? { failures: 0, next: 0 };
-      if (pendingOnly && !entry.pending) continue;
-      if (entry.next <= now) due.push(peer);
-      else if (entry.pending) await this.wakeAt(entry.next);
-    }
-    if (due.length === 0) return { results: [] };
-    due.sort((a, b) => (schedule[a]?.last_at ?? 0) - (schedule[b]?.last_at ?? 0));
-    const results = await this.callRust(
-      rust.outbound_sync_list,
-      this.env.CLUSTER,
-      this.env.NODE_ID,
-      this.env.EPOCH,
-      this.env.SEED,
-      false,
-      due.join(","),
-    );
-    for (const result of results) {
-      const entry = schedule[result.peer] ?? { failures: 0, next: 0 };
-      entry.last_at = now;
-      if (result.pending) {
-        entry.pending = true;
-        entry.next = Date.now() + 4000;
-      } else if (result.ok) {
-        entry.pending = false;
-        entry.last_ok = true;
-        entry.failures = 0;
-        entry.next = now + Number(this.env.SYNC_INTERVAL_MS ?? "300000");
-      } else {
-        entry.last_ok = false;
-        entry.failures = (entry.failures ?? 0) + 1;
-        entry.next = now + Math.min(1800000, 1000 * 2 ** Math.min(entry.failures, 10));
+    try {
+      const now = Date.now();
+      const storedSchedule = await this.storage.get("sync/schedule");
+      const schedule =
+        storedSchedule && typeof storedSchedule === "object" && !Array.isArray(storedSchedule)
+          ? storedSchedule
+          : {};
+      const peers = await this.callRust(
+        rust.outbound_peers,
+        this.env.CLUSTER,
+        this.env.NODE_ID,
+        this.env.EPOCH,
+      );
+      const due = [];
+      for (const peer of peers) {
+        const entry = schedule[peer] ?? { failures: 0, next: 0 };
+        if (pendingOnly && !entry.pending) continue;
+        if (entry.next <= now) due.push(peer);
+        else if (entry.pending) await this.wakeAt(entry.next);
       }
-      schedule[result.peer] = entry;
-      if (entry.pending) await this.wakeAt(entry.next);
+      if (due.length === 0) return { results: [] };
+      due.sort((a, b) => (schedule[a]?.last_at ?? 0) - (schedule[b]?.last_at ?? 0));
+      const results = await this.callRust(
+        rust.outbound_sync_list,
+        this.env.CLUSTER,
+        this.env.NODE_ID,
+        this.env.EPOCH,
+        this.env.SEED,
+        false,
+        due.join(","),
+      );
+      for (const result of results) {
+        const entry = schedule[result.peer] ?? { failures: 0, next: 0 };
+        entry.last_at = now;
+        if (result.pending) {
+          entry.pending = true;
+          entry.next = Date.now() + 4000;
+        } else if (result.ok) {
+          entry.pending = false;
+          entry.last_ok = true;
+          entry.failures = 0;
+          entry.next = now + Number(this.env.SYNC_INTERVAL_MS ?? "300000");
+        } else {
+          entry.last_ok = false;
+          entry.failures = (entry.failures ?? 0) + 1;
+          entry.next = now + Math.min(1800000, 1000 * 2 ** Math.min(entry.failures, 10));
+        }
+        schedule[result.peer] = entry;
+        if (entry.pending) await this.wakeAt(entry.next);
+      }
+      if (results.length < due.length) await this.wakeAt(Date.now() + 4000);
+      await this.storage.put("sync/schedule", schedule);
+      return { results };
+    } finally {
+      // Partial commits from the outbound round must still be flushed.
+      await this.storage.sync();
     }
-    if (results.length < due.length) await this.wakeAt(Date.now() + 4000);
-    await this.storage.put("sync/schedule", schedule);
-    await this.storage.sync();
-    return { results };
   }
 
   async provision(request, body) {

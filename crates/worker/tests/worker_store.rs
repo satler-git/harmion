@@ -8,7 +8,7 @@ use harmion_domain::{
 };
 use harmion_node::{
     Error,
-    https_peer::Config,
+    https_peer::{ChallengeStore, Config},
     identity::Provenance,
     membership_state::{self, MembershipSigner},
     storage::{Identity, OriginalStream, Store},
@@ -76,6 +76,8 @@ struct RusqliteHost {
     /// Counts SQL reads and writes so a page transaction's cost is observable.
     reads: std::rc::Rc<std::cell::Cell<usize>>,
     writes: std::rc::Rc<std::cell::Cell<usize>>,
+    /// Counts membership log reads so entry ordering is observable.
+    membership_reads: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl RusqliteHost {
@@ -90,6 +92,7 @@ impl RusqliteHost {
             ddl: std::rc::Rc::new(std::cell::Cell::new(0)),
             reads: std::rc::Rc::new(std::cell::Cell::new(0)),
             writes: std::rc::Rc::new(std::cell::Cell::new(0)),
+            membership_reads: std::rc::Rc::new(std::cell::Cell::new(0)),
         }
     }
 
@@ -104,6 +107,10 @@ impl RusqliteHost {
     fn write_counter(&self) -> std::rc::Rc<std::cell::Cell<usize>> {
         self.writes.clone()
     }
+
+    fn membership_read_counter(&self) -> std::rc::Rc<std::cell::Cell<usize>> {
+        self.membership_reads.clone()
+    }
 }
 
 struct RusqliteTransaction<'a> {
@@ -111,6 +118,7 @@ struct RusqliteTransaction<'a> {
     ddl: std::rc::Rc<std::cell::Cell<usize>>,
     reads: std::rc::Rc<std::cell::Cell<usize>>,
     writes: std::rc::Rc<std::cell::Cell<usize>>,
+    membership_reads: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 fn to_sqlite(value: &SqlValue) -> SqliteValue {
@@ -147,6 +155,9 @@ impl SqlTransaction for RusqliteTransaction<'_> {
     ) -> Result<Vec<Vec<SqlValue>>, harmion_worker::HostError> {
         let params: Vec<SqliteValue> = params.iter().map(to_sqlite).collect();
         self.reads.set(self.reads.get() + 1);
+        if sql.contains("FROM membership_log") {
+            self.membership_reads.set(self.membership_reads.get() + 1);
+        }
         let mut statement = self
             .transaction
             .prepare(sql)
@@ -196,6 +207,7 @@ impl SqlHost for RusqliteHost {
                 ddl: self.ddl.clone(),
                 reads: self.reads.clone(),
                 writes: self.writes.clone(),
+                membership_reads: self.membership_reads.clone(),
             };
             f(&mut sql)?
         };
@@ -299,6 +311,7 @@ struct Test {
     challenges: WorkerChallenges<MemoryKv>,
     server: MembershipSigner,
     client: MembershipSigner,
+    membership_reads: std::rc::Rc<std::cell::Cell<usize>>,
     /// Fresh per attempt, as the peer-v2 freshness rule requires. Spent
     /// challenge rows are reusable slots in the Worker store, so reusing a
     /// nonce for a different command is correctly rejected.
@@ -315,7 +328,9 @@ impl Test {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         let db = path.join("do.db");
-        let mut store = WorkerStore::open(RusqliteHost::open(&db), identity()).unwrap();
+        let host = RusqliteHost::open(&db);
+        let membership_reads = host.membership_read_counter();
+        let mut store = WorkerStore::open(host, identity()).unwrap();
         let server = signer(2);
         let client = signer(3);
         membership_state::initialize(&mut store, &server, member(2), true).unwrap();
@@ -337,6 +352,7 @@ impl Test {
             challenges: WorkerChallenges::new(MemoryKv::new()),
             server,
             client,
+            membership_reads,
             nonce: [4; 32],
         }
     }
@@ -1629,4 +1645,74 @@ fn replica_stats_stay_exact_across_transactions_and_reopen() {
         expected_bytes + edit_record(10, 13, "final", 10).bytes().len() as u64
     );
     let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn invalid_data_signature_is_rejected_before_membership_evaluation() {
+    let mut t = Test::new();
+    let inner = encode_peer_request(&PeerRequest {
+        cluster: CLUSTER,
+        node: node(3),
+        command: PeerCommand::Status,
+    })
+    .unwrap();
+    let commitment = Commitment::from_request(&inner).unwrap();
+    assert_eq!(commitment.class, PayloadClass::Data);
+    let path = harmion_protocol::https_peer::CHALLENGE_PATH;
+
+    // The sender is a known, pinned peer, but the frame is signed by another
+    // key. It must be rejected without evaluating the membership log.
+    let forged = signer(9)
+        .sign_challenge_request(common(3, 2), [5; 32], commitment.clone())
+        .unwrap();
+    t.membership_reads.set(0);
+    let (status, body) = t.call(path, &forged.encode().unwrap(), 1_000_000);
+    assert_eq!((status, body.len()), (403, 0));
+    assert_eq!(
+        t.membership_reads.get(),
+        0,
+        "an unauthenticated Data frame must not evaluate membership"
+    );
+    assert_eq!(
+        t.challenges
+            .challenge_transaction(|tx| tx.count_challenges(None))
+            .unwrap(),
+        0
+    );
+
+    // A properly signed Data frame still reaches membership evaluation after
+    // authentication, and an inactive member is denied with 403.
+    let retire = t
+        .server
+        .sign(Statement {
+            cluster: CLUSTER,
+            issuer: node(2),
+            signing_key: t.server.public_key(),
+            nonce: [8; 32],
+            action: Action::Retire {
+                target: node(3),
+                retained: Default::default(),
+            },
+        })
+        .unwrap();
+    t.store
+        .transaction(|tx| membership_state::apply(tx, &[retire]))
+        .unwrap();
+    let authentic = t
+        .client
+        .sign_challenge_request(common(3, 2), [6; 32], commitment)
+        .unwrap();
+    t.membership_reads.set(0);
+    let (status, body) = t.call(path, &authentic.encode().unwrap(), 1_000_000);
+    assert_eq!((status, body.len()), (403, 0));
+    assert!(
+        t.membership_reads.get() > 0,
+        "a valid signature must be followed by membership evaluation"
+    );
+    assert_eq!(
+        t.challenges
+            .challenge_transaction(|tx| tx.count_challenges(None))
+            .unwrap(),
+        0
+    );
 }

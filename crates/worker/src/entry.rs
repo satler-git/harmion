@@ -8,7 +8,6 @@
 use harmion_node::{
     Error as NodeError,
     https_peer::{self, ChallengeStore, Config, ConsumedExchange, ExchangeOutcome, request_class},
-    identity::KnownIdentity,
     membership::{self, PeerKey},
     membership_state::{self, MembershipSigner},
     storage::{Identity, Store},
@@ -166,37 +165,32 @@ pub fn begin<S: Store, C: ChallengeStore + ?Sized>(
         return Outcome::Response(Response::empty(400));
     }
     let requester = frame.common.sender;
-    // The durable pin and the current membership state are read in one
-    // transaction. The signature is still verified before either result is
-    // trusted, preserving the previous error ordering.
-    let (pin, active): (Option<KnownIdentity>, Option<ActiveMember>) =
-        match node.transaction(|tx| {
-            let pin = tx.known_peer_identity(requester)?;
-            let Some(_) = pin else {
-                return Ok((None, None));
-            };
-            let active = if is_data {
-                Some(match membership_state::active_member(tx, requester) {
-                    Ok(_) => ActiveMember::Active,
-                    Err(harmion_node::Error::Storage(_) | harmion_node::Error::CorruptLog) => {
-                        ActiveMember::Unavailable
-                    }
-                    Err(_) => ActiveMember::Denied,
-                })
-            } else {
-                None
-            };
-            Ok((pin, active))
-        }) {
-            Ok(result) => result,
-            Err(_) => return Outcome::Response(Response::empty(503)),
-        };
+    // Resolve the durable pin before trusting anything in the frame, and
+    // verify the signature before evaluating membership state so an
+    // unauthenticated Data frame cannot drive a full membership evaluation.
+    let pin = match node.transaction(|tx| tx.known_peer_identity(requester)) {
+        Ok(pin) => pin,
+        Err(_) => return Outcome::Response(Response::empty(503)),
+    };
     let Some(pin) = pin else {
         return Outcome::Response(Response::empty(403));
     };
     if https_peer::verify_frame(&frame, &pin.signing_key).is_err() {
         return Outcome::Response(Response::empty(403));
     }
+    let active = if is_data {
+        Some(
+            match node.transaction(|tx| membership_state::active_member(tx, requester)) {
+                Ok(_) => ActiveMember::Active,
+                Err(harmion_node::Error::Storage(_) | harmion_node::Error::CorruptLog) => {
+                    ActiveMember::Unavailable
+                }
+                Err(_) => ActiveMember::Denied,
+            },
+        )
+    } else {
+        None
+    };
     match active {
         None | Some(ActiveMember::Active) => {}
         Some(ActiveMember::Unavailable) => return Outcome::Response(Response::empty(503)),
