@@ -61,8 +61,7 @@ private fun AboutScreen(onBack: () -> Unit) {
     val open = { url: String ->
         runCatching {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        }
-        Unit
+        }.let { }
     }
     Scaffold(
         topBar = {
