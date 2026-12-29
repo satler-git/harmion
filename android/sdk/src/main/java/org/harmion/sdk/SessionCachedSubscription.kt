@@ -7,7 +7,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
-import org.harmion.sdk.core.HarmionNative
 import org.harmion.sdk.core.nativeReply
 import org.json.JSONObject
 
@@ -27,28 +26,59 @@ import org.json.JSONObject
 internal fun HarmionSession.observeCachedEvents(
     condition: JSONObject,
     expected: AuthorizationIdentity?,
+    preloaded: PreloadedSubscription? = null,
 ): Flow<CachedSubscriptionEvent> = flow {
     val conditionJson = condition.toString()
     var identity = expected
 
-    // Offline-first: emit the stored snapshot using the stored credentials before
-    // any node or token work. The live loop below reopens it under the checked
-    // authorization and resumes from its cursor.
-    val stored = try {
-        withContext(Dispatchers.IO) { store.load() }
-    } catch (error: CancellationException) {
-        throw error
-    } catch (_: Exception) {
-        null
-    }
-    val local = stored?.identity()
-    if (local != null && (expected == null || local == expected)) {
-        try {
-            val opened = withContext(Dispatchers.IO) { openCache(local, conditionJson) }
-            try {
-                if (opened.state == "unavailable") {
-                    emit(CachedSubscriptionEvent.Unavailable)
-                } else {
+    // The offline-first handle is kept open and reused by the live subscription
+    // when it belongs to the same principal, so startup reads the cache file once.
+    var pendingCache: NativeCache? = null
+    var pendingIdentity: AuthorizationIdentity? = null
+    var index: MutableMap<String, JSONObject>? = null
+
+    try {
+        // Offline-first: emit the stored snapshot using the stored credentials before
+        // any node or token work. The live loop below reuses this handle or opens it
+        // under the checked authorization and resumes from its cursor.
+        var local: AuthorizationIdentity? = null
+        var localLoaded = false
+        suspend fun loadLocal(): AuthorizationIdentity? {
+            if (!localLoaded) {
+                localLoaded = true
+                local =
+                    try {
+                        withContext(Dispatchers.IO) { store.load()?.identity() }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        null
+                    }
+            }
+            return local
+        }
+        var usedPreloaded = false
+        if (preloaded != null) {
+            val preloadedIdentity = preloaded.identity
+            val matchesExpected = expected == null || preloadedIdentity == expected
+            // A caller that already authorized a concrete principal proved the stored
+            // identity; only an unscoped observation has to decrypt the token store here.
+            val matchesStored = expected != null || loadLocal() == preloadedIdentity
+            if (preloaded.isOpen &&
+                matchesExpected &&
+                matchesStored
+            ) {
+                val handle = preloaded.takeHandle()
+                if (handle != 0L) {
+                    val opened =
+                        NativeCache(
+                            handle = handle,
+                            state = if (preloaded.items.isEmpty()) "empty" else "ready",
+                            items = preloaded.items,
+                            savedAtMicros = preloaded.savedAtMicros,
+                        )
+                    pendingCache = opened
+                    pendingIdentity = preloadedIdentity
                     emit(
                         CachedSubscriptionEvent.Snapshot(
                             opened.items,
@@ -56,129 +86,182 @@ internal fun HarmionSession.observeCachedEvents(
                             live = false,
                         ),
                     )
-                }
-            } finally {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { nativeReply(HarmionNative.cacheClose(0L, opened.handle)) { it } }
+                    usedPreloaded = true
                 }
             }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            emit(CachedSubscriptionEvent.Unavailable)
+            if (!usedPreloaded) preloaded.close()
         }
-    } else {
-        emit(CachedSubscriptionEvent.Unavailable)
-    }
-    while (true) {
-        var subscription: LiveCachedSubscription? = null
-        var unattachedCache = 0L
-        try {
-            val auth = serialized {
-                ensureRunning()
-                readyAuthorization(identity)
-            }
-            identity = auth.stored.identity()
-            val opened = withContext(Dispatchers.IO) {
-                openCache(auth.stored.identity(), conditionJson)
-            }
-            unattachedCache = opened.handle
-            var index = if (opened.state == "unavailable") null else opened.items.toMutableMap()
-            val live = serialized {
-                ensureRunning()
-                val current = readyAuthorization(identity)
-                identity = current.stored.identity()
-                val handle = connect(current)
+        if (!usedPreloaded) {
+            val localIdentity = loadLocal()
+            if (localIdentity != null && (expected == null || localIdentity == expected)) {
                 try {
-                    nativeReply(HarmionNative.cacheSubscribe(handle, opened.handle)) { }
-                } catch (error: Throwable) {
-                    HarmionNative.close(handle)
+                    val opened = withContext(Dispatchers.IO) { openCache(localIdentity, conditionJson) }
+                    pendingCache = opened
+                    pendingIdentity = localIdentity
+                    if (opened.state == "unavailable") {
+                        emit(CachedSubscriptionEvent.Unavailable)
+                    } else {
+                        emit(
+                            CachedSubscriptionEvent.Snapshot(
+                                opened.items,
+                                opened.savedAtMicros ?: 0L,
+                                live = false,
+                            ),
+                        )
+                    }
+                } catch (error: CancellationException) {
                     throw error
+                } catch (_: Exception) {
+                    emit(CachedSubscriptionEvent.Unavailable)
                 }
-                // Ownership of the cache handle transfers to the live subscription.
-                unattachedCache = 0L
-                LiveCachedSubscription(
-                    handle = handle,
-                    cache = opened.handle,
-                    identity = current.stored.identity(),
-                    accessToken = current.stored.accessToken,
-                )
+            } else {
+                emit(CachedSubscriptionEvent.Unavailable)
             }
-            subscription = live
-            var resets = 0
-            while (true) {
-                val event = try {
-                    withContext(Dispatchers.IO) {
-                        nativeReply(HarmionNative.cacheNext(live.handle, live.cache)) { it }
+        }
+
+        var attempted = false
+        while (true) {
+            if (attempted) clearConnectionCache()
+            attempted = true
+            var subscription: LiveCachedSubscription? = null
+            var unattachedCache = 0L
+            var reconnect = false
+            try {
+                val live = serialized {
+                    ensureRunning()
+                    val current = readyAuthorization(identity)
+                    identity = current.stored.identity()
+                    val opened = if (pendingCache != null && pendingIdentity == identity) {
+                        val taken = pendingCache!!
+                        pendingCache = null
+                        pendingIdentity = null
+                        taken
+                    } else {
+                        val stale = pendingCache
+                        pendingCache = null
+                        pendingIdentity = null
+                        if (stale != null && stale.handle != 0L) {
+                            runCatching { nativeReply(bridge.cacheClose(0L, stale.handle)) { it } }
+                        }
+                        openCache(identity, conditionJson)
                     }
-                } catch (error: HarmionException) {
-                    if (error.code != "http_401") throw error
-                    serialized<Nothing> { subscriptionExpired(live.identity, live.accessToken, error) }
+                    index = if (opened.state == "unavailable") null else opened.items.toMutableMap()
+                    unattachedCache = opened.handle
+                    val handle = connect(current)
+                    try {
+                        nativeReply(bridge.cacheSubscribe(handle, opened.handle)) { }
+                    } catch (error: Throwable) {
+                        bridge.close(handle)
+                        throw error
+                    }
+                    // Ownership of the cache handle transfers to the live subscription.
+                    unattachedCache = 0L
+                    LiveCachedSubscription(
+                        handle = handle,
+                        cache = opened.handle,
+                        identity = current.stored.identity(),
+                        accessToken = current.stored.accessToken,
+                    )
                 }
-                // Don't publish a result from a poll spanning a change of authorization.
-                serialized { checkedAuthorization(live.identity) }
-                when (val kind = event.getString("kind")) {
-                    "snapshot_chunk" -> Unit
-                    "snapshot_end" -> {
-                        resets = 0
-                        val contents = jsonContents(event.optJSONObject("contents"))
-                        index = contents.toMutableMap()
-                        emit(
-                            CachedSubscriptionEvent.Snapshot(
-                                contents,
-                                event.optLong("saved_at_micros", 0L),
-                                live = true,
-                            ),
-                        )
+                subscription = live
+                var resets = 0
+                while (true) {
+                    val event = try {
+                        withContext(Dispatchers.IO) {
+                            nativeReply(bridge.cacheNext(live.handle, live.cache)) { it }
+                        }
+                    } catch (error: HarmionException) {
+                        if (error.code != "http_401") {
+                            if (error.invalidatesConnectionCache()) clearConnectionCache()
+                            throw error
+                        }
+                        clearConnectionCache()
+                        serialized { subscriptionExpired(live.identity, live.accessToken, error) }
+                        reconnect = true
+                        null
                     }
-                    "changes" -> {
-                        val updated =
-                            index ?: throw HarmionException("invalid_response", "change before snapshot")
-                        jsonStrings(event, "removed").forEach(updated::remove)
-                        updated.putAll(jsonContents(event.optJSONObject("contents")))
-                        index = updated
-                        emit(
-                            CachedSubscriptionEvent.Snapshot(
-                                updated.toMap(),
-                                event.optLong("saved_at_micros", 0L),
-                                live = true,
-                            ),
-                        )
+                    if (event == null) break
+                    val kind = event.getString("kind")
+                    // Chunks and idle polls do not publish data. Check the authorization
+                    // only for events that can change what the app sees, using the
+                    // session's cached discovery and token store.
+                    if (kind != "snapshot_chunk" && kind != "idle") {
+                        serialized { checkedAuthorization(live.identity) }
                     }
-                    "idle" -> Unit
-                    // The native cache keeps the previous file visible while it
-                    // starts a fresh staged subscription.
-                    "reset_required" -> {
-                        if (++resets > 3) {
-                            throw HarmionException(
-                                "subscription_reset_limit",
-                                "too many subscription resets",
+                    when (kind) {
+                        "snapshot_chunk" -> Unit
+                        "snapshot_end" -> {
+                            resets = 0
+                            val contents = jsonContents(event.optJSONObject("contents"))
+                            index = contents.toMutableMap()
+                            emit(
+                                CachedSubscriptionEvent.Snapshot(
+                                    contents,
+                                    event.optLong("saved_at_micros", 0L),
+                                    live = true,
+                                ),
                             )
                         }
-                        emit(CachedSubscriptionEvent.Refetching)
+                        "changes" -> {
+                            val updated =
+                                index ?: throw HarmionException("invalid_response", "change before snapshot")
+                            jsonStrings(event, "removed").forEach(updated::remove)
+                            updated.putAll(jsonContents(event.optJSONObject("contents")))
+                            index = updated
+                            emit(
+                                CachedSubscriptionEvent.Snapshot(
+                                    updated.toMap(),
+                                    event.optLong("saved_at_micros", 0L),
+                                    live = true,
+                                ),
+                            )
+                        }
+                        "idle" -> Unit
+                        // The native cache keeps the previous file visible while it
+                        // starts a fresh staged subscription.
+                        "reset_required" -> {
+                            if (++resets > 3) {
+                                throw HarmionException(
+                                    "subscription_reset_limit",
+                                    "too many subscription resets",
+                                )
+                            }
+                            emit(CachedSubscriptionEvent.Refetching)
+                        }
+                        else -> throw HarmionException("invalid_response", "unknown event $kind")
                     }
-                    else -> throw HarmionException("invalid_response", "unknown event $kind")
+                }
+            } finally {
+                subscription?.let { live ->
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        try {
+                            runCatching { nativeReply(bridge.cacheClose(live.handle, live.cache)) { it } }
+                        } finally {
+                            bridge.close(live.handle)
+                        }
+                    }
+                }
+                if (unattachedCache != 0L) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        runCatching {
+                            nativeReply(bridge.cacheClose(0L, unattachedCache)) { it }
+                        }
+                    }
                 }
             }
-        } finally {
-            subscription?.let { live ->
-                withContext(NonCancellable + Dispatchers.IO) {
-                    try {
-                        runCatching { nativeReply(HarmionNative.cacheClose(live.handle, live.cache)) { it } }
-                    } finally {
-                        HarmionNative.close(live.handle)
-                    }
-                }
-            }
-            if (unattachedCache != 0L) {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching {
-                        nativeReply(HarmionNative.cacheClose(0L, unattachedCache)) { it }
-                    }
+            if (!reconnect) delay(RESET_DELAY_MILLIS)
+        }
+    } finally {
+        val leftover = pendingCache
+        pendingCache = null
+        pendingIdentity = null
+        if (leftover != null && leftover.handle != 0L) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching {
+                    nativeReply(bridge.cacheClose(0L, leftover.handle)) { it }
                 }
             }
         }
-        delay(RESET_DELAY_MILLIS)
     }
 }
 
@@ -193,8 +276,8 @@ private data class LiveCachedSubscription(
 private fun HarmionSession.openCache(identity: AuthorizationIdentity, condition: String): NativeCache {
     val reply =
         nativeReply(
-            HarmionNative.cacheOpen(
-                context.noBackupFilesDir.absolutePath,
+            bridge.cacheOpen(
+                cacheDirectory,
                 identity.scopeJson(),
                 condition,
             ),
@@ -214,7 +297,7 @@ private fun HarmionSession.openCache(identity: AuthorizationIdentity, condition:
         )
     } catch (error: Exception) {
         if (handle != 0L) {
-            runCatching { nativeReply(HarmionNative.cacheClose(0L, handle)) { it } }
+            runCatching { nativeReply(bridge.cacheClose(0L, handle)) { it } }
         }
         throw error
     }

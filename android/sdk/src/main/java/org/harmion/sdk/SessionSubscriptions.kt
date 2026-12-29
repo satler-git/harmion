@@ -8,7 +8,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
-import org.harmion.sdk.core.HarmionNative
 import org.harmion.sdk.core.nativeReply
 import org.json.JSONObject
 
@@ -24,8 +23,12 @@ internal fun HarmionSession.observeEvents(
 ): Flow<SubscriptionEvent> = flow {
     val conditionJson = condition.toString()
     var identity = expected
+    var attempted = false
     while (true) {
+        if (attempted) clearConnectionCache()
+        attempted = true
         var subscription: LiveSubscription? = null
+        var reconnect = false
         try {
             serialized {
                 ensureRunning()
@@ -39,14 +42,23 @@ internal fun HarmionSession.observeEvents(
                 val event = try {
                     // The long poll must not hold sessionMutex or delay saves.
                     withContext(Dispatchers.IO) {
-                        nativeReply(HarmionNative.subscriptionNext(live.handle, live.id)) { it }
+                        nativeReply(bridge.subscriptionNext(live.handle, live.id)) { it }
                     }
                 } catch (error: HarmionException) {
-                    if (error.code != "http_401") throw error
-                    serialized<Nothing> { subscriptionExpired(live.identity, live.accessToken, error) }
+                    if (error.code != "http_401") {
+                        if (error.invalidatesConnectionCache()) clearConnectionCache()
+                        throw error
+                    }
+                    clearConnectionCache()
+                    serialized { subscriptionExpired(live.identity, live.accessToken, error) }
+                    reconnect = true
+                    null
                 }
+                if (event == null) break
                 // Don't publish a result from a poll spanning a change of authorization.
-                serialized { checkedAuthorization(live.identity) }
+                if (event.getString("kind") != "snapshot_chunk") {
+                    serialized { checkedAuthorization(live.identity) }
+                }
                 when (val kind = event.getString("kind")) {
                     "snapshot_chunk" -> emit(SubscriptionEvent.SnapshotChunk)
                     "snapshot_end" ->
@@ -71,14 +83,14 @@ internal fun HarmionSession.observeEvents(
             subscription?.let { live ->
                 withContext(NonCancellable + Dispatchers.IO) {
                     try {
-                        HarmionNative.unsubscribe(live.handle, live.id)
+                        bridge.unsubscribe(live.handle, live.id)
                     } finally {
-                        HarmionNative.close(live.handle)
+                        bridge.close(live.handle)
                     }
                 }
             }
         }
-        delay(RESET_DELAY_MILLIS)
+        if (!reconnect) delay(RESET_DELAY_MILLIS)
     }
 }
 
@@ -91,19 +103,34 @@ private data class LiveSubscription(
 )
 
 private suspend fun HarmionSession.openSubscription(auth: CheckedAuthorization, condition: String): LiveSubscription {
-    currentCoroutineContext().ensureActive()
-    val ownedHandle = connect(auth)
-    try {
-        val id = nativeReply(HarmionNative.subscribe(ownedHandle, condition)) {
-            it.getLong("subscription")
+    var current = auth
+    var refreshed = false
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val ownedHandle = connect(current)
+        try {
+            val id = nativeReply(bridge.subscribe(ownedHandle, condition)) {
+                it.getLong("subscription")
+            }
+            return LiveSubscription(ownedHandle, id, current.stored.identity(), current.stored.accessToken)
+        } catch (error: Throwable) {
+            runCatching { bridge.close(ownedHandle) }
+            if (error is HarmionException && error.code == "http_401") {
+                clearConnectionCache()
+                if (refreshed) {
+                    throw HarmionException(
+                        "reauthorize",
+                        "subscription authorization expired; reconnect",
+                        error,
+                    )
+                }
+                current = subscriptionExpired(current.stored.identity(), current.stored.accessToken, error)
+                refreshed = true
+                continue
+            }
+            if (error is HarmionException && error.invalidatesConnectionCache()) clearConnectionCache()
+            throw error
         }
-        return LiveSubscription(ownedHandle, id, auth.stored.identity(), auth.stored.accessToken)
-    } catch (error: Throwable) {
-        HarmionNative.close(ownedHandle)
-        if (error is HarmionException && error.code == "http_401") {
-            subscriptionExpired(auth.stored.identity(), auth.stored.accessToken, error)
-        }
-        throw error
     }
 }
 
@@ -111,10 +138,18 @@ internal suspend fun HarmionSession.subscriptionExpired(
     identity: AuthorizationIdentity,
     failedAccess: String,
     error: HarmionException,
-): Nothing {
-    refreshAfterFailure(identity, failedAccess)
-    throw HarmionException("reauthorize", "subscription authorization expired; reconnect", error)
-}
+): CheckedAuthorization =
+    try {
+        // A successful refresh lets the caller reconnect with the new access token.
+        refreshAfterFailure(identity, failedAccess)
+    } catch (failure: HarmionException) {
+        if (failure.code == "not_authorized" || failure.code == "http_401" ||
+            failure.code.startsWith("oauth_")
+        ) {
+            throw HarmionException("reauthorize", "subscription authorization expired; reconnect", failure)
+        }
+        throw failure
+    }
 
 internal fun jsonStrings(json: JSONObject, name: String): List<String> {
     val array = json.optJSONArray(name) ?: return emptyList()

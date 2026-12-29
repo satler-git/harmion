@@ -10,7 +10,12 @@ object Harmion {
     /** Binds to the node app and returns a session bound to it. */
     suspend fun connect(context: Context): HarmionSession {
         val node = NodeClient.bind(context)
-        return HarmionSession(context.applicationContext, node, TokenStore(context.applicationContext))
+        val application = context.applicationContext
+        return HarmionSession(
+            cacheDirectory = application.noBackupFilesDir.absolutePath,
+            node = node,
+            store = TokenStore(application),
+        )
     }
 
     /**
@@ -20,6 +25,24 @@ object Harmion {
      * Reads the cache file, so call this off the main thread.
      */
     fun loadSaved(context: Context, condition: JSONObject): SavedSubscription? {
+        val preloaded = openSaved(context, condition) ?: return null
+        return try {
+            SavedSubscription(
+                identity = preloaded.identity,
+                items = preloaded.items,
+                savedAtMicros = preloaded.savedAtMicros,
+            )
+        } finally {
+            preloaded.close()
+        }
+    }
+
+    /**
+     * Opens the stored snapshot and keeps its native cache handle open for
+     * [HarmionSession.observeCached]. Call this off the main thread. Close the
+     * returned value if it is not handed to a flow; the flow takes ownership.
+     */
+    fun openSaved(context: Context, condition: JSONObject): PreloadedSubscription? {
         val application = context.applicationContext
         val stored = TokenStore(application).load() ?: return null
         val identity = stored.authorizationIdentity()
@@ -35,9 +58,14 @@ object Harmion {
                 ) { it }
             handle = reply.optLong("cache", 0L)
             if (reply.optString("state") == "unavailable") {
+                if (handle != 0L) {
+                    runCatching { nativeReply(HarmionNative.cacheClose(0L, handle)) { it } }
+                    handle = 0L
+                }
                 null
             } else {
-                SavedSubscription(
+                val saved =
+                    PreloadedSubscription(
                     identity = identity,
                     items = jsonContents(reply.optJSONObject("items")),
                     savedAtMicros =
@@ -46,7 +74,10 @@ object Harmion {
                         } else {
                             0L
                         },
+                    handle = handle,
                 )
+                handle = 0L
+                saved
             }
         } catch (_: HarmionException) {
             null

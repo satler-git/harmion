@@ -2,6 +2,7 @@ package org.harmion.sdk
 
 import android.content.Context
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,9 +28,10 @@ import org.json.JSONObject
  * refreshed without extending the owner-approved absolute expiry.
  */
 class HarmionSession internal constructor(
-    internal val context: Context,
-    internal val node: NodeClient,
-    internal val store: TokenStore,
+    internal val cacheDirectory: String,
+    internal val node: NodeControl,
+    internal val store: CredentialStore,
+    internal val bridge: SessionBridge = NativeSessionBridge,
 ) : AutoCloseable {
     // One session owns this app's authorization. Separate sessions/processes
     // sharing TokenStore are not serialized by this mutex.
@@ -38,6 +40,13 @@ class HarmionSession internal constructor(
     internal val handle = AtomicLong()
     internal var handleConnection: NodeConnection? = null
     internal var credentials: StoredCredentials? = null
+    /**
+     * Discovery for the node currently bound to this session. One session talks
+     * to one running node; the cache is cleared on any transport/auth failure,
+     * session close and every reconnect attempt so a restarted node's new port
+     * and certificate are fetched again.
+     */
+    private val connectionCache = AtomicReference<NodeConnection?>(null)
     // Foreground heartbeats refresh the node-side client lease. The lease is a
     // deadline, so a killed process expires without leaving a permanent hold.
     private val foregroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -45,14 +54,25 @@ class HarmionSession internal constructor(
     private var foregroundJob: Job? = null
     private val foregroundGeneration = AtomicLong()
 
-    fun status(): NodeStatus = node.status()
+    fun status(): NodeStatus =
+        try {
+            node.status().also { status -> if (!status.running) clearConnectionCache() }
+        } catch (error: HarmionException) {
+            if (error.invalidatesConnectionCache()) clearConnectionCache()
+            throw error
+        }
 
     /**
      * Asks the node for an early sync pass. The node still applies its own
      * scheduling policy; this is not an owner-confirmed manual sync.
      */
     suspend fun requestSync() =
-        withContext(Dispatchers.IO) { node.requestSync() }
+        try {
+            withContext(Dispatchers.IO) { node.requestSync() }
+        } catch (error: HarmionException) {
+            if (error.invalidatesConnectionCache()) clearConnectionCache()
+            throw error
+        }
 
     /**
      * Keeps the node warm while this client is visible. The node grants a
@@ -79,14 +99,22 @@ class HarmionSession internal constructor(
             foregroundJob =
                 foregroundScope.launch {
                     while (isActive) {
-                        runCatching { node.ensureRunning() }
+                        runCatching {
+                            if (!node.ensureRunning()) clearConnectionCache()
+                        }
                         delay(FOREGROUND_HEARTBEAT_MILLIS)
                     }
                 }
         }
     }
 
-    fun nodeSummary(): JSONObject = node.nodeSummary()
+    fun nodeSummary(): JSONObject =
+        try {
+            node.nodeSummary()
+        } catch (error: HarmionException) {
+            if (error.invalidatesConnectionCache()) clearConnectionCache()
+            throw error
+        }
 
     /** Advisory check for stored authorization; guarded operations check again before I/O. */
     suspend fun isAuthorized(): Boolean {
@@ -126,7 +154,7 @@ class HarmionSession internal constructor(
     }
 
     private suspend fun permissions(expected: AuthorizationIdentity? = null): JSONObject = authed(expected) { handle ->
-        nativeReply(HarmionNative.callRaw(handle, "permissions", "")) { it.getJSONObject("response") }
+        nativeReply(bridge.callRaw(handle, "permissions", "")) { it.getJSONObject("response") }
     }
 
     suspend fun authorize(request: AuthorizationRequest, appName: String): Authorization =
@@ -274,6 +302,19 @@ class HarmionSession internal constructor(
     fun observeCached(condition: JSONObject, expected: AuthorizationIdentity): Flow<CachedSubscriptionEvent> =
         observeCachedEvents(condition, expected)
 
+    /**
+     * Observes the cached subscription using a snapshot opened by
+     * [Harmion.openSaved]. The flow takes ownership of [preloaded] and reuses
+     * its open cache handle for the live subscription when the principal
+     * matches.
+     */
+    fun observeCached(
+        condition: JSONObject,
+        expected: AuthorizationIdentity,
+        preloaded: PreloadedSubscription?,
+    ): Flow<CachedSubscriptionEvent> =
+        observeCachedEvents(condition, expected, preloaded)
+
     internal suspend fun <T> serialized(block: suspend () -> T): T =
         withContext(Dispatchers.IO) { sessionMutex.withLock { block() } }
 
@@ -283,9 +324,20 @@ class HarmionSession internal constructor(
             foregroundJob = null
         }
         foregroundScope.cancel()
+        clearConnectionCache()
         val previous = handle.getAndSet(CLOSED_HANDLE)
         if (previous > 0L) HarmionNative.close(previous)
         node.close()
+    }
+
+    internal fun cachedConnection(): NodeConnection? = connectionCache.get()
+
+    internal fun cacheConnection(connection: NodeConnection) {
+        connectionCache.compareAndSet(null, connection)
+    }
+
+    internal fun clearConnectionCache() {
+        connectionCache.set(null)
     }
 
     internal companion object {

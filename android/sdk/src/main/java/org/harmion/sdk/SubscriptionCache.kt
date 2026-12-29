@@ -1,5 +1,7 @@
 package org.harmion.sdk
 
+import org.harmion.sdk.core.HarmionNative
+import org.harmion.sdk.core.nativeReply
 import org.json.JSONObject
 
 /**
@@ -33,6 +35,51 @@ data class SavedSubscription(
     val savedAtMicros: Long,
 ) {
     override fun toString(): String = "SavedSubscription(count=${items.size})"
+}
+
+/**
+ * A stored snapshot whose native cache handle is still open.
+ *
+ * Pass it to [HarmionSession.observeCached] to let the live subscription reuse
+ * the same handle and avoid reading the cache file twice. Ownership transfers
+ * to the flow; call [close] if it will not be passed to a session. [close] is
+ * idempotent, and a closed instance is ignored as "not preloaded".
+ */
+class PreloadedSubscription internal constructor(
+    val identity: AuthorizationIdentity,
+    val items: Map<String, JSONObject>,
+    val savedAtMicros: Long,
+    handle: Long,
+) : AutoCloseable {
+    private val lock = Any()
+    private var handle = handle
+    private var closed = false
+
+    internal val isOpen: Boolean
+        get() = synchronized(lock) { !closed && handle != 0L }
+
+    internal fun takeHandle(): Long =
+        synchronized(lock) {
+            if (closed) return 0L
+            closed = true
+            val taken = handle
+            handle = 0L
+            taken
+        }
+
+    override fun close() {
+        val taken =
+            synchronized(lock) {
+                if (closed) return
+                closed = true
+                handle.also { handle = 0L }
+            }
+        if (taken != 0L) {
+            runCatching { nativeReply(HarmionNative.cacheClose(0L, taken)) { it } }
+        }
+    }
+
+    override fun toString(): String = "PreloadedSubscription(count=${items.size})"
 }
 
 internal data class NativeCache(

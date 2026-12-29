@@ -25,36 +25,36 @@ class NodeClient private constructor(
     private val context: Context,
     private val service: IHarmionNodeService,
     private val connection: ServiceConnection,
-) : AutoCloseable {
+) : NodeControl {
     @Volatile
     private var closed = false
 
-    fun connectionInfo(): NodeConnection =
+    override fun connectionInfo(): NodeConnection =
         NodeConnection.fromJson(serviceReply(call { service.connectionInfo() }))
 
-    fun status(): NodeStatus = NodeStatus.fromJson(serviceReply(call { service.status() }))
+    override fun status(): NodeStatus = NodeStatus.fromJson(serviceReply(call { service.status() }))
 
-    fun ensureRunning(): Boolean = call { service.ensureRunning() }
+    override fun ensureRunning(): Boolean = call { service.ensureRunning() }
 
     /** Drops this app's node lease; the node applies its background grace. */
-    fun releaseNode() {
+    override fun releaseNode() {
         call { service.releaseNode() }
     }
 
-    fun requestSync() {
+    override fun requestSync() {
         call { service.requestSync() }
     }
 
-    fun nodeSummary(): JSONObject = JSONObject(call { service.nodeSummary() })
+    override fun nodeSummary(): JSONObject = JSONObject(call { service.nodeSummary() })
 
-    internal fun registerCaller(connectionId: String, requestSecret: String): Boolean =
+    override fun registerCaller(connectionId: String, requestSecret: String): Boolean =
         call { service.registerCaller(connectionId, requestSecret) }
 
     /**
      * Registers an approval request for this app. The node verifies the Binder
      * UID, package and signing certificate before issuing a single-use token.
      */
-    internal fun beginApproval(connectionId: String, requestSecret: String): String {
+    override fun beginApproval(connectionId: String, requestSecret: String): String {
         val reply = JSONObject(call { service.beginApproval(connectionId, requestSecret) })
         if (!reply.optBoolean("ok")) {
             val error = reply.optJSONObject("error")
@@ -66,7 +66,7 @@ class NodeClient private constructor(
         return reply.getString("token")
     }
 
-    internal fun launchApproval(connectionId: String, token: String) {
+    override fun launchApproval(connectionId: String, token: String) {
         val intent =
             Intent(ACTION_APPROVE)
                 .setClassName(NODE_PACKAGE, APPROVAL_ACTIVITY)

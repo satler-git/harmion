@@ -13,22 +13,40 @@ internal data class CheckedAuthorization(val connection: NodeConnection, val sto
 private const val EXPIRY_SKEW_MILLIS = 60 * 1000L
 
 internal fun HarmionSession.ensureRunning() {
-    if (handle.get() == HarmionSession.CLOSED_HANDLE || !node.ensureRunning()) {
+    if (handle.get() == HarmionSession.CLOSED_HANDLE) {
+        throw HarmionException("node_unavailable", "the Harmion node could not start")
+    }
+    val running =
+        try {
+            node.ensureRunning()
+        } catch (error: HarmionException) {
+            if (error.invalidatesConnectionCache()) clearConnectionCache()
+            throw error
+        }
+    if (!running) {
+        clearConnectionCache()
         throw HarmionException("node_unavailable", "the Harmion node could not start")
     }
 }
 
 /** The runtime reports running slightly before discovery is published. */
 internal suspend fun HarmionSession.awaitConnection(): NodeConnection {
+    if (handle.get() == HarmionSession.CLOSED_HANDLE) {
+        throw HarmionException("node_unavailable", "the Harmion session is closed")
+    }
+    cachedConnection()?.let { return it }
     var last: HarmionException? = null
     repeat(6) {
         if (handle.get() == HarmionSession.CLOSED_HANDLE) {
             throw HarmionException("node_unavailable", "the Harmion session is closed")
         }
         try {
-            return node.connectionInfo()
+            val connection = node.connectionInfo()
+            cacheConnection(connection)
+            return cachedConnection() ?: connection
         } catch (error: HarmionException) {
             last = error
+            clearConnectionCache()
             delay(600)
         }
     }
@@ -89,26 +107,36 @@ internal suspend fun <T> HarmionSession.callAuthorized(
     block: (Long) -> T,
 ): T {
     ensureRunning()
-    val first = readyAuthorization(expected)
-    currentCoroutineContext().ensureActive()
     return try {
-        block(ensureHandle(first))
-    } catch (error: HarmionException) {
-        if (error.code != "http_401") throw error
-        val second = refreshAfterFailure(first.stored.identity(), first.stored.accessToken)
+        val first = readyAuthorization(expected)
         currentCoroutineContext().ensureActive()
-        block(ensureHandle(second))
+        try {
+            block(ensureHandle(first))
+        } catch (error: HarmionException) {
+            if (error.code != "http_401") throw error
+            val second = refreshAfterFailure(first.stored.identity(), first.stored.accessToken)
+            currentCoroutineContext().ensureActive()
+            block(ensureHandle(second))
+        }
+    } catch (error: HarmionException) {
+        if (error.invalidatesConnectionCache()) clearConnectionCache()
+        throw error
     }
 }
 
 internal fun HarmionSession.connect(auth: CheckedAuthorization): Long =
-    nativeReply(
-        HarmionNative.connectWithClient(
-            auth.connection.discoveryJson(),
-            auth.stored.accessToken,
-            auth.stored.identity().clientId,
-        ),
-    ) { it.getLong("handle") }
+    try {
+        nativeReply(
+            bridge.connectWithClient(
+                auth.connection.discoveryJson(),
+                auth.stored.accessToken,
+                auth.stored.identity().clientId,
+            ),
+        ) { it.getLong("handle") }
+    } catch (error: HarmionException) {
+        if (error.invalidatesConnectionCache()) clearConnectionCache()
+        throw error
+    }
 
 private fun HarmionSession.ensureHandle(auth: CheckedAuthorization): Long {
     if (handleConnection != auth.connection) invalidate()
@@ -144,7 +172,7 @@ private suspend fun HarmionSession.refresh(auth: CheckedAuthorization): CheckedA
         val stored = auth.stored
         val connection = auth.connection
         val reply = nativeReply(
-            HarmionNative.tokenRefresh(
+            bridge.tokenRefresh(
                 connection.discoveryJson(),
                 stored.clientId,
                 stored.refreshToken,
@@ -167,11 +195,31 @@ private suspend fun HarmionSession.refresh(auth: CheckedAuthorization): CheckedA
 internal fun HarmionSession.installCredentials(stored: StoredCredentials) {
     store.save(stored)
     invalidate()
+    clearConnectionCache()
     credentials = stored
 }
 
 private fun HarmionSession.invalidate() {
     val previous = handle.getAndUpdate { if (it == HarmionSession.CLOSED_HANDLE) HarmionSession.CLOSED_HANDLE else 0L }
-    if (previous > 0L) HarmionNative.close(previous)
+    if (previous > 0L) bridge.close(previous)
     handleConnection = null
 }
+
+internal fun HarmionException.invalidatesConnectionCache(): Boolean =
+    code.startsWith("http_5") || code in CONNECTION_CACHE_INVALIDATING_CODES
+
+private val CONNECTION_CACHE_INVALIDATING_CODES = setOf(
+    "transport",
+    "io",
+    "timeout",
+    "node_unavailable",
+    "node_untrusted",
+    "not_authorized",
+    "invalid_connection",
+    "invalid_discovery",
+    "http_401",
+    "http_503",
+    "oauth_invalid_grant",
+    "reauthorize",
+    "bridge",
+)

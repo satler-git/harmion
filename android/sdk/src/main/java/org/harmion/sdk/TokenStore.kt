@@ -38,13 +38,30 @@ internal data class PendingApproval(
  * Keystore key. No backup copies them: a new device must re-connect through the
  * approval flow instead of silently reusing an old authorization.
  */
-internal class TokenStore(context: Context) {
+internal class TokenStore(context: Context) : CredentialStore {
     private val preferences =
         context.getSharedPreferences("org.harmion.sdk.tokens", Context.MODE_PRIVATE)
+    private val cacheLock = Any()
+    private var cachedLoaded = false
+    private var cachedEncrypted: String? = null
+    private var cachedCredentials: StoredCredentials? = null
 
-    fun load(): StoredCredentials? {
-        val encrypted = preferences.getString(KEY_TOKENS, null) ?: return null
-        return try {
+    override fun load(): StoredCredentials? {
+        val encrypted = preferences.getString(KEY_TOKENS, null)
+        synchronized(cacheLock) {
+            if (cachedLoaded && cachedEncrypted == encrypted) return cachedCredentials
+        }
+        if (encrypted == null) {
+            synchronized(cacheLock) {
+                if (preferences.getString(KEY_TOKENS, null) == null) {
+                    cachedLoaded = true
+                    cachedEncrypted = null
+                    cachedCredentials = null
+                }
+            }
+            return null
+        }
+        val loaded = try {
             val json = JSONObject(decrypt(encrypted))
             StoredCredentials(
                 nodeId = json.getString("node_id"),
@@ -58,11 +75,20 @@ internal class TokenStore(context: Context) {
         } catch (error: Exception) {
             // A rotated or invalidated Keystore key makes stored tokens unusable.
             clear()
-            null
+            return null
         }
+        synchronized(cacheLock) {
+            // A concurrent save/clear wins over this stale decrypt.
+            if (preferences.getString(KEY_TOKENS, null) == encrypted) {
+                cachedLoaded = true
+                cachedEncrypted = encrypted
+                cachedCredentials = loaded
+            }
+        }
+        return loaded
     }
 
-    fun save(credentials: StoredCredentials) {
+    override fun save(credentials: StoredCredentials) {
         val json =
             JSONObject()
                 .put("node_id", credentials.nodeId)
@@ -73,14 +99,25 @@ internal class TokenStore(context: Context) {
                 .put("expires_at", credentials.expiresAtMillis)
                 .put("scope", credentials.scope)
                 .toString()
-        preferences.edit().putString(KEY_TOKENS, encrypt(json)).apply()
+        val encoded = encrypt(json)
+        preferences.edit().putString(KEY_TOKENS, encoded).apply()
+        synchronized(cacheLock) {
+            cachedLoaded = true
+            cachedEncrypted = encoded
+            cachedCredentials = credentials
+        }
     }
 
-    fun clear() {
+    override fun clear() {
         preferences.edit().remove(KEY_TOKENS).apply()
+        synchronized(cacheLock) {
+            cachedLoaded = true
+            cachedEncrypted = null
+            cachedCredentials = null
+        }
     }
 
-    fun loadPendingApproval(): PendingApproval? {
+    override fun loadPendingApproval(): PendingApproval? {
         val encrypted = preferences.getString(KEY_PENDING, null) ?: return null
         return try {
             val json = JSONObject(decrypt(encrypted))
@@ -97,7 +134,7 @@ internal class TokenStore(context: Context) {
         }
     }
 
-    fun savePendingApproval(pending: PendingApproval) {
+    override fun savePendingApproval(pending: PendingApproval) {
         val json =
             JSONObject()
                 .put("connection_id", pending.connectionId)
@@ -109,7 +146,7 @@ internal class TokenStore(context: Context) {
         preferences.edit().putString(KEY_PENDING, encrypt(json)).apply()
     }
 
-    fun clearPendingApproval() {
+    override fun clearPendingApproval() {
         preferences.edit().remove(KEY_PENDING).apply()
     }
 
