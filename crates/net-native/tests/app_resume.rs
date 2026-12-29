@@ -18,6 +18,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value as Json;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
+    io::AsyncWriteExt,
     net::{UnixListener, UnixStream},
     sync::watch,
     time::timeout,
@@ -118,7 +119,7 @@ async fn raw_post(
         let values = request.headers_mut().unwrap();
         values.append(
             HeaderName::from_static("host"),
-            HeaderValue::from_static("harmion"),
+            HeaderValue::from_static(TLS_NAME),
         );
         values.append(
             HeaderName::from_static("authorization"),
@@ -328,4 +329,56 @@ async fn resume_wait_rejects_invalid_and_duplicate_headers() {
     .await;
     assert_eq!(status, 200);
     assert_eq!(response["subscriptions"], true);
+}
+
+#[tokio::test]
+async fn app_api_rejects_origin_and_duplicate_host_headers() {
+    let node = TestNode::start().await;
+    let (status, error) = raw_post(
+        &node.socket,
+        &node.admin_bytes,
+        "capabilities",
+        &[],
+        &[("origin", "https://evil.example")],
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(error["error"], "invalid_request");
+
+    let (status, error) = raw_post(
+        &node.socket,
+        &node.admin_bytes,
+        "capabilities",
+        &[],
+        &[("host", "other.example")],
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(error["error"], "invalid_request");
+}
+
+#[tokio::test]
+async fn slow_public_bodies_do_not_consume_authenticated_request_slots() {
+    let node = TestNode::start().await;
+    let mut slow = Vec::new();
+    for _ in 0..16 {
+        let mut stream = UnixStream::connect(&node.socket).await.unwrap();
+        stream
+            .write_all(
+                b"POST /app/v1/connect-start HTTP/1.1\r\n\
+                  Host: harmion.local\r\n\
+                  Content-Length: 1024\r\n\r\n{",
+            )
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        slow.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let capabilities = timeout(Duration::from_secs(2), node.admin.call("capabilities", &[]))
+        .await
+        .expect("authenticated call must not wait on slow public requests")
+        .unwrap();
+    assert_eq!(capabilities["version"], 1);
+    drop(slow);
 }

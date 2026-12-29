@@ -104,10 +104,10 @@ pub async fn preauthorize<S: Store + Send + 'static>(
     signature: Option<Vec<u8>>,
 ) -> Result<bool, Error> {
     if operation == "owner-enroll" {
-        let existing = store
-            .run(|s| s.transaction(|tx| Ok(!tx.owner_credentials()?.is_empty())))
+        let bootstrap = store
+            .run(|s| s.transaction(|tx| owner::allows_management_bootstrap(tx)))
             .await?;
-        if !existing {
+        if bootstrap {
             return Ok(false);
         }
         authorize(store, operation, body, challenge, signature).await?;
@@ -129,10 +129,10 @@ pub async fn authorize<S: Store + Send + 'static>(
 ) -> Result<(), Error> {
     let operation = operation.to_owned();
     let body = body.to_vec();
-    store
+    let outcome = store
         .run(move |s| {
             s.transaction(|tx| {
-                owner::authorize(
+                let result = owner::authorize(
                     tx,
                     Actor::Owner,
                     &operation,
@@ -141,11 +141,28 @@ pub async fn authorize<S: Store + Send + 'static>(
                     signature.as_deref(),
                     "management",
                     SystemHost.now_micros(),
-                )
+                );
+                match result {
+                    Ok(()) => Ok(Ok(())),
+                    Err(error) if is_owner_denial(&error) => Ok(Err(error)),
+                    Err(error) => Err(error),
+                }
             })
         })
         .await?;
-    Ok(())
+    outcome.map_err(Error::Node)
+}
+
+fn is_owner_denial(error: &harmion_node::Error) -> bool {
+    matches!(
+        error,
+        harmion_node::Error::OwnerAssertionRequired
+            | harmion_node::Error::OwnerAssertionInvalid
+            | harmion_node::Error::OwnerChallengeExpired
+            | harmion_node::Error::OwnerChallengeUsed
+            | harmion_node::Error::CorruptLog
+            | harmion_node::Error::OwnerVerifierUnavailable
+    )
 }
 
 /// Start an owner-principal export snapshot.
@@ -160,6 +177,51 @@ pub(crate) async fn export_snapshot<S: Store + Send + 'static>(
 
 /// Execute one management operation as the owner principal.
 pub async fn dispatch<S: Store + Send + 'static>(
+    context: &Context<S>,
+    operation: &str,
+    body: Vec<u8>,
+    owner_authorized: bool,
+) -> Result<Json, Error> {
+    let audit = harmion_protocol::owner::requires_assertion(operation);
+    let audit_body = if audit { body.clone() } else { Vec::new() };
+    let result = dispatch_inner(context, operation, body, owner_authorized).await;
+    if audit {
+        record_outcome(&context.store, operation, &audit_body, result.is_ok()).await;
+    }
+    result
+}
+
+/// Record the success/failure of an already-authorized management operation.
+pub async fn record_outcome<S: Store + Send + 'static>(
+    store: &SharedStore<S>,
+    operation: &str,
+    body: &[u8],
+    succeeded: bool,
+) {
+    let operation = operation.to_owned();
+    let body = body.to_vec();
+    let result_name = if succeeded { "succeeded" } else { "failed" };
+    let now = SystemHost.now_micros();
+    if let Err(error) = store
+        .run(move |s| {
+            s.transaction(|tx| {
+                owner::record_management_result(
+                    tx,
+                    "management",
+                    &operation,
+                    &body,
+                    result_name,
+                    now,
+                )
+            })
+        })
+        .await
+    {
+        tracing::warn!(%error, "failed to record owner operation outcome");
+    }
+}
+
+async fn dispatch_inner<S: Store + Send + 'static>(
     context: &Context<S>,
     operation: &str,
     body: Vec<u8>,
@@ -285,6 +347,9 @@ pub async fn dispatch<S: Store + Send + 'static>(
                 .run(move |s| {
                     s.transaction(|tx| {
                         if tx.owner_credentials()?.is_empty() {
+                            if !owner::allows_management_bootstrap(tx)? {
+                                return Err(harmion_node::Error::OwnerAssertionRequired);
+                            }
                             let enrolled = owner::enroll_initial(
                                 tx,
                                 &request.public_key,
