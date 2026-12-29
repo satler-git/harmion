@@ -43,8 +43,7 @@ UNITS = [
                 "Description": "Harmion Wiki server (%i)",
                 "Wants": "harmion@%i.service",
                 "After": "harmion@%i.service",
-                "StartLimitIntervalSec": "60",
-                "StartLimitBurst": "3",
+                "StartLimitIntervalSec": "0",
             },
             "Service": {
                 "Type": "simple",
