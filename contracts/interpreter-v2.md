@@ -1,8 +1,8 @@
 # Interpreter v2 契約
 
-状態: 設計（実装着手版 v2.3）
+状態: 設計（実装済み v2.3）
 対象: Harmion ノード内の Interpreter 登録・発見・呼び出し仲介・Provider 接続・認可（v2）
-最終更新: 2026-12-29
+最終更新: 2026-12-30
 参照: `docs/core/requirements.md`、`docs/core/app-api.md`、`docs/core/node-management.md`、`docs/core/owner-auth.md`、`contracts/interpreter-v1.md`
 
 この文書は、Harmion ノード内で Interpreter の登録・発見・呼び出しを仲介する v2 契約を定める。
@@ -172,6 +172,7 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 * `input_schema` / `output_schema`: JSON Schema object（各符号化後 64 KiB 以下）。ノードは JSON object であることと上限のみ検査し、スキーマの解釈・バリデーションはクライアント／Provider 側の責務とする。
 * `examples`: 省略可（最大 8 件）。各要素は `summary`（1〜256 バイト）と `input`（JSON）。
 * `max_concurrency`: 省略可（1〜32、既定 8）。ノードはこの値を超えて同一 `provider_id` へ並行 `invoke` しない。
+* `default_timeout_ms` は設けない。タイムアウトは呼び出しごとの `timeout_ms`（§4.3）で指定し、manifest に既定値を持たせない。
 * `runtime`: 省略可の識別・デバッグ用メタデータ（`kind`: `"external_process" | "systemw_wasm"`、`instance_id`: 任意文字列 1〜128 バイト）。アプリによる自己申告であり、ノードは検証しない。セキュリティ保証と誤認されやすい隔離フラグ（`network_isolated` 等）は設けない。
 * manifest 全体は 160 KiB 以下。未知フィールドは拒否する。
 * **`manifest_digest` の算出**: 検証済み manifest を正規化 JSON（全オブジェクトのキーを **UTF-8 バイト昇順**＝ Rust の `BTreeMap<String, Value>` 標準順に統一・空白なし、省略可能フィールドは既定値展開せず入力の有無を保持）へ符号化し、その SHA-256（64 桁小文字 hex）を算出して登録・一覧・呼び出し結果に付与する。
@@ -456,7 +457,7 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 
 管理操作は App API ではなく管理プレーン（UDS / SSH stdio / Android in-process）で提供する。R2 操作は `enforce=1` で所有者 SSH 署名（SSHSIG）と `owner_audit` 記録を必須とする。
 
-* `interpreter-list` / `interpreter-describe`（R0）: 全アプリ・全状態（`pending` / `approved` / `superseded` / `unregistered` / `revoked`）と接続状態、`owner_app_id` / `owner_app_name`（OAuth クライアントを持たないアプリでは `null` 許容、表示側は `app_id` 短縮へフォールバック）、および名前ごとの tombstone 状態を返す。管理プレーンの `interpreter-describe` で `name` を指定した場合は、その名前の `approved` 登録を優先して代表 1 件を返し、該当する `approved` が存在しない場合は作成時刻が最新の登録 1 件を返す。
+* `interpreter-list` / `interpreter-describe`（R0）: 全アプリ・全状態（`pending` / `approved` / `superseded` / `unregistered` / `revoked`）と接続状態、`owner_app_id` / `owner_app_name`（OAuth クライアントを持たないアプリでは `null` 許容、表示側は `app_id` 短縮へフォールバック）、および名前ごとの tombstone 状態を返す。管理プレーンの `interpreter-list` は `{"providers": [...], "tombstones": ["..."]}` を返し、各 Provider 項目と `interpreter-describe` の結果に `tombstone`（その登録が `revoked` か）を含める。管理プレーンの `interpreter-describe` で `name` を指定した場合は、その名前の `approved` 登録を優先して代表 1 件を返し、該当する `approved` が存在しない場合は作成時刻が最新の登録 1 件を返す。
 * `interpreter-approve`（R2）: `{"provider_id": "hex32", "expected_manifest_digest": "hex32", "replace": false}`。
   * `pending` のみ対象（`superseded` / `unregistered` / `revoked` は不可）。
   * `pending` 以外の状態（すでに `approved` 等）に対する `interpreter-approve` は冪等成功とせず、409 `interpreter_not_approved` で拒否する。

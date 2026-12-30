@@ -1,9 +1,9 @@
 # Harmion for Android — 設計・実装状態
 
-実装状況（2026-12-24）: 管理プレーンは UDS/SSH と CLI/TUI、App API は HTTP over UDS に移行済み。管理 Web・ブラウザ OAuth・loopback TLS/CA・`admin.secret` は削除し、Android の管理は in-process JNI、Android SDK データプレーンのみ別UID制約のため pinned loopback HTTPS を暫定維持する。以下の旧管理画面・ブラウザ OAuth・PKCE/state・`manage_apps`・`admin.secret` を含む接続設計の記述は設計時の歴史的記録。[node-management.md](../../core/node-management.md) を正とする。
+実装状況（2026-12-30）: 管理プレーンは UDS/SSH と CLI/TUI、App API は HTTP over UDS に移行済み。管理 Web・ブラウザ OAuth・loopback TLS/CA・`admin.secret` は削除し、Android の管理は in-process JNI、Android SDK データプレーンのみ別UID制約のため pinned loopback HTTPS を暫定維持する。Interpreter v2 / 統合接続 v3 と SDK の `AuthorizationRequest`・`HarmionException` 変更、管理画面の Interpreter 一覧・承認・失効を反映した。以下の旧管理画面・ブラウザ OAuth・PKCE/state・`manage_apps`・`admin.secret` を含む接続設計の記述は設計時の歴史的記録。[node-management.md](../../core/node-management.md) を正とする。
 
 状態: 実装済み / 対象: Harmion for Android（ノードアプリ・SDK・Android 統合）
-最終更新: 2026-12-19
+最終更新: 2026-12-30
 正となる実装: [android/app](../../../android/app)、[android/sdk](../../../android/sdk)、[crates/android](../../../crates/android)、[crates/runtime](../../../crates/runtime)、[crates/client-ffi](../../../crates/client-ffi)
 
 本ドキュメントは [Android ノードの要件](requirements.md) の要求に対するAndroid固有の設計判断と、
@@ -214,13 +214,12 @@ AIDL `IHarmionNodeService`:
 ### 初回接続フロー
 1. 利用アプリがSDKの `Harmion.connect()` でServiceへbindする。
 2. `connectionInfo()` でendpointと証明書を取得する。
-3. SDKが `connect-start`（PKCE S256、state、grants）をApp APIへ送る。
+3. SDKが `connect-start` へ version 3 offer（`read`/`write`、`provide_patterns`、`call_patterns`、任意の `providers` 最大16件、`provider_replace`）を送る。旧 `call`/`providerNames` は持たない。
 4. `beginApproval` で単回使用トークンを取得する。
 5. 承認ActivityをIntentで起動する。Intentに載るのは `connection_id` と短命トークンだけ。
 6. 承認Activityは「起動元パッケージ」とトークンの束縛（UID・パッケージ・署名・
    connection_id）を照合し、要求内容を表示する。
-7. 許可すると、アプリ内のNode管理資格情報で `connect-approve` を呼ぶ。署名照合は許可の
-   ときだけ適用する。「拒否」「閉じる」は署名再検査や応答待ちに依存せず画面を閉じる。
+7. 許可すると、アプリ内のNode管理資格情報で `connect-approve` を呼ぶ。既存の承認済み Provider と同名の manifest を置換する場合は `replace: true` とし、`expected_manifest_digests`（`name -> manifest_digest`）に現在の承認済み digest を入れる。欠落・不一致はノードが 409 `interpreter_mismatch` で拒否する。署名照合は許可のときだけ適用する。「拒否」「閉じる」は署名再検査や応答待ちに依存せず画面を閉じる。
    閉じた後の拒否通知は best-effort で、失敗はログに残す。enforce ノードでは端末の
    所有者確認を要求できずノードに届かないことがある（pending は5分で消える）。
 8. 利用アプリは `connect-status` をポーリングし、`connect-complete` でトークンを得る。
@@ -229,11 +228,14 @@ AIDL `IHarmionNodeService`:
 含めない。request secretはSDKのメモリ内のみ、トークンはKeystore暗号化ストレージに置く。
 ### SDK
 - Kotlin: `org.harmion.sdk`（bind、承認、トークン保存・更新、`Flow`購読）。
+- `AuthorizationRequest` は version 3 の破壊的変更として `providePatterns` / `callPatterns` / `providers` / `providerReplace` を持ち、旧 `call` / `providerNames` を削除する。`providers` は最大16件で重複名を拒否し、各名前が `providePatterns` に一致することを送信前に検査する。承認後の `Authorization.grants` は OAuth scope の `call:<base64url(pattern)>` / `provide:<base64url(pattern)>` を `GrantSpec` として解釈する。
+- `HarmionException` は `apiCode`（v2 App API のコード）と `httpStatus`（HTTP ステータス）を持ち、ネイティブブリッジの `api_code` / `http_status` を保持する。`code` の `http_<status>` 互換は維持する。
 - データプレーン: `crates/client-ffi` が既存Rustクライアントを公開する。
   HRQ/HQUの正規エンコード、証明書固定、subscribeのカーソル管理を共有するため、
   Kotlinで再実装しない。
 - 接続断: Query/Getは再取得、Saveはrequest_idの冪等性契約、Subscribeはresumeを試み、
   だめなら初期取得（`reset_required`）。Interpreter Callは自動再実行しない。
+- 管理クライアント: `HarmionAdminClient.interpreterList/describe/approve/revoke` と `decideConnection`（`expectedManifestDigests` 付き）を提供する。承認は `expected_manifest_digest` を必須にし、失効は R2 の `interpreter-revoke` を `target` に Provider ID を指定して呼ぶ。
 ## 8. 認可の有効期限
 - SDK接続の承認画面で「30日 / 90日 / 1年」を選べる。`ConnectionApproval.expires_at`
   （任意、unix micros）として渡し、`connect::approve` がAppの絶対期限に設定する
@@ -283,7 +285,7 @@ AIDL `IHarmionNodeService`:
   `owner-challenge` → 生体認証 → `owner-sign` → App APIの対象操作
   （owner assertion付き）を実行する。無効時は管理資格情報のみの呼び出しに
   フォールバックする。現在この経路を使うUIは `connect-approve`、`change-grants`
-  （期限延長含む）、`issue-app`（デバッグ操作）。
+  （期限延長含む）、`interpreter-approve`、`interpreter-revoke`、`issue-app`（デバッグ操作）。
 - 検証済み: ホスト上で「登録→チャレンジ→署名→`connect-approve`→
   `connect-status=approved`→リプレイ拒否」を`android/scripts/owner-smoke.sh`
   で確認する。SSHSIG単体テストは`ssh-keygen`の署名を内製検証で受け、
@@ -313,6 +315,7 @@ AIDL `IHarmionNodeService`:
 - 画面: Onboarding（作成 / QR参加 / 参加要求QR / コード貼り付け）、
   ホーム（状態・同期・競合・ノード）、ピア（参加待ちなら参加承認QR、承認済みなら招待QRの片方だけを表示）、
   アプリ（接続要求・認可済みアプリのgrant/期限管理）、
+  Interpreter 管理（5状態の一覧、tombstone、`owner_app_name == null` の `owner_app_id` 短縮フォールバック、Provider 詳細、`expected_manifest_digest` 付き承認、`replace` の明示、R2 失効、接続承認での置換 digest 表示）、
   設定（同期ポリシー・常時稼働・所有者承認・回復コード再登録/再発行）、接続承認Activity、
   競合一覧・競合詳細・本文の比較/マージ（全画面。候補選択、差分、3-way merge、削除競合の
   keep/delete/restore）。QRスキャナーは縦固定・独自フレーム・ライト付き。

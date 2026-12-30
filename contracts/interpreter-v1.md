@@ -1,6 +1,8 @@
 # Interpreter v1 契約
 
-更新日: 2026-12-24
+> Superseded by `contracts/interpreter-v2.md`。現行仕様の正本は [interpreter-v2.md](interpreter-v2.md) であり、この文書は v1 の履歴・移行参照としてのみ保持する。
+
+更新日: 2026-12-24（履歴）
 
 この文書は、一つのHarmionノード内でInterpreterの登録・発見・呼び出しを仲介するv1契約を定める。Interpreterは計算を提供する別プロセスまたは別アプリであり、ノード内に動的ライブラリとしてロードしない。遠隔ノード上のInterpreterを探すこと、未起動の提供元を自動起動することはv1の範囲外。
 

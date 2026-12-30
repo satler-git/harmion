@@ -1,6 +1,6 @@
 # Folio Desktop の設計
 
-状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-29
+状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-30
 正となる実装: [mockups/folio-desktop](../../../mockups/folio-desktop)（Elyx の設計。実装後は [apps/wiki-gui](../../../apps/wiki-gui)）
 
 この文書は Folio Desktop GUI（`apps/wiki-gui`）の設計である。2026-12-24 に旧シェルを削除し、Folio シェルを既定起動にした。画面の正本は Elyx のモック（[mockups/folio-desktop](../../../mockups/folio-desktop)）とし、この文書は判断と規則を持つ。2026-12-23 以降は実UIスクリーンショット評価のフィードバックをモックより優先し、モック未追随の差分は §12 に記録する。本文テキストの正本をどこに置くかは [text-buffer.md](text-buffer.md) を正とする。
@@ -286,19 +286,20 @@
 
 - 埋め込みと同系統の**静かな枠**にする。上にプロバイダ名と種別、本体に結果、操作は**再実行とメニューのアイコンのみ**。下端は本文コンテナの下端 1px の `hairline-strong` ボーダー（角丸 10px に沿う）。
 - 本体の本文は `surface` 面に **14px `text-muted`・行高1.6**（JSON は等幅 12.5px・行高1.6）。上10px・下12px・左右16px、下端は 1px `hairline-strong`。
-- 通常の結果表示（display を持つ resolved 結果）は、上キャップ左端の折りたたみシェブロンで本文を即時に隠せる。折りたたみ時は上キャップの下2隅も `BLOCK_RADIUS`（10px）にして4隅を揃え、右端の再実行と `⋯` を残す。折りたたみ状態は widget ローカルで、Content に保存しない。アニメーションはない。
-- エラー・未接続・未解決の1行表示と、深さ4以上のプレーンテキストにはシェブロンを出さない。
-- エラーと未接続も**強調色を使わず静かに1行**で示し、再実行のアイコンだけを置く。
+- 通常の結果表示（`displays[]` が空でない、またはフォールバックの `data` がある resolved 結果）は、上キャップ左端の折りたたみシェブロンで本文を即時に隠せる。折りたたみ時は上キャップの下2隅も `BLOCK_RADIUS`（10px）にして4隅を揃え、右端の再実行と `⋯` を残す。折りたたみ状態は widget ローカルで、Content に保存しない。アニメーションはない。
+- エラー・未接続・mismatch・キャンセル・実行中・未解決の1行表示と、深さ4以上のプレーンテキストにはシェブロンを出さない。
+- エラーと未接続も**強調色を使わず静かに1行**で示し、再実行のアイコンだけを置く。実行中は経過表示ではなく「実行中」とキャンセル操作を出す。
 - `⋯` メニューは「参照をコピー」と解除可能なら「リンク解除」の2項目。`elevated` 面に1px `hairline` 枠を付ける。
 
-実装メモ（2026-12-22、2026-12-24 本文・メニュー同期）:
+実装メモ（2026-12-30、Interpreter v2 対応）:
 
-- 上キャップは登録名を最後の `/` で provider 名と種別に分け（スラッシュなしは名前のみ）、`partial` なら小さく「一部」を添える。本体は `display` を角丸 10px の面に出し、下端は本文コンテナ下端の 1px `hairline-strong` ボーダー、本文は `interpreter_body_view` が 14px（JSON は等幅12.5px）・行高 `LINE_EMBED`（1.6）・`text-muted` で描く。`text/markdown` もリッチ描画せずプレーンテキストにする。メニューポップアップは `ELEVATED` 面＋1px `HAIRLINE` 枠＋角丸8px、項目は高さ28px・左右10px・12.5px `text`。
-- 折りたたみ（2026-12-24）: `interpreter_block_view` の resolved 分岐で widget ローカルの `collapsed` シグナルを持ち、本文（`content.body` が空でない）があるときだけ `interpreter_cap` に `Option<Signal<bool>>` を渡す。キャップ左端に snippet と同じ28pxシェブロン（通常透明・ホバー時のみ `surface-hover`、15px `text-faint`、`CHEVRON_RIGHT`/`EXPAND_MORE`）を出し、折りたたみ時は `dyn_style` で下2隅を `BLOCK_RADIUS` にする。本文は `dyn_view` で空にし、再実行とメニューは残す。本文のない結果・エラー・未接続・未解決・深さ4プレーンテキストはシェブロンを持たない。
-- エラーは日本語見出し「実行できませんでした」に code と message を控えめに添え、未接続は「未接続」。どちらも再実行だけを置き、詳細は stderr に出す。
+- 上キャップは登録名を最後の `/` で provider 名と種別に分け（スラッシュなしは名前のみ）、`partial` なら小さく「一部」を添える。本体は `displays[]` を順に描き、`text/plain` は等幅 12.5px、`text/markdown` は安全なインライン描画、ラスター画像（`image/png`・`image/jpeg`・`image/webp`、base64）は `alt` 付きでインライン表示し、空の `displays` は整形した `data` JSON にフォールバックする。許可外 media type はノードが 502 で拒否し、クライアントは壊れた画像や解釈できない display を呼び出し全体の失敗にせず静かなフォールバック行にする。下端・角丸・メニューは従来どおり。メニューポップアップは `ELEVATED` 面＋1px `HAIRLINE` 枠＋角丸8px、項目は高さ28px・左右10px・12.5px `text`。
+- 折りたたみ: `interpreter_block_view` の resolved 分岐で widget ローカルの `collapsed` シグナルを持ち、本文があるときだけ `interpreter_cap` に `Option<Signal<bool>>` を渡す。キャップ左端に snippet と同じ28pxシェブロン（通常透明・ホバー時のみ `surface-hover`、15px `text-faint`、`CHEVRON_RIGHT`/`EXPAND_MORE`）を出し、折りたたみ時は `dyn_style` で下2隅を `BLOCK_RADIUS` にする。本文は `dyn_view` で空にし、再実行とメニューは残す。本文のない結果・実行中・エラー・未接続・mismatch・キャンセル・未解決・深さ4プレーンテキストはシェブロンを持たない。
+- 実行中は worker スレッドが `interpreter-call` を実行し、一覧とは別の接続から `interpreter-cancel` を送る。キャンセルは静かな「キャンセルしました」状態になり、エラー扱いしない。409 `interpreter_cancelled` も同じ扱い。
+- 409 `interpreter_mismatch` は説明を再取得したうえで「定義が更新されました / 再実行してください」の静かな1行にし、次の再実行では新しい digest を使う。その他のエラーは日本語見出し（「実行できませんでした」「時間切れ」「混雑しています」「入力が大きすぎます」など）に code と message を控えめに添え、詳細は stderr に出す。未接続は「未接続」。
 - 深さ4以上はクリック不可のプレーンテキスト（`LINK_OFF` アイコンと `provider(args)`）。未解決の間は provider 分割表示と「参照不可」の専用プレースホルダを出す。
 - 埋め込み出現のキャッシュキーは `block.start` ではなく `ordinal:embed_cache_key` を使い、無効な `EmbedView` を剪定する。埋め込み先の一時読込失敗は rev=None でキャッシュし、status 復帰／refresh で再試行する。`refresh_buffer_meta` の失敗時は status を同期する。`prefetch_one` の clone は借用にした（summaries Vec の clone は残る）。
-- ローカル `provider_call` は `wiki/backlinks`・`wiki/outline`・`wiki/transclude` のみ。args は生のまま送り `depth: N` だけを解釈する。timeout・capacity・loading 表示・stale キャッシュ・取得時刻表示・ストリーミングは未対応（[記録](../../records/2026-12-22-folio-desktop-interpreter.md)）。
+- ローカル RPC は `wiki-server` の Interpreter v2 橋渡し（`interpreter-list` / `describe` / `watch` / `call` / `cancel`）を使い、`provider_id` + `manifest_digest` をピン留めする。`wiki-server` が 501 `unsupported`（非 node バックエンド）を返す場合だけ旧 `provider_call` にフォールバックする。組み込み Provider は `wiki/backlinks`・`wiki/outline`・`wiki/transclude` で、入力は埋め込み先 ID と `depth: N`（1〜3）だけを解釈する。provider 一覧はバックグラウンドの `interpreter-list` + 20秒 `interpreter-watch` で更新する。手動再実行は該当呼び出しにだけ `no_cache: true` を送る。取得時刻表示・引数フォーム・`query(...)` 変換・TTL ベースの stale 表示・入力ストリーミングは未実装。
 
 ### 5.6 競合
 
@@ -380,7 +381,7 @@
 - 「設定」コマンドは §4.3 の設定画面を開く。
 - 「ホーム」コマンドは `Ctrl+T` と同じ一時ホームを開く。検索語が `ホーム` / `home` のときだけコマンド行（アイコン `HOUSE`、ヒント `Ctrl+T`）を出し、検索結果・作成行は設定と同じ規則で扱う。パレット内で `Ctrl+T` を押してもホームを開く。
 - コマンド行があっても作成行を抑制しない（2026-12-24 に変更）。設定・ホーム・Neovim・コピーのいずれも、完全一致ページが無ければコマンド行と作成行を並べ、完全一致ページがあるときだけ作成行を出さない。
-- コピーは `Ctrl+K` の検索時のみ、ホームタブ以外のアクティブページがあるときだけ出す。`コピー` / `copy` / `展開` / `expand` / `plain` / `markdown` などの完全一致で2行（「そのままコピー」「展開してコピー」）を同時に出す。`そのままコピー` は `DocumentBuffer.text` をそのままクリップボードへ入れ、保存も flush もしない（未保存の編集を含む）。`展開してコピー` は `WikiSource::provider_call("wiki/transclude", id, "depth: 3")` の `display` を使い、`harmion_wiki_core::parse_links` で非埋め込みの wiki リンクを表示名へ書き換える。`[[id:<hex>|表示名]]` は表示名、ラベルなしの `[[id:<hex>]]` は現在のタイトル（summaries と開いている buffer の保存済みタイトル）、`[[タイトル|表示名]]` は表示名、`[[タイトル]]` はタイトルにする。ラベルなしでタイトルが見つからない ID は書き換えず残す。展開はサーバの保存済み本文を対象とし、未保存の下書きは含まない（raw コピーとの違い）。RPC 失敗時は「展開できません」を出し、パレットを閉じない。
+- コピーは `Ctrl+K` の検索時のみ、ホームタブ以外のアクティブページがあるときだけ出す。`コピー` / `copy` / `展開` / `expand` / `plain` / `markdown` などの完全一致で2行（「そのままコピー」「展開してコピー」）を同時に出す。`そのままコピー` は `DocumentBuffer.text` をそのままクリップボードへ入れ、保存も flush もしない（未保存の編集を含む）。`展開してコピー` は `wiki/transclude` を Interpreter v2 の `interpreter-call`（`input: {id, depth: 3}`）で呼び、`displays[]` のテキスト（なければ `data`）を `harmion_wiki_core::parse_links` で非埋め込みの wiki リンクを表示名へ書き換える。`[[id:<hex>|表示名]]` は表示名、ラベルなしの `[[id:<hex>]]` は現在のタイトル（summaries と開いている buffer の保存済みタイトル）、`[[タイトル|表示名]]` は表示名、`[[タイトル]]` はタイトルにする。ラベルなしでタイトルが見つからない ID は書き換えず残す。展開はサーバの保存済み本文を対象とし、未保存の下書きは含まない（raw コピーとの違い）。RPC 失敗時は「展開できません」を出し、パレットを閉じない。
 - 検索入力欄（高さ56px）と候補リストの間に 1px `hairline-strong` の区切り線を引く。選択行は枠線を付けず面の明度差だけで示す（選択=`surface-hover`、非選択は透明、非選択 hover も `surface-hover`）。
 - 見出しジャンプ時は入力欄左のアイコンを `#`（等幅 `accent`）にし、候補行の先頭に等幅10px `text-faint` の `H1` / `H2` … のレベル手がかりを添える。入れ子見出しのインデントは 28px。
 - 「Neovim で開く」は検索語の完全一致（大小文字区別なし）で、ホームタブ以外のアクティブページがあるときだけコマンド行を出す。作成行は語にかかわらず抑制する。実行時にタイトル下書き・本文・到達可能な編集可能な埋め込みを flush してから `neovide::Manager` の既存経路（Neovide→ターミナル Neovim のフォールバック、Wiki プラグイン検証、`WikiOpen <ContentId>`）で開き、成功時だけパレットを閉じる。保存失敗は「保存できません」、起動失敗は「エディタを開けません」をパレット内に出して閉じない。opener はプロセスの `FolioCore` に1つ持ち、テストでは差し替える。外部 Neovim 側の保存の取り込みは `Ctrl+R` など既存の再読込の範囲に留め、ポーリングや双方向フォーカス同期は追加しない。
@@ -628,7 +629,7 @@ Mote HUD の左上アイコンと共通ポップオーバーの整合ドラフ�
 - 検索・置換バーを確定モックへ反映した。左下（left 20 / bottom 60、幅 460、狭い窓は窓幅−40 でクランプ）の2段パネル、検索入力欄の右端内側の件数、前へ／次へと `Aa`・`.*` のセグメント、1件置換・一括置換ボタン、0件時の淡色、`Aa` ON の `accent-quiet`、短い正規表現エラー文「正規表現が正しくありません」、IME 変換中の `Enter`・`Esc`・矢印ガードを実装した。
 - 配色: `control-border` を追加（`#62636A`、slate は `#5F646A`）し、ボタン外枠・セグメント内仕切り・非フォーカス入力枠へ適用した。[components/find.elyx](../../../mockups/folio-desktop/components/find.elyx) と `tokens/colors.elyx` / `tokens/colors-slate.elyx`、design.md §5.7・§10.1 を同期し、UI トークンは 18 になった。
 - 状態: [folio.rs](../../../apps/wiki-gui/src/folio.rs) の `FindState` に検索・置換・トグル・インデックス・エラーと一致一覧を集約し、一致一覧は `FindHighlights` に一本化した。タブ切替とホーム遷移ではバー・一致・ハイライトを閉じる。
-- 監査: M8 は検索バーの操作後に直前の検索欄・置換欄・エディタへフォーカスを戻す。M9 は入力の IME 変換中に `Enter`・`Esc`・矢印でバー操作しない。L5 はタブ・ホーム切替の整合。M3 は [source.rs](../../../apps/wiki-gui/src/source.rs) で JSON-RPC の `data.transient` を読み、502 の恒久失敗を `Rejected`、503/429 の一時失敗を `Unavailable` に分類する（provider_call と保存失敗も同じ判定）。
+- 監査: M8 は検索バーの操作後に直前の検索欄・置換欄・エディタへフォーカスを戻す。M9 は入力の IME 変換中に `Enter`・`Esc`・矢印でバー操作しない。L5 はタブ・ホーム切替の整合。M3 は [source.rs](../../../apps/wiki-gui/src/source.rs) で JSON-RPC の `data.transient` を読み、502 の恒久失敗を `Rejected`、503/429 の一時失敗を `Unavailable` に分類する（Interpreter 呼び出しと保存失敗も同じ判定）。
 - 回帰テスト: `find_controls_keep_focus_and_undo_working`、`replace_buttons_keep_focus_in_the_replace_field`、`find_and_replace_inputs_ignore_preedit_keys`、`switching_tabs_and_home_hides_the_find_bar`、`find_bar_sits_above_the_daily_button_and_fits_narrow_windows`、`attachment_failures_respect_the_servers_transient_flag`、`provider_calls_distinguish_permanent_and_transient_rpc_errors` を追加・更新した。
 - 検証: `cargo nextest run -p harmion-wiki-core -p harmion-wiki-server -p harmion-wiki-gui -p harmion-wiki-lsp --locked --no-fail-fast`（814 passed / 1 skipped）、`cargo clippy` 同4クレート `--all-targets -- -D warnings`、`cargo fmt --all -- --check`、`elyx diagnostics`（0 errors / 0 warnings）、`perl scripts/check-doc-links.pl`（broken 0）。
 

@@ -1,10 +1,10 @@
 # Architectureとパッケージ構成
 
 状態: 設計 / 対象: リポジトリ全体（Rust workspace・Android・Cloudflare）
-最終更新: 2026-12-19
+最終更新: 2026-12-30
 正となる実装: [Cargo.toml](../../Cargo.toml)、[android/](../../android)、[flake.nix](../../flake.nix)
 
-native管理クライアントの入口はローカルではUDS、遠隔ではSSH stdioブリッジ。SDKはローカルではHTTP over UDSでApp APIを呼び、Androidはin-processで動く。`crates/local`はdaemonとSDKが共有するUnix所有者限定ファイル操作を持つ。Provider WebSocketはJSON-RPC 2.0でattach・invoke・cancelを実装し、UDSのHTTP upgradeで接続する。
+native管理クライアントの入口はローカルではUDS、遠隔ではSSH stdioブリッジ。SDKはローカルではHTTP over UDSでApp APIを呼び、Androidはin-processで動く。`crates/local`はdaemonとSDKが共有するUnix所有者限定ファイル操作を持つ。Provider WebSocket（`/provider/v2/connect`）はJSON-RPC 2.0で複数 Provider の attach/detach・invoke・cancel・detached を実装し、UDSのHTTP upgradeで接続する。
 
 > 2026-12-24: ノード管理とローカル App API のトランスポートは [ノード管理の再設計](node-management.md) に従い実装済み。管理プレーンは UDS / SSH、ローカル App API は HTTP over UDS、管理 UI は CLI/TUI。管理 Web (`apps/admin`)、`local-web`、ブラウザ OAuth、`admin.secret` は削除した。管理プロトコルは購読・進捗通知・キャンセルに対応する。Android の管理は in-process JNI、Android SDK アプリのデータプレーンだけは別UID制約のため pinned loopback HTTPS を暫定維持する。
 
@@ -47,7 +47,7 @@ flowchart TD
 | Android | アプリ内のRustサービス＋OSホスト | 同じノード機能。起動・停止はOSホストが制御 |
 | Cloudflare | Worker入口＋クラスタに対応するDurable Object | 永続レプリカ、認証済みPeer API、必要な管理経路 |
 | Wiki等 | 別アプリ | Contentの意味、編集・表示、Queryの選択 |
-| Interpreter提供元 | 別プロセスまたは別アプリ | 入力スナップショットの計算 |
+| Interpreter提供元 | 別プロセスまたは別アプリ | 登録元アプリの権限で得たデータと明示入力による計算・表示 |
 | 管理ツール | harmion CLI・TUI | 認可、参加、退役、export、競合解決 |
 
 CloudflareのDOは初期構成で1クラスタにつき1つとし、その中のHarmion Node IDを永続化する。DOの再起動で新ノードにしない。DOのルーティングIDやURL自体は認証情報ではない。Cloudflareだけをprimaryにしない。
@@ -60,7 +60,7 @@ CloudflareのDOは初期構成で1クラスタにつき1つとし、その中の
 | application | 認可済みQuery・保存・Subscribe | Wiki構文やledgerの意味 |
 | access | アプリ・管理者・peer・提供元の識別、権限判定、失効 | 独自ユーザーアカウント基盤 |
 | membership | 参加・退役の管理状態と検証 | アプリのRead/Write grant |
-| interpreter | 登録・発見・提供元選択・呼び出し仲介 | 計算の実装、勝手なContent取得 |
+| interpreter | 登録・発見・提供元選択・パターン認可・呼び出し仲介 | 計算の実装、呼び出し元の権限を代行するContent取得 |
 | replication | ログ交換、カーソル、ページ受理、同期状態 | HTTPやirohの具体実装 |
 | storage port | 意味を保つトランザクションと読出しの契約 | 汎用ORMや任意SQL実行API |
 | host | サービス起動、秘密鍵保管、時計、乱数、通信、再試行の駆動 | 状態計算や認可ルールの再実装 |
@@ -135,7 +135,7 @@ NodeService は App API、管理プレーン、Peer、Provider の操作を区�
 |---|---|---|---|
 | App API | Wiki等のアプリ | HTTP over UDS（ローカル） | アプリ資格情報、Read/Write/Call |
 | ローカル認可 | nativeアプリの認可、トークン交換、統合接続 | UDSのHTTP | 登録、所有者の承認、単回code、access/refresh、統合接続要求 |
-| Provider API | Interpreter提供元 | 提供元発のUDS WS | アプリ資格情報、Provide、`provide_names`、承認済み名前 |
+| Provider API | Interpreter提供元 | 提供元発のUDS WS（`/provider/v2/connect`） | アプリ資格情報、`provide_patterns`、承認済み登録と `manifest_digest` |
 | Peer API | 別ノード | native間iroh、HTTPS（署名HTTPS v2を含む） | ノード本人確認＋クラスタ参加資格 |
 
 JSON-RPC 2.0をApp/Provider APIの初期候補とする。ローカル認可は登録・要求・所有者承認・単回code・access/refreshというOAuthの状態遷移を保ち、ブラウザリダイレクトとPKCEを使わないUDSのHTTPで提供する。Peer APIは同期のページ・ACK等の専用メッセージ契約とし、RPC方式の統一は強制しない。論理プロトコルと通信のframingを分ける。
@@ -152,7 +152,7 @@ Cloudflareでは初期公開面をPeer APIと管理に必要なApp APIメソッ�
 
 - OS所有者: ローカル実行環境の信頼根拠。独自ログインサービスは作らない。
 - AppPrincipal: ノードローカルのapp_idとgrant。秘密の資格情報から認証する。
-- Provider: AppPrincipalの接続にProvide権限と登録名を結び付ける。Read権限は自動付与しない。
+- Provider: AppPrincipalの接続に `provide_patterns` と承認済み登録を結び付ける。データ参照は登録元アプリ自身の `Read<Filter>` と申告 `reads` の検査に従い、呼び出し元の Read 権限は移さない。
 - PeerPrincipal: 本人確認済みNode IDと参加資格。アプリ権限とは独立。
 - 管理ツール: 所有者専用の管理プレーンを使う。管理ツールを全grantを持つAppPrincipalにはしない。
 
@@ -178,27 +178,25 @@ Cloudflare管理では、最初のノード鍵・参加情報の導入をデプ�
 
 ## 8. Interpreterとクライアントの分担
 
-InterpreterをRustの動的ライブラリとしてノード内にロードする構成は採らない。標準は別プロセス・別アプリからのProvider接続。純粋性は提供元の契約であり、プロセス分離はサンドボックスの保証ではない。
+InterpreterをRustの動的ライブラリとしてノード内にロードする構成は採らない。標準は別プロセス・別アプリからのProvider接続。純粋性と書き込み禁止は提供元の契約であり、プロセス分離はサンドボックスの保証ではない。
 
-1. 提供元の名前と契約を所有者が管理プレーンの `interpreter-approve`（TUI/CLI）で承認し、アプリ grant に `provide` を付与する。
-2. 提供元が接続するとregistryはその名前をオンライン状態にする。切断しても承認は残す。
-3. 呼び出し元は定義とデフォルトQueryを取得する。
-4. 呼び出し元が自身のRead範囲でQueryし、選んだ版のスナップショットを組み立てる。
-5. `call`を検査したbrokerが、入力と呼出しIDを指定提供元へ送る。
-6. data/displayまたはエラーを、同じ呼出し元へ返す。
+1. 提供元の名前と manifest を所有者が管理プレーンの `interpreter-approve`（TUI/CLI、R2）で承認し、アプリ grant の `provide_patterns` と `reads ⊆ Read<Filter>` をノードが検査する。初回接続では version 3 offer の一部として同じ承認にまとめる。
+2. 提供元が `/provider/v2/connect` で接続し、`interpreter.attach` に `provider_id` と `manifest_digest` を添えて承認済み登録をオンラインにする。切断しても承認は残り、1本の WS で複数 Provider を多重化できる。
+3. 呼び出し元は `interpreter-list` / `interpreter-describe` で manifest（入力・出力スキーマ、`reads`、`max_concurrency` 等）と `manifest_digest` を取得する。manifest は LSP の補完・Hover・Signature Help、MCP のツール定義、Folio の表示にも使う。
+4. 呼び出し元は自身の `call_patterns` に従い、`provider` とピン留めした `provider_id` + `manifest_digest`、`input`、`timeout_ms`、`no_cache` を `interpreter-call` へ送る。ノードは Content や編集トークンを要求せず、Query/Subscribe も暗黙に実行しない。
+5. Provider は登録元アプリの資格情報と manifest の `reads` の範囲で Content を読むか自前の索引・明示入力を使い、`data` と任意の `displays[]`（テキストまたは base64 ラスター画像）を返す。
+6. ノードは `call_id` で応答を対応付け、サイズ・同時実行・deadline・キャンセル・切断を管理して同じ呼び出し元へ返す。呼び出しは冪等ではなく、切断・置換後に自動再実行しない。
 
-v1の具体化:
+v2の具体化:
 
-- `provide`と`call`はアプリ単位の独立したgrantで、名前単位のgrantはv1に含めない。承認済みの名前はノード内で一意。同名の未承認登録は共存でき、所有者が`replace`を明示したときだけ既存の承認を置換する。
-- registryはnodeのstorage portとSQLite schema v14に永続化する。接続・invocation・deadline・キャンセルなどの実行時状態はhost（net-native）が所有し、nodeは同期transaction内で検証・スナップショット生成・上限判定を行う。
-- 提供元セッションは App API の `/provider/v1/connect` へのアプリ資格情報付き WebSocket（ローカルは HTTP over UDS、Android SDK は暫定 pinned loopback HTTPS）。JSON-RPC 2.0の`interpreter.attach`・`interpreter.invoke`・`interpreter.invoke.chunk`・`interpreter.invoke.end`・`interpreter.cancel`を使う。同じProvider IDの新セッションは旧セッションを置換し、旧セッションの呼び出しは利用不能として終了する。
-- 呼び出し元が渡す編集トークンはbasisを固定するためだけに使い、Providerへ渡さない。ProviderはContent IDから最新値を取り直せない。brokerは渡された入力以外を取得しない。
-- 非ストリーミング入力はContent件数上限256（`MAX_CALL_CONTENTS`）で、呼び出し全体2 MiB（Providerフレーム）、data 1 MiB、display 64 KiB、timeout 100〜30,000 ms、同時呼び出し32件（アプリごと8件）を上限とする。ストリーミング入力は`interpreter-call-stream`で論理上限128 MiB、アップロード期限60秒、同時入力32件（アプリごと8件）とし、超過は部分状態付きの明示エラーにする。
-- Rust SDKはApp用のInterpreter操作、接続要求、Provider用の`ProviderClient`を持つ。管理TUI/CLIは一覧・定義表示・承認と「接続」画面を提供し、呼び出し画面は設けない。
+- `provide_patterns` と `call_patterns` は対称な名前パターン認可で、個別名・名前空間全称（`wiki/*`）・全体全称（`*`）を持つ。Read/Write を含意しない。承認済みの名前はノード内で一意で、他アプリ占有名の置換は `replace` と `expected_manifest_digest` の R2 承認を要する。所有者の revoke は名前単位の tombstone を立て、再登録を `pending` にする。
+- registryはnodeのstorage portとSQLiteに永続化する。接続・invocation・deadline・キャンセルなどの実行時状態はhost（net-native）が所有し、nodeは同期transaction内で登録検証・認可・上限判定・状態遷移を行う。
+- 提供元セッションはアプリ資格情報付き WebSocket（ローカルは HTTP over UDS、Android SDK は暫定 pinned loopback HTTPS）。JSON-RPC 2.0の `interpreter.attach`・`detach`・`invoke`・`cancel`・`detached` と、256 KiB を超える応答の `interpreter.result.start` / `chunk` を使う。同じ `(provider_id, manifest_digest)` の同時 attach は一つで、新セッションは旧世代を drain し、revoke・grant 縮小時は即時 detach する。
+- 呼び出しの `input` は 256 KiB・深さ128・要素32,768以下、App 本文は 320 KiB 以下、応答全体は 32 MiB 以下。`displays[]` は最大16件で、許可 media type は `text/plain`・`text/markdown` と `image/png`・`image/jpeg`・`image/webp` だけ。出力は一括応答として返し、部分結果は `partial` で表す。入力ストリーミングと `interpreter-call-stream` は持たない。
+- 同時実行はノード全体32件、アプリごと8件、Provider ごと `min(max_concurrency, 32)`（既定8件）。WS フレームは 1 MiB、応答組立バッファ合計は 64 MiB。ノードは20秒ごとに Ping を送り、10秒以内の Pong がなければセッションを閉じる。
+- Rust SDKはApp用のInterpreter操作（list/describe/register/unregister/watch/call/cancel）、接続要求、Provider用の`ProviderClient`を持つ。管理TUI/CLIは一覧・定義表示・承認・失効と「接続」画面を提供し、呼び出し画面は設けない。
 
-デフォルトQueryは入力候補の宣言。brokerは勝手にデータを取り足さない。ユーザー条件とは通常ANDで結合し、上書きは明示指定とする。Content以外の明示入力だけで呼べるInterpreterにRead権限を要求しない。
-
-brokerは入力・出力サイズ、同時呼出し数、deadline、キャンセル、提供元切断を扱う。呼出しIDを提供元セッションと呼び出し元へ結び付け、別接続からの応答を受け付けない。提供元再接続で保留中の呼出しを無条件に再実行しない。切断・置換時はエラーを返し、呼び出し元が再試行を選ぶ。
+呼び出し元は `provider_id` と `manifest_digest` を必ずピン留めし、409 `interpreter_mismatch` を受けたら `describe` を再取得する。ノードは入力・出力サイズ、同時呼出し数、deadline、キャンセル、提供元切断を扱う。呼び出しIDを提供元セッションと呼び出し元へ結び付け、別接続からの応答を受け付けない。提供元再接続で保留中の呼出しを無条件に再実行しない。切断・置換時はエラーを返し、呼び出し元が再試行を選ぶ。
 
 SDKは認証ヘッダー、型、再接続、編集トークンの保持、request_id、Query/Subscribeの再取得を扱う。再接続で編集元を最新に差し替えず、古い編集内容の保存判断をアプリに残す。SDKは通常編集だけで全競合を解決したり、データの意味を判断したりしない。
 

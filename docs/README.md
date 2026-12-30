@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-12-29
+最終更新: 2026-12-30
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md) は入口だけを持つ。
 
@@ -30,7 +30,7 @@
 | [owner-auth.md](core/owner-auth.md) | 所有者認証と R2 承認 | 実装済み（SSH assertion。パスキー以降は設計） |
 | [node-management.md](core/node-management.md) | ノード管理の再設計（管理プレーン・UDS/SSH・TUI・アプリ認可） | 実装済み |
 | [owner-auth-memo.md](core/owner-auth-memo.md) | 所有者鍵・OS 鍵保管の旧メモ（未採用） | 記録 |
-| [interpreter-memo.md](core/interpreter-memo.md) | Interpreterの現状と仕様改善の検討材料 | 記録 |
+| [interpreter-memo.md](core/interpreter-memo.md) | Interpreter v1 時点の現状と仕様改善の検討材料（現行契約は v2） | 記録 |
 | [search.md](core/search.md) | 標準検索の要件 | 要件 |
 | [cloudflare.md](core/cloudflare.md) | 中継（Workers/DO）の設計と現状 | 設計（実装・デプロイ済み） |
 | [attachments.md](core/attachments.md) | 添付（バイナリ）の要件 | 要件 |
