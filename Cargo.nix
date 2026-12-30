@@ -7104,7 +7104,7 @@ let
       };
       "harmion" = rec {
         crateName = "harmion";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -7163,7 +7163,7 @@ let
       };
       "harmion-android" = rec {
         crateName = "harmion-android";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -7215,7 +7215,7 @@ let
       };
       "harmion-client" = rec {
         crateName = "harmion-client";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -7300,7 +7300,7 @@ let
       };
       "harmion-domain" = rec {
         crateName = "harmion-domain";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -7342,7 +7342,7 @@ let
       };
       "harmion-folio-ffi" = rec {
         crateName = "harmion-folio-ffi";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -7400,7 +7400,7 @@ let
       };
       "harmion-local" = rec {
         crateName = "harmion-local";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -7441,7 +7441,7 @@ let
       };
       "harmion-mcp" = rec {
         crateName = "harmion-mcp";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -7545,7 +7545,7 @@ let
       };
       "harmion-net-native" = rec {
         crateName = "harmion-net-native";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -7841,7 +7841,7 @@ let
       };
       "harmion-node" = rec {
         crateName = "harmion-node";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -7916,7 +7916,7 @@ let
       };
       "harmion-notes-import" = rec {
         crateName = "harmion-notes-import";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         readme = "README.md";
         cargoLints = {
@@ -7966,7 +7966,7 @@ let
       };
       "harmion-protocol" = rec {
         crateName = "harmion-protocol";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -8092,7 +8092,7 @@ let
       };
       "harmion-runtime" = rec {
         crateName = "harmion-runtime";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -8162,7 +8162,7 @@ let
       };
       "harmion-sdk-native" = rec {
         crateName = "harmion-sdk-native";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -8210,7 +8210,7 @@ let
       };
       "harmion-store-sqlite" = rec {
         crateName = "harmion-store-sqlite";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -8364,7 +8364,7 @@ let
       };
       "harmion-wiki-core" = rec {
         crateName = "harmion-wiki-core";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -8385,7 +8385,7 @@ let
       };
       "harmion-wiki-gui" = rec {
         crateName = "harmion-wiki-gui";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -8460,7 +8460,7 @@ let
       };
       "harmion-wiki-lsp" = rec {
         crateName = "harmion-wiki-lsp";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -8504,7 +8504,7 @@ let
       };
       "harmion-wiki-server" = rec {
         crateName = "harmion-wiki-server";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -8586,7 +8586,7 @@ let
       };
       "harmion-worker" = rec {
         crateName = "harmion-worker";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -8718,7 +8718,7 @@ let
       };
       "harmiond" = rec {
         crateName = "harmiond";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -12918,7 +12918,7 @@ let
       };
       "mote" = rec {
         crateName = "mote";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -12991,7 +12991,7 @@ let
       };
       "mote-core" = rec {
         crateName = "mote-core";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {
@@ -13020,7 +13020,7 @@ let
       };
       "mote-hud" = rec {
         crateName = "mote-hud";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         cargoLints = {
           rust = {

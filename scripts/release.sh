@@ -57,6 +57,7 @@ case "$lane" in
         [[ -n "$old_version" ]] || die "could not read the workspace version"
         perl -0pi -e "s/^version = \"[^\"]+\"\$/version = \"$version\"/m" Cargo.toml
         cargo update --workspace
+        nix develop --command crate2nix generate --no-embed-lib --no-crate2nix-lib-default
         # The Android AboutLibraries metadata carries the native artifact
         # version. Update that one field with the version bump instead of
         # rerunning cargo-about for a snapshot whose license text and inputs
