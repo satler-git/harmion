@@ -54,4 +54,34 @@ class NativeReplyTest {
         assertEquals("bridge", (failure as NativeFailure).code)
         assertTrue(failure.message.orEmpty().startsWith("malformed native reply"))
     }
+
+    @Test
+    fun readsApiCodeAndHttpStatus() {
+        val reply =
+            NativeReply(
+                JSONObject(
+                    """{"ok":false,"error":{"code":"http_409","message":"HTTP 409 interpreter_mismatch","api_code":"interpreter_mismatch","http_status":409}}""",
+                ),
+            )
+
+        assertFalse(reply.ok)
+        assertEquals("interpreter_mismatch", reply.apiCode)
+        assertEquals(409, reply.httpStatus)
+        val failure = runCatching { reply.require() }.exceptionOrNull()
+        assertTrue(failure is NativeFailure)
+        assertEquals("http_409", (failure as NativeFailure).code)
+        assertEquals("interpreter_mismatch", failure.apiCode)
+        assertEquals(409, failure.httpStatus)
+    }
+
+    @Test
+    fun missingApiFieldsStayNull() {
+        val reply =
+            NativeReply(
+                JSONObject("""{"ok":false,"error":{"code":"http_403","message":"forbidden"}}"""),
+            )
+
+        assertEquals(null, reply.apiCode)
+        assertEquals(null, reply.httpStatus)
+    }
 }

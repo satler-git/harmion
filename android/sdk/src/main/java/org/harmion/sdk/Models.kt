@@ -7,6 +7,10 @@ class HarmionException(
     val code: String,
     override val message: String,
     cause: Throwable? = null,
+    /** The v2 App API error code (`api_code`), when the native bridge supplied one. */
+    val apiCode: String? = null,
+    /** The HTTP status (`http_status`), when the native bridge supplied one. */
+    val httpStatus: Int? = null,
 ) : Exception(message, cause)
 
 /**
@@ -128,7 +132,11 @@ data class Authorization(
     val refreshToken: String,
     val expiresInSeconds: Long,
     val scope: String,
-)
+) {
+    /** The v2 grant specification parsed from the OAuth `scope`, when available. */
+    val grants: GrantSpec?
+        get() = if (scope.isBlank()) null else runCatching { parseScope(scope) }.getOrNull()
+}
 
 internal fun JSONObject.optLongOrNull(name: String): Long? =
     if (has(name) && !isNull(name)) optLong(name) else null

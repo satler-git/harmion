@@ -4,7 +4,12 @@ import org.harmion.sdk.NodeConnection
 import org.harmion.sdk.NodeStatus
 import org.json.JSONObject
 
-internal class NativeFailure(val code: String, message: String) : Exception(message)
+internal class NativeFailure(
+    val code: String,
+    message: String,
+    val apiCode: String? = null,
+    val httpStatus: Int? = null,
+) : Exception(message)
 
 internal class NativeReply(val json: JSONObject) {
     val ok: Boolean = json.optBoolean("ok")
@@ -15,8 +20,35 @@ internal class NativeReply(val json: JSONObject) {
     val message: String
         get() = json.optJSONObject("error")?.optString("message").orEmpty()
 
+    val apiCode: String?
+        get() =
+            json.optJSONObject("error")?.let { error ->
+                if (error.has("api_code") && !error.isNull("api_code")) {
+                    error.optString("api_code").takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+            }
+
+    val httpStatus: Int?
+        get() =
+            json.optJSONObject("error")?.let { error ->
+                if (error.has("http_status") && !error.isNull("http_status")) {
+                    error.optInt("http_status")
+                } else {
+                    null
+                }
+            }
+
     fun require(): JSONObject {
-        if (!ok) throw NativeFailure(code.ifEmpty { "unknown" }, message)
+        if (!ok) {
+            throw NativeFailure(
+                code.ifEmpty { "unknown" },
+                message,
+                apiCode = apiCode,
+                httpStatus = httpStatus,
+            )
+        }
         return json
     }
 }

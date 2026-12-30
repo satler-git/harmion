@@ -4,6 +4,7 @@ import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.harmion.android.core.NodeRuntimeController
+import org.harmion.sdk.AdminRequests
 import org.harmion.sdk.HarmionAdminClient
 import org.json.JSONObject
 
@@ -26,6 +27,7 @@ class OwnerAdmin(
         activity: FragmentActivity?,
         operation: String,
         body: ByteArray,
+        targetHex: String = "",
     ): JSONObject =
         withContext(Dispatchers.IO) {
             val enforced = runCatching { admin.ownerStatus().optBoolean("enforce") }.getOrDefault(false)
@@ -36,7 +38,7 @@ class OwnerAdmin(
             if (!keys.hasKey) {
                 throw IllegalStateException("所有者キーが登録されていません。設定から登録してください。")
             }
-            val challenge = admin.ownerChallenge(operation, body)
+            val challenge = admin.ownerChallenge(operation, body, targetHex)
             val seed = keys.unlock(screen) ?: throw IllegalStateException("所有者キーを復号できません")
             try {
                 val signed = controller.ownerSign(seed, challenge.getString("statement"))
@@ -65,17 +67,53 @@ class OwnerAdmin(
         connectionId: String,
         allow: Boolean,
         expiresAt: String? = null,
+        replace: Boolean = false,
+        expectedManifestDigests: Map<String, String>? = null,
     ): JSONObject =
         call(
             admin,
             activity,
             "connect-approve",
-            JSONObject()
-                .put("connection_id", connectionId)
-                .put("allow", allow)
-                .put("replace", false)
-                .apply { expiresAt?.let { put("expires_at", it) } }
+            AdminRequests.connectionApproval(
+                connectionId = connectionId,
+                allow = allow,
+                replace = replace,
+                expiresAt = expiresAt,
+                expectedManifestDigests = expectedManifestDigests,
+            )
                 .toString()
                 .toByteArray(Charsets.UTF_8),
+        )
+
+    suspend fun interpreterApprove(
+        admin: HarmionAdminClient,
+        activity: FragmentActivity?,
+        providerId: String,
+        expectedManifestDigest: String,
+        replace: Boolean = false,
+    ): JSONObject =
+        call(
+            admin,
+            activity,
+            "interpreter-approve",
+            AdminRequests.interpreterApprove(providerId, expectedManifestDigest, replace)
+                .toString()
+                .toByteArray(Charsets.UTF_8),
+            targetHex = providerId,
+        )
+
+    suspend fun interpreterRevoke(
+        admin: HarmionAdminClient,
+        activity: FragmentActivity?,
+        providerId: String,
+    ): JSONObject =
+        call(
+            admin,
+            activity,
+            "interpreter-revoke",
+            AdminRequests.interpreterRevoke(providerId)
+                .toString()
+                .toByteArray(Charsets.UTF_8),
+            targetHex = providerId,
         )
 }

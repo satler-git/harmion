@@ -43,14 +43,50 @@ class HarmionAdminClient private constructor(
         return (0 until array.length()).map { array.getJSONObject(it) }
     }
 
-    fun decideConnection(connectionId: String, allow: Boolean, replace: Boolean = false): JSONObject =
+    fun decideConnection(
+        connectionId: String,
+        allow: Boolean,
+        replace: Boolean = false,
+        expiresAt: String? = null,
+        expectedManifestDigests: Map<String, String>? = null,
+    ): JSONObject =
         callJson(
             "connect-approve",
-            JSONObject()
-                .put("connection_id", connectionId)
-                .put("allow", allow)
-                .put("replace", replace),
+            AdminRequests.connectionApproval(
+                connectionId = connectionId,
+                allow = allow,
+                replace = replace,
+                expiresAt = expiresAt,
+                expectedManifestDigests = expectedManifestDigests,
+            ),
         )
+
+    /** Every Interpreter registration, all five states, and revoked-name tombstones. */
+    fun interpreterList(): JSONObject = call("interpreter-list")
+
+    fun interpreterDescribe(request: JSONObject = JSONObject()): JSONObject =
+        callJson("interpreter-describe", request)
+
+    fun interpreterApprove(
+        providerId: String,
+        expectedManifestDigest: String,
+        replace: Boolean = false,
+    ): JSONObject =
+        callJson(
+            "interpreter-approve",
+            AdminRequests.interpreterApprove(providerId, expectedManifestDigest, replace),
+        )
+
+    fun interpreterRevoke(providerId: String): JSONObject =
+        callJson("interpreter-revoke", AdminRequests.interpreterRevoke(providerId))
+
+    fun changeGrants(
+        appId: String,
+        grants: JSONObject,
+        revoked: Boolean,
+        expiresAt: String? = null,
+    ): JSONObject =
+        callJson("change-grants", AdminRequests.changeGrants(appId, grants, revoked, expiresAt))
 
     fun ownerStatus(): JSONObject = call("owner-status")
 

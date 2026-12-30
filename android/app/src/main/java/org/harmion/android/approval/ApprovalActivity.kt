@@ -70,7 +70,11 @@ import org.harmion.android.HarmionApplication
 import org.harmion.android.core.runCatchingCancellable
 import org.harmion.android.ui.HarmionCard
 import org.harmion.android.ui.SectionHeader
+import org.harmion.android.ui.APPROVE_TOMBSTONE_NOTICE
+import org.harmion.android.ui.ConnectionApprovalPlan
 import org.harmion.android.ui.absoluteMicros
+import org.harmion.android.ui.connectionApprovalPlan
+import org.harmion.android.ui.connectionProviderLines
 import org.harmion.android.ui.errorLabel
 import org.harmion.android.ui.grantSummary
 import org.harmion.android.ui.theme.HarmionTheme
@@ -100,6 +104,9 @@ class ApprovalActivity : FragmentActivity() {
     private var request by mutableStateOf<JSONObject?>(null)
     private var appLabel by mutableStateOf<String?>(null)
     private var appIcon by mutableStateOf<ImageBitmap?>(null)
+    private var approvalPlan by mutableStateOf(
+        ConnectionApprovalPlan(emptyList(), false, emptyMap(), emptySet()),
+    )
     private var error by mutableStateOf<String?>(null)
     private var actionError by mutableStateOf<String?>(null)
     private var loaded by mutableStateOf(false)
@@ -154,6 +161,7 @@ class ApprovalActivity : FragmentActivity() {
                         appIcon = appIcon,
                         grant = grant,
                         previousGrants = previousGrants,
+                        plan = approvalPlan,
                         error = error,
                         actionError = actionError,
                         loaded = loaded,
@@ -226,7 +234,10 @@ class ApprovalActivity : FragmentActivity() {
                                         }
                                         .getOrNull()
                                 }
-                            LoadedApproval(request, label, existing, icon)
+                            val interpreter =
+                                runCatching { admin.interpreterList() }.getOrNull()
+                            val plan = connectionApprovalPlan(request, interpreter)
+                            LoadedApproval(request, label, existing, icon, plan)
                         } finally {
                             admin.close()
                         }
@@ -242,6 +253,7 @@ class ApprovalActivity : FragmentActivity() {
                         appLabel = value.label
                         appIcon = value.icon
                         previousGrants = value.previousGrants
+                        approvalPlan = value.plan
                     }
                 }
                 .onFailure { error = errorLabel(it) }
@@ -322,6 +334,7 @@ class ApprovalActivity : FragmentActivity() {
         // transient transport error or a cancelled biometric prompt must leave
         // the request retryable instead of dead-ending on "expired".
         deciding = true
+        val plan = approvalPlan
         lifecycleScope.launch {
             // A rotation must not cancel the node round-trip once it started: the
             // node may have recorded the approval, and the local caller binding
@@ -341,7 +354,10 @@ class ApprovalActivity : FragmentActivity() {
                                     this@ApprovalActivity,
                                     pending.connectionId,
                                     true,
-                                    expiresAt,
+                                    expiresAt = expiresAt,
+                                    replace = plan.replace,
+                                    expectedManifestDigests =
+                                        if (plan.replace) plan.expectedManifestDigests else null,
                                 )
                             if (result.optString("status") != "approved") {
                                 throw IllegalStateException("承認を完了できませんでした。")
@@ -385,6 +401,7 @@ private data class LoadedApproval(
     val label: String?,
     val previousGrants: JSONObject?,
     val icon: ImageBitmap?,
+    val plan: ConnectionApprovalPlan,
 )
 
 /**
@@ -401,6 +418,7 @@ private fun ApprovalScreen(
     appIcon: ImageBitmap?,
     grant: ApprovalRegistry.Grant?,
     previousGrants: JSONObject?,
+    plan: ConnectionApprovalPlan,
     error: String?,
     actionError: String?,
     loaded: Boolean,
@@ -432,7 +450,7 @@ private fun ApprovalScreen(
                 request == null -> ErrorPanel("要求を読み込めませんでした。", onClose)
                 else -> {
                     IdentityCard(grant = grant)
-                    PermissionsCard(request = request)
+                    PermissionsCard(request = request, plan = plan)
                     RequestDetailsCard(request = request)
                     if (canAllow) {
                         PermissionDeltaCard(request = request, previousGrants = previousGrants)
@@ -566,10 +584,10 @@ private fun sanitizeUntrusted(raw: String): String {
 }
 
 @Composable
-private fun PermissionsCard(request: JSONObject) {
+private fun PermissionsCard(request: JSONObject, plan: ConnectionApprovalPlan) {
     val grants = request.optJSONObject("grants")
     val lines = grantSummary(grants)
-    val providers = request.optJSONArray("provider_names")
+    val providerLines = connectionProviderLines(request)
     HarmionCard {
         SectionHeader("要求された権限")
         if (grants == null) {
@@ -608,10 +626,32 @@ private fun PermissionsCard(request: JSONObject) {
                 lines.forEach { GrantLine(it) }
             }
         }
-        if (providers != null && providers.length() > 0) {
+        if (providerLines.isNotEmpty()) {
             SectionHeader("Interpreter提供")
-            for (index in 0 until providers.length()) {
-                GrantLine(providers.getString(index))
+            for (line in providerLines) {
+                GrantLine(line)
+            }
+        }
+        if (plan.providerNames.any { it in plan.tombstonedNames }) {
+            Text(
+                APPROVE_TOMBSTONE_NOTICE,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        if (plan.replace) {
+            SectionHeader("既存 Provider の置換")
+            Text(
+                "既存の承認済み Provider を置き換えます",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+            plan.expectedManifestDigests.forEach { (name, digest) ->
+                Text(
+                    "$name = $digest",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

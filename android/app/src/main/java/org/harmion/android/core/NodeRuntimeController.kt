@@ -763,7 +763,12 @@ class NodeRuntimeController(
                     .require()
                     .getJSONObject("response")
             } catch (error: NativeFailure) {
-                throw HarmionException(error.code, error.message ?: "")
+                throw HarmionException(
+                    error.code,
+                    error.message ?: "",
+                    apiCode = error.apiCode,
+                    httpStatus = error.httpStatus,
+                )
             }
         }
         return HarmionAdminClient.connect(connection, invoke)
