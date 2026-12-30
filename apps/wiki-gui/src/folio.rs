@@ -26,10 +26,16 @@ use crate::folio_cards::{
     encode_card_excerpt, grid_width, link_region,
 };
 use crate::folio_theme::*;
+use crate::interpreter_worker::{
+    EmptyInterpreterWatchRunner, ImmediateInterpreterRunner, InterpreterEvent, InterpreterRunner,
+    InterpreterWatchEvent, InterpreterWatchRunner, InterpreterWorkerRequest,
+    ThreadedInterpreterRunner, ThreadedInterpreterWatch,
+};
 use crate::save_worker::{SaveEvent, SaveRunner};
 use crate::source::{
-    AttachmentFailure, Attribute, ConflictField, attribute as source_attribute, attribute_string,
-    excerpt_of,
+    AttachmentFailure, Attribute, ConflictField, InterpreterCallError, InterpreterCallRequest,
+    InterpreterCallResult, InterpreterDisplay, InterpreterProvider, attribute as source_attribute,
+    attribute_string, excerpt_of,
 };
 use crate::subscribe_worker::{
     EmptySubscriptionRunner, SubscriptionChange, SubscriptionCheckpoint, SubscriptionEvent,
@@ -204,6 +210,15 @@ enum BasisIntent {
 struct PendingBasis {
     check_id: u64,
     intent: BasisIntent,
+}
+
+/// One Interpreter call in flight on the background worker. The result is
+/// applied only if the embed still shows the same fingerprint.
+#[derive(Clone, Debug)]
+struct InterpreterInflight {
+    owner_id: String,
+    key: String,
+    fingerprint: u64,
 }
 
 const PALETTE_SEARCH_DEBOUNCE_MS: u64 = 120;
@@ -1039,6 +1054,20 @@ pub(crate) struct FolioCore {
     /// Per-(owner page, embed key) rerun counters. The prefetch effect tracks
     /// this map; a rerun bumps its key so the interpreter is called again.
     interpreter_reruns: Signal<BTreeMap<String, u64>>,
+    /// Keys whose next Interpreter call must pass `no_cache: true` (explicit
+    /// rerun). Consumed when the call is submitted.
+    interpreter_no_cache: RefCell<BTreeSet<String>>,
+    /// Calls currently running on the Interpreter worker, keyed by
+    /// `invocation_id`, so a result can update its cached embed.
+    interpreter_inflight: RefCell<BTreeMap<String, InterpreterInflight>>,
+    /// Background Interpreter call executor and its UI-side pump.
+    interpreter_runner: Rc<dyn InterpreterRunner>,
+    interpreter_pump_scheduled: Cell<bool>,
+    interpreter_pump_active: Cell<bool>,
+    /// Background provider list watcher (`interpreter-list` + watch).
+    interpreter_watch_runner: Rc<dyn InterpreterWatchRunner>,
+    interpreter_watch_pump_scheduled: Cell<bool>,
+    interpreter_providers: Signal<Vec<InterpreterProvider>>,
     titles: TitleSet,
     /// Frecency per `ContentId` (D-54), kept in memory and written to the cache.
     frecency: Signal<Vec<FrecencyEntry>>,
@@ -1501,7 +1530,15 @@ impl Deref for FolioState {
 
 impl FolioState {
     pub(crate) fn new(source: Rc<dyn WikiSource>, snapshot: bool) -> Self {
-        Self::new_with_now_clock_and_runners(source, snapshot, Rc::new(local_now), None, None)
+        Self::new_with_now_clock_and_runners(
+            source,
+            snapshot,
+            Rc::new(local_now),
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -1515,6 +1552,8 @@ impl FolioState {
             snapshot,
             Rc::new(local_now),
             Some(runner),
+            None,
+            None,
             None,
         )
     }
@@ -1531,6 +1570,8 @@ impl FolioState {
             Rc::new(local_now),
             None,
             Some(subscription),
+            None,
+            None,
         )
     }
 
@@ -1547,13 +1588,32 @@ impl FolioState {
             Rc::new(local_now),
             Some(save),
             Some(subscription),
+            None,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_interpreter_runner(
+        source: Rc<dyn WikiSource>,
+        snapshot: bool,
+        interpreter: Rc<dyn InterpreterRunner>,
+    ) -> Self {
+        Self::new_with_now_clock_and_runners(
+            source,
+            snapshot,
+            Rc::new(local_now),
+            None,
+            None,
+            Some(interpreter),
+            None,
         )
     }
 
     #[cfg(test)]
     fn new_with_clock(source: Rc<dyn WikiSource>, snapshot: bool, clock: TodayClock) -> Self {
         let now_clock: NowClock = Rc::new(move || date_at_noon(clock()));
-        Self::new_with_now_clock_and_runners(source, snapshot, now_clock, None, None)
+        Self::new_with_now_clock_and_runners(source, snapshot, now_clock, None, None, None, None)
     }
 
     fn new_with_now_clock_and_runners(
@@ -1562,6 +1622,8 @@ impl FolioState {
         clock: NowClock,
         runner: Option<Rc<dyn SaveRunner>>,
         subscription_runner: Option<Rc<dyn SubscriptionRunner>>,
+        interpreter_runner: Option<Rc<dyn InterpreterRunner>>,
+        interpreter_watch_runner: Option<Rc<dyn InterpreterWatchRunner>>,
     ) -> Self {
         let summaries = source.summaries();
         let frecency = source.frecency();
@@ -1652,6 +1714,16 @@ impl FolioState {
             } else {
                 (Rc::new(EmptySubscriptionRunner), true)
             };
+        let interpreter_runner: Rc<dyn InterpreterRunner> =
+            interpreter_runner.unwrap_or_else(|| match source.interpreter_transport() {
+                Some(transport) => Rc::new(ThreadedInterpreterRunner::new(transport)),
+                None => Rc::new(ImmediateInterpreterRunner),
+            });
+        let interpreter_watch_runner: Rc<dyn InterpreterWatchRunner> = interpreter_watch_runner
+            .unwrap_or_else(|| match source.interpreter_transport() {
+                Some(transport) => Rc::new(ThreadedInterpreterWatch::new(transport)),
+                None => Rc::new(EmptyInterpreterWatchRunner),
+            });
         let core = Rc::new(FolioCore {
             source,
             snapshot,
@@ -1661,6 +1733,14 @@ impl FolioState {
             embed_revs: signal(BTreeMap::new()),
             prefetch_pass: signal(0),
             interpreter_reruns: signal(BTreeMap::new()),
+            interpreter_no_cache: RefCell::new(BTreeSet::new()),
+            interpreter_inflight: RefCell::new(BTreeMap::new()),
+            interpreter_runner,
+            interpreter_pump_scheduled: Cell::new(false),
+            interpreter_pump_active: Cell::new(false),
+            interpreter_watch_runner,
+            interpreter_watch_pump_scheduled: Cell::new(false),
+            interpreter_providers: signal(Vec::new()),
             titles,
             frecency: signal(frecency),
             today: signal(today),
@@ -1703,6 +1783,7 @@ impl FolioState {
         } else {
             state.ensure_subscription_pump();
         }
+        state.ensure_interpreter_watch_pump();
         state
     }
 
@@ -2356,6 +2437,7 @@ impl FolioState {
     /// the same provider/args in another page is not re-run by accident.
     fn rerun_interpreter(&self, owner_id: &str, embed: &EmbedRef) {
         let key = interpreter_rerun_key(owner_id, embed);
+        self.interpreter_no_cache.borrow_mut().insert(key.clone());
         self.interpreter_reruns.update(|reruns| {
             *reruns.entry(key).or_insert(0) += 1;
         });
@@ -2370,6 +2452,9 @@ impl FolioState {
         self.interpreter_reruns.update(|reruns| {
             reruns.retain(|key, _| !ids.iter().any(|id| key.starts_with(&format!("{id}\0"))));
         });
+        self.interpreter_no_cache
+            .borrow_mut()
+            .retain(|key| !ids.iter().any(|id| key.starts_with(&format!("{id}\0"))));
     }
 
     /// Defers the metadata refresh to the next loop turn so a list refresh does
@@ -3038,6 +3123,111 @@ impl FolioState {
             .values()
             .any(|pending| pending.in_flight)
             || !self.pending_basis.borrow().is_empty()
+    }
+
+    // ------------------------------------------------------------------
+    // Interpreter v2 worker: plain events on the UI thread
+    // ------------------------------------------------------------------
+
+    fn ensure_interpreter_pump(&self) {
+        if self.interpreter_pump_scheduled.get() {
+            return;
+        }
+        self.interpreter_pump_scheduled.set(true);
+        let state = self.clone();
+        set_timeout(Duration::from_millis(20), move || {
+            state.interpreter_pump_scheduled.set(false);
+            state.pump_interpreter_events();
+        });
+    }
+
+    /// Drains Interpreter call results on the UI thread. Tests call this
+    /// directly, like `pump_save_events`.
+    pub(crate) fn pump_interpreter_events(&self) {
+        if self.interpreter_pump_active.replace(true) {
+            return;
+        }
+        while let Some(event) = self.interpreter_runner.try_take() {
+            self.handle_interpreter_event(event);
+        }
+        self.interpreter_pump_active.set(false);
+        if !self.interpreter_inflight.borrow().is_empty() {
+            self.ensure_interpreter_pump();
+        }
+    }
+
+    fn handle_interpreter_event(&self, event: InterpreterEvent) {
+        let InterpreterEvent::Finished {
+            owner_id,
+            key,
+            fingerprint,
+            invocation_id,
+            result,
+        } = event;
+        if self
+            .interpreter_inflight
+            .borrow_mut()
+            .remove(&invocation_id)
+            .is_none()
+        {
+            return;
+        }
+        self.status.set(self.source.status());
+        let state = interpreter_embed_state(result);
+        let Some(buffer) = self.buffer(&owner_id) else {
+            return;
+        };
+        let mut updated = false;
+        buffer.embeds.update(|cache| {
+            if let Some(entry) = cache.get_mut(&key)
+                && entry.rev == Some(fingerprint)
+            {
+                entry.state = state;
+                updated = true;
+            }
+        });
+        if updated {
+            buffer.redecorate_all();
+        }
+    }
+
+    /// Sends `interpreter-cancel` for a running invocation on a worker thread.
+    fn cancel_interpreter(&self, invocation_id: &str) {
+        self.interpreter_runner.cancel(invocation_id);
+    }
+
+    fn ensure_interpreter_watch_pump(&self) {
+        if !self.interpreter_watch_runner.is_active() || self.interpreter_watch_pump_scheduled.get()
+        {
+            return;
+        }
+        self.interpreter_watch_pump_scheduled.set(true);
+        let state = self.clone();
+        set_timeout(Duration::from_millis(100), move || {
+            state.interpreter_watch_pump_scheduled.set(false);
+            state.pump_interpreter_watch_events();
+        });
+    }
+
+    /// Drains `interpreter-list`/`interpreter-watch` events on the UI thread.
+    /// The long poll itself runs on a dedicated worker thread.
+    pub(crate) fn pump_interpreter_watch_events(&self) {
+        while let Some(event) = self.interpreter_watch_runner.try_take() {
+            match event {
+                InterpreterWatchEvent::Providers(list) => {
+                    self.interpreter_providers.set(list.providers);
+                    self.prefetch_pass
+                        .update(|pass| *pass = pass.wrapping_add(1));
+                }
+                InterpreterWatchEvent::Unsupported => {}
+                InterpreterWatchEvent::Failed(message) => {
+                    eprintln!("wiki-gui: interpreter-watch failed: {message}");
+                }
+            }
+        }
+        if self.interpreter_watch_runner.is_active() {
+            self.ensure_interpreter_watch_pump();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -6734,11 +6924,21 @@ impl FolioState {
                 .set(Some("開いているページがありません".to_owned()));
             return;
         };
-        let expanded = match self
-            .source
-            .provider_call("wiki/transclude", &id, "depth: 3")
-        {
-            Ok(result) => result.display,
+        let request = InterpreterCallRequest {
+            invocation_id: crate::write::new_request_id(),
+            provider: "wiki/transclude".to_owned(),
+            input: interpreter_input(&id, "depth: 3"),
+            no_cache: false,
+        };
+        let expanded = match self.source.interpreter_call(&request) {
+            Ok(result) => result
+                .displays
+                .iter()
+                .find_map(|display| match display {
+                    InterpreterDisplay::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| result.data.to_string()),
             Err(error) => {
                 eprintln!("wiki-gui: transclude copy failed: {error:?}");
                 self.palette_notice.set(Some("展開できません".to_owned()));
@@ -12195,6 +12395,10 @@ impl EmbedResolver for FolioEmbedResolver {
         self.state.rerun_interpreter(&self.owner_id, embed);
     }
 
+    fn cancel(&self, invocation_id: &str) {
+        self.state.cancel_interpreter(invocation_id);
+    }
+
     fn open_attachment(
         &self,
         name: &str,
@@ -12441,7 +12645,52 @@ fn prefetch_one(
                         continue;
                     }
                     *budget -= 1;
-                    resolve_interpreter(state, owner_id, provider, args)
+                    if state.interpreter_runner.is_async() {
+                        let existing = state
+                            .interpreter_inflight
+                            .borrow()
+                            .iter()
+                            .find(|(_, inflight)| {
+                                inflight.owner_id == owner_id
+                                    && inflight.key == key
+                                    && inflight.fingerprint == fingerprint
+                            })
+                            .map(|(invocation_id, _)| invocation_id.clone());
+                        if let Some(invocation_id) = existing {
+                            EmbedState::InterpreterRunning { invocation_id }
+                        } else {
+                            let rerun_key = interpreter_rerun_key(owner_id, &embed);
+                            let no_cache =
+                                state.interpreter_no_cache.borrow_mut().remove(&rerun_key);
+                            let invocation_id = crate::write::new_request_id();
+                            let request = InterpreterCallRequest {
+                                invocation_id: invocation_id.clone(),
+                                provider: provider.clone(),
+                                input: interpreter_input(owner_id, args),
+                                no_cache,
+                            };
+                            state.interpreter_inflight.borrow_mut().insert(
+                                invocation_id.clone(),
+                                InterpreterInflight {
+                                    owner_id: owner_id.to_owned(),
+                                    key: key.clone(),
+                                    fingerprint,
+                                },
+                            );
+                            state.interpreter_runner.submit(InterpreterWorkerRequest {
+                                owner_id: owner_id.to_owned(),
+                                key: key.clone(),
+                                fingerprint,
+                                request,
+                            });
+                            state.ensure_interpreter_pump();
+                            EmbedState::InterpreterRunning { invocation_id }
+                        }
+                    } else {
+                        let rerun_key = interpreter_rerun_key(owner_id, &embed);
+                        let no_cache = state.interpreter_no_cache.borrow_mut().remove(&rerun_key);
+                        resolve_interpreter(state, owner_id, provider, args, no_cache)
+                    }
                 }
             };
             cache.insert(
@@ -12804,32 +13053,95 @@ fn interpreter_fingerprint(
 /// Calls one Interpreter provider for `owner_id` and turns its result into the
 /// embed cache state. Runs from the prefetch effect only; the decorator reads
 /// the cache.
+fn interpreter_input(owner_id: &str, args: &str) -> Value {
+    let mut input = serde_json::json!({ "id": owner_id });
+    if let Some(depth) = crate::source::interpreter_depth(args) {
+        input["depth"] = serde_json::json!(depth);
+    }
+    input
+}
+
+/// Turns a finished Interpreter v2 call into the embed state. `displays` is
+/// rendered in order; an empty array falls back to the pretty `data` JSON.
+fn interpreter_embed_state(
+    result: Result<InterpreterCallResult, InterpreterCallError>,
+) -> EmbedState {
+    match result {
+        Ok(result) => {
+            let data_text = serde_json::to_string_pretty(&result.data)
+                .unwrap_or_else(|_| result.data.to_string());
+            EmbedState::Resolved(EmbedContent {
+                id: String::new(),
+                title: String::new(),
+                kind: "interpreter".to_owned(),
+                language: String::new(),
+                body: String::new(),
+                partial: result.partial,
+                displays: result.displays,
+                data_text,
+                watermark: result.watermark,
+                attachment: None,
+            })
+        }
+        Err(InterpreterCallError::Unavailable {
+            code,
+            contract_code,
+            message,
+            ..
+        }) => {
+            if contract_code == "interpreter_timeout"
+                || code == Some(504)
+                || (contract_code != "interpreter_unavailable" && code != Some(503))
+            {
+                EmbedState::InterpreterError {
+                    code,
+                    contract_code,
+                    message,
+                }
+            } else {
+                EmbedState::InterpreterUnavailable
+            }
+        }
+        Err(InterpreterCallError::Mismatch { message, .. }) => {
+            EmbedState::InterpreterMismatch { message }
+        }
+        Err(InterpreterCallError::Cancelled) => EmbedState::InterpreterCancelled,
+        Err(InterpreterCallError::Provider { code, message }) => EmbedState::InterpreterError {
+            code: None,
+            contract_code: String::new(),
+            message: format!("{code} {message}"),
+        },
+        Err(InterpreterCallError::Failed {
+            code,
+            contract_code,
+            message,
+        }) => EmbedState::InterpreterError {
+            code,
+            contract_code,
+            message,
+        },
+    }
+}
+
 fn resolve_interpreter(
     state: &FolioState,
     owner_id: &str,
     provider: &str,
     args: &str,
+    no_cache: bool,
 ) -> EmbedState {
-    let result = state.source.provider_call(provider, owner_id, args);
+    let request = InterpreterCallRequest {
+        invocation_id: crate::write::new_request_id(),
+        provider: provider.to_owned(),
+        input: interpreter_input(owner_id, args),
+        no_cache,
+    };
+    let result = state.source.interpreter_call(&request);
     // A provider call can reconnect the source (mark_connected on success) or
     // leave it untouched on a transport failure; keep the shell's status
     // signal in step with whatever the source now reports.
     state.status.set(state.source.status());
-    match result {
-        Ok(result) => EmbedState::Resolved(EmbedContent {
-            id: String::new(),
-            title: provider.to_owned(),
-            kind: "interpreter".to_owned(),
-            language: result.media_type,
-            body: result.display,
-            partial: result.partial,
-            attachment: None,
-        }),
-        Err(ProviderCallError::Unavailable(_)) => EmbedState::InterpreterUnavailable,
-        Err(ProviderCallError::Failed { code, message }) => {
-            EmbedState::InterpreterError { code, message }
-        }
-    }
+    interpreter_embed_state(result)
 }
 
 /// Reads one embed through the source. Runs from the prefetch effect only.
@@ -12957,6 +13269,7 @@ fn embed_content(page: &Content) -> EmbedContent {
         body: page.body.clone(),
         partial: false,
         attachment,
+        ..EmbedContent::default()
     }
 }
 
@@ -16440,6 +16753,7 @@ pub(crate) fn focused_editor_in_preedit() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::InterpreterRpcError;
     use anti_webui::core::Ui;
     use anti_webui::core::event::*;
     use anti_webui::core::geometry::{PointF, Scale, SizeI};
@@ -16469,9 +16783,10 @@ mod tests {
         save_attempts: Cell<usize>,
         workspace_calls: Cell<usize>,
         search_calls: RefCell<Vec<String>>,
-        provider_calls: RefCell<Vec<(String, String, String)>>,
-        provider_results: RefCell<BTreeMap<String, ProviderCallResult>>,
-        provider_failure: RefCell<Option<ProviderCallError>>,
+        provider_calls: RefCell<Vec<InterpreterCallRequest>>,
+        provider_cancel_calls: RefCell<Vec<String>>,
+        provider_results: RefCell<BTreeMap<String, InterpreterCallResult>>,
+        provider_failure: RefCell<Option<InterpreterCallError>>,
         attachments: RefCell<BTreeMap<String, Vec<u8>>>,
         attachment_puts: RefCell<Vec<(String, String, Vec<u8>)>>,
         attachment_gets: Cell<usize>,
@@ -16672,6 +16987,7 @@ mod tests {
                 workspace_calls: Cell::new(0),
                 search_calls: RefCell::new(Vec::new()),
                 provider_calls: RefCell::new(Vec::new()),
+                provider_cancel_calls: RefCell::new(Vec::new()),
                 provider_results: RefCell::new(BTreeMap::new()),
                 provider_failure: RefCell::new(None),
                 attachments: RefCell::new(BTreeMap::new()),
@@ -16757,18 +17073,42 @@ mod tests {
             media_type: &str,
             partial: bool,
         ) {
+            let display = match media_type {
+                "text/plain" | "text/markdown" => InterpreterDisplay::Text {
+                    media_type: media_type.to_owned(),
+                    text: display.to_owned(),
+                },
+                other => InterpreterDisplay::Fallback {
+                    media_type: other.to_owned(),
+                    text: display.to_owned(),
+                },
+            };
+            self.set_provider_displays(provider, vec![display], json!(null), partial, None);
+        }
+
+        fn set_provider_displays(
+            &self,
+            provider: &str,
+            displays: Vec<InterpreterDisplay>,
+            data: Value,
+            partial: bool,
+            watermark: Option<String>,
+        ) {
             self.provider_results.borrow_mut().insert(
                 provider.to_owned(),
-                ProviderCallResult {
-                    display: display.to_owned(),
-                    media_type: media_type.to_owned(),
-                    data: json!(null),
+                InterpreterCallResult {
+                    invocation_id: String::new(),
+                    provider_id: "ab".repeat(32),
+                    manifest_digest: "cd".repeat(32),
+                    data,
+                    displays,
                     partial,
+                    watermark,
                 },
             );
         }
 
-        fn fail_provider(&self, error: ProviderCallError) {
+        fn fail_provider(&self, error: InterpreterCallError) {
             *self.provider_failure.borrow_mut() = Some(error);
         }
 
@@ -17517,26 +17857,39 @@ mod tests {
             Ok(())
         }
 
-        fn provider_call(
+        fn interpreter_call(
             &self,
-            provider: &str,
-            id: &str,
-            args: &str,
-        ) -> Result<ProviderCallResult, ProviderCallError> {
-            self.provider_calls.borrow_mut().push((
-                provider.to_owned(),
-                id.to_owned(),
-                args.to_owned(),
-            ));
+            request: &InterpreterCallRequest,
+        ) -> Result<InterpreterCallResult, InterpreterCallError> {
+            self.provider_calls.borrow_mut().push(request.clone());
             if let Some(error) = self.provider_failure.borrow().clone() {
                 return Err(error);
             }
-            Ok(self
+            let mut result = self
                 .provider_results
                 .borrow()
-                .get(provider)
+                .get(&request.provider)
                 .cloned()
-                .unwrap_or_default())
+                .unwrap_or_else(|| InterpreterCallResult {
+                    invocation_id: String::new(),
+                    provider_id: "ab".repeat(32),
+                    manifest_digest: "cd".repeat(32),
+                    data: json!(null),
+                    displays: Vec::new(),
+                    partial: false,
+                    watermark: None,
+                });
+            if result.invocation_id.is_empty() {
+                result.invocation_id = request.invocation_id.clone();
+            }
+            Ok(result)
+        }
+
+        fn interpreter_cancel(&self, invocation_id: &str) -> Result<(), InterpreterRpcError> {
+            self.provider_cancel_calls
+                .borrow_mut()
+                .push(invocation_id.to_owned());
+            Ok(())
         }
 
         fn session(&self) -> Option<SessionFile> {
@@ -17553,6 +17906,65 @@ mod tests {
 
         fn store_frecency(&self, entries: Vec<FrecencyEntry>) {
             *self.frecency.borrow_mut() = entries;
+        }
+    }
+
+    /// Manual async runner for Interpreter worker tests: requests stay pending
+    /// until the test pushes a result, so the running/cancel UI is observable.
+    struct ManualInterpreterRunner {
+        requests: RefCell<Vec<InterpreterWorkerRequest>>,
+        cancels: RefCell<Vec<String>>,
+        events: RefCell<VecDeque<InterpreterEvent>>,
+    }
+
+    impl ManualInterpreterRunner {
+        fn new() -> Rc<Self> {
+            Rc::new(Self {
+                requests: RefCell::new(Vec::new()),
+                cancels: RefCell::new(Vec::new()),
+                events: RefCell::new(VecDeque::new()),
+            })
+        }
+
+        fn push_finished(
+            &self,
+            invocation_id: &str,
+            result: Result<InterpreterCallResult, InterpreterCallError>,
+        ) {
+            let request = self
+                .requests
+                .borrow()
+                .iter()
+                .find(|request| request.request.invocation_id == invocation_id)
+                .cloned()
+                .expect("the request was submitted");
+            self.events
+                .borrow_mut()
+                .push_back(InterpreterEvent::Finished {
+                    owner_id: request.owner_id,
+                    key: request.key,
+                    fingerprint: request.fingerprint,
+                    invocation_id: invocation_id.to_owned(),
+                    result,
+                });
+        }
+    }
+
+    impl InterpreterRunner for ManualInterpreterRunner {
+        fn is_async(&self) -> bool {
+            true
+        }
+
+        fn submit(&self, request: InterpreterWorkerRequest) {
+            self.requests.borrow_mut().push(request);
+        }
+
+        fn cancel(&self, invocation_id: &str) {
+            self.cancels.borrow_mut().push(invocation_id.to_owned());
+        }
+
+        fn try_take(&self) -> Option<InterpreterEvent> {
+            self.events.borrow_mut().pop_front()
         }
     }
 
@@ -17586,6 +17998,19 @@ mod tests {
 
     fn mount(state: FolioState) -> Ui {
         mount_at_scale(state, Scale(100))
+    }
+
+    fn assert_invocation_id(id: &str) {
+        assert_eq!(
+            id.len(),
+            64,
+            "invocation_id is 32 bytes of lowercase hex: {id}"
+        );
+        assert!(
+            id.bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "invocation_id is lowercase hex: {id}"
+        );
     }
 
     fn mount_at_scale(state: FolioState, scale: Scale) -> Ui {
@@ -17702,6 +18127,8 @@ mod tests {
             source,
             snapshot,
             Rc::new(move || now_clock.get()),
+            None,
+            None,
             None,
             None,
         );
@@ -24972,14 +25399,13 @@ mod tests {
         ui.update();
 
         assert!(!state.palette_open.get_untracked());
-        assert_eq!(
-            source.provider_calls.borrow().as_slice(),
-            &[(
-                "wiki/transclude".to_owned(),
-                "p1".to_owned(),
-                "depth: 3".to_owned()
-            )]
-        );
+        let calls = source.provider_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].provider, "wiki/transclude");
+        assert_eq!(calls[0].input, json!({"id": "p1", "depth": 3}));
+        assert!(!calls[0].no_cache);
+        assert_invocation_id(&calls[0].invocation_id);
+        drop(calls);
         let expected =
             "# Alpha\n\n+expanded\n\n<!-- transclude cycle: p2 -->\n\nBeta / Beta label / shown\n";
         let requests = ui.take_requests();
@@ -24998,7 +25424,12 @@ mod tests {
     #[test]
     fn palette_copy_expanded_reports_a_transclude_failure_and_stays_open() {
         let source = FakeSource::new(&[("p1", "Alpha", "body")]);
-        source.fail_provider(ProviderCallError::Unavailable("offline".to_owned()));
+        source.fail_provider(InterpreterCallError::Unavailable {
+            code: Some(503),
+            contract_code: "interpreter_unavailable".to_owned(),
+            message: "offline".to_owned(),
+            transport: false,
+        });
         let state = FolioState::new(source, true);
         let mut ui = mount(state.clone());
         shortcut(&mut ui, "k");
@@ -27626,14 +28057,16 @@ mod tests {
         let state = FolioState::new(source.clone(), true);
         let mut ui = mount(state.clone());
 
-        assert_eq!(
-            source.provider_calls.borrow().as_slice(),
-            &[("wiki/backlinks".to_owned(), "p1".to_owned(), String::new())],
-            "the page's ContentId and raw args are passed to the provider"
-        );
+        let calls = source.provider_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].provider, "wiki/backlinks");
+        assert_eq!(calls[0].input, json!({"id": "p1"}));
+        assert!(!calls[0].no_cache);
+        assert_invocation_id(&calls[0].invocation_id);
+        drop(calls);
         let text = visible_text();
-        assert!(text.contains("# Links"), "{text}");
-        assert!(text.contains("- [[Two]]"), "{text}");
+        assert!(text.contains("Links"), "{text}");
+        assert!(text.contains("Two"), "{text}");
         assert!(
             text.contains("wiki"),
             "the provider name is on the cap: {text}"
@@ -27661,8 +28094,8 @@ mod tests {
     #[test]
     fn an_interpreter_error_and_unavailable_provider_show_a_quiet_line_with_only_rerun() {
         let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/nope()]\n")]);
-        source.fail_provider(ProviderCallError::Failed {
-            code: Some(-32602),
+        source.fail_provider(InterpreterCallError::Provider {
+            code: "not_found".to_owned(),
             message: "unknown Wiki provider \"wiki/nope\"".to_owned(),
         });
         let state = FolioState::new(source.clone(), true);
@@ -27674,7 +28107,10 @@ mod tests {
             text.contains("nope"),
             "the provider kind is split like the success cap: {text}"
         );
-        assert!(text.contains("-32602"), "the error code is shown: {text}");
+        assert!(
+            text.contains("not_found"),
+            "the error code is shown: {text}"
+        );
         assert!(
             text.contains("unknown Wiki provider"),
             "the provider's short message is shown: {text}"
@@ -27705,7 +28141,12 @@ mod tests {
         ui.update();
 
         let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
-        source.fail_provider(ProviderCallError::Unavailable("not connected".to_owned()));
+        source.fail_provider(InterpreterCallError::Unavailable {
+            code: Some(503),
+            contract_code: "interpreter_unavailable".to_owned(),
+            message: "not connected".to_owned(),
+            transport: false,
+        });
         let state = FolioState::new(source.clone(), true);
         let mut ui = mount(state.clone());
         let text = visible_text();
@@ -27738,6 +28179,14 @@ mod tests {
             2,
             "the rerun icon calls the provider again"
         );
+        assert!(
+            !source.provider_calls.borrow()[0].no_cache,
+            "the first call uses the provider cache"
+        );
+        assert!(
+            source.provider_calls.borrow()[1].no_cache,
+            "an explicit rerun passes no_cache: true"
+        );
         let text = visible_text();
         assert!(text.contains("new outline"), "{text}");
         assert!(!text.contains("old outline"), "{text}");
@@ -27750,14 +28199,11 @@ mod tests {
         source.set_provider_result("wiki/backlinks", "result", "text/plain");
         let state = FolioState::new(source.clone(), true);
         let mut ui = mount(state.clone());
-        assert_eq!(
-            source.provider_calls.borrow().as_slice(),
-            &[(
-                "wiki/backlinks".to_owned(),
-                "p1".to_owned(),
-                "a: 1".to_owned()
-            )]
-        );
+        let calls = source.provider_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].provider, "wiki/backlinks");
+        assert_eq!(calls[0].input, json!({"id": "p1"}));
+        drop(calls);
         let buffer = buffer_of(&state, "p1");
         let body = buffer.text.get_untracked();
         let edited = format!("{body}more\n");
@@ -27776,7 +28222,7 @@ mod tests {
             2,
             "the save changes the page revision and re-runs the provider"
         );
-        assert_eq!(source.provider_calls.borrow()[1].2, "a: 1");
+        assert_eq!(source.provider_calls.borrow()[1].input, json!({"id": "p1"}));
 
         let first = EmbedRef::Interpreter {
             provider: "wiki/backlinks".to_owned(),
@@ -27796,33 +28242,60 @@ mod tests {
     }
 
     #[test]
-    fn interpreter_display_media_types_are_rendered_without_extra_chrome() {
-        let source = FakeSource::new(&[(
-            "p1",
-            "One",
-            "intro\n\n![demo/plain()]\n\n![demo/json()]\n\n![demo/blob()]\n",
-        )]);
-        source.set_provider_result("demo/plain", "plain text", "text/plain");
-        source.set_provider_result("demo/json", "{\"a\":1}", "application/json");
-        source.set_provider_result("demo/blob", "binary-ish", "application/x-demo");
+    fn interpreter_displays_render_text_markdown_and_images_in_order() {
+        use base64::Engine as _;
+
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGP4z8AARww4OQD1MQv1NXv7ggAAAABJRU5ErkJggg==")
+            .expect("fixture png");
+        let source =
+            FakeSource::new(&[("p1", "One", "intro\n\n![demo/mixed()]\n\n![demo/data()]\n")]);
+        source.set_provider_displays(
+            "demo/mixed",
+            vec![
+                InterpreterDisplay::Text {
+                    media_type: "text/plain".to_owned(),
+                    text: "plain text".to_owned(),
+                },
+                InterpreterDisplay::Text {
+                    media_type: "text/markdown".to_owned(),
+                    text: "# heading\n\n- item".to_owned(),
+                },
+                InterpreterDisplay::Image {
+                    media_type: "image/png".to_owned(),
+                    bytes: Arc::from(png.into_boxed_slice()),
+                    alt: Some("graph".to_owned()),
+                },
+            ],
+            json!({"pages": []}),
+            true,
+            Some("w1".to_owned()),
+        );
+        source.set_provider_displays("demo/data", Vec::new(), json!({"answer": 42}), false, None);
         let state = FolioState::new(source.clone(), true);
         let mut ui = mount(state.clone());
         let text = visible_text();
         assert!(text.contains("plain text"), "{text}");
-        assert!(text.contains("{\"a\":1}"), "{text}");
-        assert!(text.contains("binary-ish"), "{text}");
+        assert!(text.contains("heading"), "{text}");
+        assert!(text.contains("item"), "{text}");
         assert!(
-            text.contains("application/x-demo"),
-            "an unknown media type is shown with its type name: {text}"
+            text.contains("\"answer\": 42"),
+            "empty displays fall back to the pretty data JSON: {text}"
         );
-        assert!(
-            !text.contains("text/plain"),
-            "no media type for plain: {text}"
-        );
-        assert!(
-            !text.contains("application/json"),
-            "no media type for json: {text}"
-        );
+        assert!(text.contains("一部"), "partial is marked: {text}");
+        assert!(text.contains("w1"), "the watermark is shown: {text}");
+        let images = with_doc(|document| {
+            let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+            let mut count = 0;
+            while let Some(id) = stack.pop() {
+                if matches!(document.nodes[id].kind, NodeKind::Image(_)) {
+                    count += 1;
+                }
+                stack.extend(document.nodes[id].children.iter().copied());
+            }
+            count
+        });
+        assert!(images >= 1, "the base64 image is drawn");
         ui.update();
     }
 
@@ -27887,6 +28360,106 @@ mod tests {
             "a complete answer is unmarked: {text}"
         );
         ui.update();
+    }
+
+    #[test]
+    fn an_interpreter_block_shows_running_and_cancel_uses_interpreter_cancel() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
+        let runner = ManualInterpreterRunner::new();
+        let state = FolioState::new_with_interpreter_runner(source.clone(), true, runner.clone());
+        let mut ui = mount(state.clone());
+        let text = visible_text();
+        assert!(text.contains("実行中"), "{text}");
+        assert!(
+            text.contains(&icons::CLOSE.ch.to_string()),
+            "the running block offers cancel: {text}"
+        );
+        assert_eq!(
+            source.provider_calls.borrow().len(),
+            0,
+            "the UI thread does not block on the provider"
+        );
+        let request = runner.requests.borrow()[0].clone();
+        assert_eq!(request.request.provider, "wiki/backlinks");
+        assert_eq!(request.request.input, json!({"id": "p1"}));
+        assert!(!request.request.no_cache);
+        assert_invocation_id(&request.request.invocation_id);
+        let invocation_id = request.request.invocation_id.clone();
+        click_icon_button(&mut ui, &icons::CLOSE.ch.to_string());
+        assert_eq!(
+            runner.cancels.borrow().as_slice(),
+            std::slice::from_ref(&invocation_id)
+        );
+        runner.push_finished(&invocation_id, Err(InterpreterCallError::Cancelled));
+        state.pump_interpreter_events();
+        ui.update();
+        let text = visible_text();
+        assert!(text.contains("キャンセルしました"), "{text}");
+        assert!(!text.contains("実行中"), "{text}");
+        assert!(
+            text.contains(&icons::REFRESH.ch.to_string()),
+            "rerun remains available after cancel: {text}"
+        );
+    }
+
+    #[test]
+    fn an_async_interpreter_result_and_mismatch_update_the_block() {
+        let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
+        let runner = ManualInterpreterRunner::new();
+        let state = FolioState::new_with_interpreter_runner(source.clone(), true, runner.clone());
+        let mut ui = mount(state.clone());
+        let invocation_id = runner.requests.borrow()[0].request.invocation_id.clone();
+        runner.push_finished(
+            &invocation_id,
+            Ok(InterpreterCallResult {
+                invocation_id: invocation_id.clone(),
+                provider_id: "ab".repeat(32),
+                manifest_digest: "cd".repeat(32),
+                data: json!({"pages": []}),
+                displays: vec![
+                    InterpreterDisplay::Text {
+                        media_type: "text/plain".to_owned(),
+                        text: "async result".to_owned(),
+                    },
+                    InterpreterDisplay::Fallback {
+                        media_type: "image/png".to_owned(),
+                        text: "画像を表示できません".to_owned(),
+                    },
+                ],
+                partial: true,
+                watermark: Some("w9".to_owned()),
+            }),
+        );
+        state.pump_interpreter_events();
+        ui.update();
+        let text = visible_text();
+        assert!(text.contains("async result"), "{text}");
+        assert!(text.contains("画像を表示できません"), "{text}");
+        assert!(text.contains("一部"), "{text}");
+        assert!(text.contains("w9"), "{text}");
+
+        click_icon_button(&mut ui, &icons::REFRESH.ch.to_string());
+        ui.update();
+        assert_eq!(
+            runner.requests.borrow().len(),
+            2,
+            "rerun submits another call"
+        );
+        let second = runner.requests.borrow()[1].clone();
+        assert!(second.request.no_cache, "rerun passes no_cache: true");
+        assert_invocation_id(&second.request.invocation_id);
+        runner.push_finished(
+            &second.request.invocation_id,
+            Err(InterpreterCallError::Mismatch {
+                code: Some(409),
+                message: "manifest changed".to_owned(),
+            }),
+        );
+        state.pump_interpreter_events();
+        ui.update();
+        let text = visible_text();
+        assert!(text.contains("定義が更新されました"), "{text}");
+        assert!(text.contains("再実行してください"), "{text}");
     }
 
     #[test]

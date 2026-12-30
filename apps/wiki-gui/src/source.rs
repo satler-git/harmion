@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::save_worker::SaveTransport;
@@ -807,6 +808,9 @@ struct RpcFailure {
     deletion_conflict: bool,
     /// The JSON-RPC error code, when the server answered with an error.
     code: Option<i64>,
+    /// The Interpreter v2 contract code carried in `error.data.code`
+    /// (for example `interpreter_mismatch` or `interpreter_cancelled`).
+    contract_code: Option<Box<str>>,
     /// The server's `data.transient` flag, when it described the failure as
     /// temporary or permanent. Transports are transient without it.
     transient: Option<bool>,
@@ -820,6 +824,7 @@ impl RpcFailure {
             conflict: None,
             deletion_conflict: false,
             code: None,
+            contract_code: None,
             transient: None,
         }
     }
@@ -831,6 +836,11 @@ impl RpcFailure {
             conflict: conflict_from_error(error),
             deletion_conflict: is_deletion_conflict_error(error),
             code: error.get("code").and_then(Value::as_i64),
+            contract_code: error
+                .get("data")
+                .and_then(|data| data.get("code"))
+                .and_then(Value::as_str)
+                .map(Box::from),
             transient: error
                 .get("data")
                 .and_then(|data| data.get("transient"))
@@ -856,10 +866,19 @@ fn rpc_detailed(method: &str, params: Value) -> Result<Value, RpcFailure> {
 }
 
 fn rpc_detailed_at(path: &str, method: &str, params: Value) -> Result<Value, RpcFailure> {
+    rpc_detailed_at_timeout(path, method, params, Duration::from_secs(5))
+}
+
+fn rpc_detailed_at_timeout(
+    path: &str,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, RpcFailure> {
     let mut stream = UnixStream::connect(path)
         .map_err(|error| RpcFailure::unhealthy(format!("connect {path}: {error}")))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(timeout))
         .map_err(|error| RpcFailure::unhealthy(error.to_string()))?;
     let request = json!({ "id": 1, "method": method, "params": params });
     let mut bytes =
@@ -949,31 +968,673 @@ pub(crate) fn load_summaries() -> Result<Vec<Summary>, String> {
 }
 
 // ---------------------------------------------------------------------------
-// WikiSource
+// Interpreter v2 (contracts/interpreter-v2.md)
 // ---------------------------------------------------------------------------
 
-/// The display payload of one Interpreter call (`provider_call`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ProviderCallResult {
-    pub(crate) display: String,
-    pub(crate) media_type: String,
-    pub(crate) data: Value,
-    pub(crate) partial: bool,
+/// The largest decoded image a display may carry. Images are held in memory
+/// with the embed cache, so an oversized payload falls back to a quiet row
+/// instead of pinning memory.
+const MAX_INTERPRETER_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// One provider entry from `interpreter-list` or `interpreter-describe`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub(crate) struct InterpreterProvider {
+    #[serde(default)]
+    pub(crate) provider_id: String,
+    #[serde(default)]
+    pub(crate) owner_app_id: String,
+    #[serde(default)]
+    pub(crate) owner_app_name: Option<String>,
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) contract_version: u32,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) reads: Vec<String>,
+    #[serde(default)]
+    pub(crate) manifest_digest: String,
+    #[serde(default)]
+    pub(crate) status: String,
+    #[serde(default)]
+    pub(crate) connected: bool,
+    #[serde(default)]
+    pub(crate) max_concurrency: Option<u32>,
+    #[serde(default)]
+    pub(crate) input_schema: Option<Value>,
+    #[serde(default)]
+    pub(crate) output_schema: Option<Value>,
+    #[serde(default)]
+    pub(crate) examples: Option<Value>,
+    #[serde(default)]
+    pub(crate) runtime: Option<Value>,
+    #[serde(default)]
+    pub(crate) approved_at: Option<String>,
 }
 
-/// Why an Interpreter call did not produce a display. The provider being
-/// unreachable is distinct from a provider error: the former shows 「未接続」,
-/// the latter its short message. Neither is a connection failure of the wiki
-/// server itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ProviderCallError {
-    /// The provider could not be reached (transport failure or 503).
-    Unavailable(String),
-    /// The provider answered with a JSON-RPC error. `code` is the server's
-    /// error code when it sent one; the message is kept for the quiet inline
-    /// detail and the stderr log.
-    Failed { code: Option<i64>, message: String },
+/// The snapshot returned by `interpreter-list`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub(crate) struct InterpreterList {
+    #[serde(default)]
+    pub(crate) watch_epoch: String,
+    #[serde(default)]
+    pub(crate) sequence: String,
+    #[serde(default)]
+    pub(crate) providers: Vec<InterpreterProvider>,
 }
+
+/// The parameters of `interpreter-watch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InterpreterWatchRequest {
+    pub(crate) watch_epoch: String,
+    pub(crate) since_sequence: String,
+    pub(crate) wait_ms: Option<u64>,
+}
+
+/// The response of `interpreter-watch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct InterpreterWatch {
+    #[serde(default)]
+    pub(crate) reset_required: bool,
+    #[serde(default)]
+    pub(crate) watch_epoch: String,
+    #[serde(default)]
+    pub(crate) sequence: String,
+    #[serde(default)]
+    pub(crate) changed: bool,
+}
+
+/// One decoded `displays[]` entry. Unknown media types and malformed images
+/// become a safe [`InterpreterDisplay::Fallback`] instead of failing the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InterpreterDisplay {
+    Text {
+        media_type: String,
+        text: String,
+    },
+    Image {
+        media_type: String,
+        bytes: Arc<[u8]>,
+        alt: Option<String>,
+    },
+    Fallback {
+        media_type: String,
+        text: String,
+    },
+}
+
+/// Decode a `displays` array. Missing or non-array values mean an empty array
+/// (the caller falls back to `data`). No input can panic or fail the call.
+pub(crate) fn parse_interpreter_displays(value: Option<&Value>) -> Vec<InterpreterDisplay> {
+    let Some(Value::Array(items)) = value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| {
+            let media_type = item
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let alt = item
+                .get("alt")
+                .and_then(Value::as_str)
+                .map(|alt| alt.chars().take(256).collect::<String>());
+            match media_type.as_str() {
+                "text/plain" | "text/markdown" => match item.get("text").and_then(Value::as_str) {
+                    Some(text) => InterpreterDisplay::Text {
+                        media_type,
+                        text: text.to_owned(),
+                    },
+                    None => InterpreterDisplay::Fallback {
+                        media_type,
+                        text: "本文がありません".to_owned(),
+                    },
+                },
+                "image/png" | "image/jpeg" | "image/webp" => {
+                    if item.get("encoding").and_then(Value::as_str) != Some("base64") {
+                        return InterpreterDisplay::Fallback {
+                            media_type,
+                            text: "画像の形式を解釈できません".to_owned(),
+                        };
+                    }
+                    let Some(data) = item.get("data").and_then(Value::as_str) else {
+                        return InterpreterDisplay::Fallback {
+                            media_type,
+                            text: "画像がありません".to_owned(),
+                        };
+                    };
+                    use base64::Engine as _;
+                    match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
+                        Ok(bytes)
+                            if !bytes.is_empty() && bytes.len() <= MAX_INTERPRETER_IMAGE_BYTES =>
+                        {
+                            InterpreterDisplay::Image {
+                                media_type,
+                                bytes: Arc::from(bytes),
+                                alt,
+                            }
+                        }
+                        Ok(bytes) if bytes.is_empty() => InterpreterDisplay::Fallback {
+                            media_type,
+                            text: "画像がありません".to_owned(),
+                        },
+                        Ok(_) => InterpreterDisplay::Fallback {
+                            media_type,
+                            text: "画像が大きすぎます".to_owned(),
+                        },
+                        Err(_) => InterpreterDisplay::Fallback {
+                            media_type,
+                            text: "画像を表示できません".to_owned(),
+                        },
+                    }
+                }
+                _ => {
+                    // HTML, SVG and any other non-allowlisted type are never
+                    // interpreted as markup: keep the type label and plain text.
+                    let text = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| "表示できない形式です".to_owned());
+                    InterpreterDisplay::Fallback { media_type, text }
+                }
+            }
+        })
+        .collect()
+}
+
+/// One `interpreter-call` request. `invocation_id` is generated by the client
+/// so a running call can be cancelled from another connection.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct InterpreterCallRequest {
+    pub(crate) invocation_id: String,
+    pub(crate) provider: String,
+    pub(crate) input: Value,
+    pub(crate) no_cache: bool,
+}
+
+/// A successful `interpreter-call` result (status `ok`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct InterpreterCallResult {
+    pub(crate) invocation_id: String,
+    pub(crate) provider_id: String,
+    pub(crate) manifest_digest: String,
+    pub(crate) data: Value,
+    pub(crate) displays: Vec<InterpreterDisplay>,
+    pub(crate) partial: bool,
+    pub(crate) watermark: Option<String>,
+}
+
+/// Why an Interpreter call did not produce a result. The provider being
+/// unreachable is distinct from a provider error and from a contract-level
+/// rejection; the UI maps each variant to a quiet state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InterpreterCallError {
+    /// The provider could not be reached (transport failure or 503
+    /// `interpreter_unavailable`). `transport` distinguishes a broken
+    /// connection from a healthy server answering an outage.
+    Unavailable {
+        code: Option<i64>,
+        contract_code: String,
+        message: String,
+        transport: bool,
+    },
+    /// 409 `interpreter_mismatch`: the cached description was refreshed.
+    Mismatch { code: Option<i64>, message: String },
+    /// 409 `interpreter_cancelled`: a natural cancellation, not an error.
+    Cancelled,
+    /// The provider answered `status: "error"`.
+    Provider { code: String, message: String },
+    /// Another contract failure (429 capacity, 503 buffer exhausted, 502
+    /// invalid response, 504 timeout, 403, 404, 413, 400, ...).
+    Failed {
+        code: Option<i64>,
+        contract_code: String,
+        message: String,
+    },
+}
+
+impl InterpreterCallError {
+    /// Whether this failure says the connection itself is unhealthy.
+    pub(crate) fn affects_status(&self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable {
+                transport: true,
+                ..
+            }
+        )
+    }
+
+    fn from_rpc(error: InterpreterRpcError) -> Self {
+        if error.affects_status {
+            return Self::Unavailable {
+                code: error.code,
+                contract_code: "interpreter_unavailable".to_owned(),
+                message: error.message,
+                transport: true,
+            };
+        }
+        match error.contract_code.as_str() {
+            "interpreter_cancelled" => Self::Cancelled,
+            "interpreter_mismatch" => Self::Mismatch {
+                code: error.code,
+                message: error.message,
+            },
+            "interpreter_unavailable" => Self::Unavailable {
+                code: error.code,
+                contract_code: error.contract_code,
+                message: error.message,
+                transport: false,
+            },
+            _ => Self::Failed {
+                code: error.code,
+                contract_code: error.contract_code,
+                message: error.message,
+            },
+        }
+    }
+}
+
+/// A JSON-RPC failure of the Interpreter control RPCs (`list`, `describe`,
+/// `watch`, `cancel`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InterpreterRpcError {
+    pub(crate) code: Option<i64>,
+    pub(crate) contract_code: String,
+    pub(crate) message: String,
+    pub(crate) affects_status: bool,
+}
+
+impl InterpreterRpcError {
+    #[allow(dead_code)]
+    fn unsupported() -> Self {
+        Self {
+            code: Some(501),
+            contract_code: "unsupported".to_owned(),
+            message: "Interpreter RPC is not supported by this server".to_owned(),
+            affects_status: false,
+        }
+    }
+
+    pub(crate) fn is_unsupported(&self) -> bool {
+        self.code == Some(501) || self.contract_code == "unsupported"
+    }
+}
+
+fn default_contract_code(code: Option<i64>) -> String {
+    match code {
+        Some(400) => "invalid_request",
+        Some(401) => "unauthenticated",
+        Some(403) => "forbidden",
+        Some(404) => "not_found",
+        Some(409) => "conflict",
+        Some(413) => "interpreter_input_too_large",
+        Some(429) => "interpreter_capacity",
+        Some(501) => "unsupported",
+        Some(502) => "interpreter_invalid_response",
+        Some(503) => "interpreter_unavailable",
+        Some(504) => "interpreter_timeout",
+        _ => "interpreter_error",
+    }
+    .to_owned()
+}
+
+fn interpreter_rpc_error(failure: RpcFailure) -> InterpreterRpcError {
+    let contract_code = failure
+        .contract_code
+        .as_deref()
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_contract_code(failure.code));
+    InterpreterRpcError {
+        code: failure.code,
+        contract_code,
+        message: failure.message,
+        affects_status: failure.affects_status,
+    }
+}
+
+fn interpreter_invalid_response(message: impl Into<String>) -> InterpreterRpcError {
+    InterpreterRpcError {
+        code: Some(502),
+        contract_code: "interpreter_invalid_response".to_owned(),
+        message: message.into(),
+        affects_status: false,
+    }
+}
+
+/// Blocking Interpreter v2 client over the local UDS bridge. It is `Send +
+/// Sync` so a background worker can call and cancel without blocking the UI
+/// thread, and it remembers the latest `describe`/`list` entries so every call
+/// pins `provider_id` + `manifest_digest` (contract §4.3).
+pub(crate) struct RpcInterpreterTransport {
+    socket: String,
+    providers: Mutex<BTreeMap<String, InterpreterProvider>>,
+    legacy: AtomicBool,
+}
+
+const INTERPRETER_CALL_TIMEOUT: Duration = Duration::from_secs(130);
+const INTERPRETER_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl RpcInterpreterTransport {
+    pub(crate) fn new(socket: String) -> Self {
+        Self {
+            socket,
+            providers: Mutex::new(BTreeMap::new()),
+            legacy: AtomicBool::new(false),
+        }
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, InterpreterRpcError> {
+        rpc_detailed_at_timeout(&self.socket, method, params, timeout)
+            .map_err(interpreter_rpc_error)
+    }
+
+    fn remember_provider(&self, provider: &InterpreterProvider) {
+        if provider.name.is_empty() {
+            return;
+        }
+        self.providers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(provider.name.clone(), provider.clone());
+    }
+
+    fn cached_provider(&self, name: &str) -> Option<InterpreterProvider> {
+        self.providers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    fn describe_remote(&self, name: &str) -> Result<InterpreterProvider, InterpreterRpcError> {
+        let value = self.request(
+            "interpreter-describe",
+            json!({ "name": name }),
+            INTERPRETER_CONTROL_TIMEOUT,
+        )?;
+        let provider: InterpreterProvider = serde_json::from_value(value).map_err(|error| {
+            interpreter_invalid_response(format!("interpreter-describe の解釈に失敗: {error}"))
+        })?;
+        self.remember_provider(&provider);
+        Ok(provider)
+    }
+
+    fn resolve_provider(&self, name: &str) -> Result<InterpreterProvider, InterpreterRpcError> {
+        if let Some(provider) = self.cached_provider(name) {
+            return Ok(provider);
+        }
+        self.describe_remote(name)
+    }
+
+    fn parse_call_response(
+        &self,
+        value: Value,
+        request: &InterpreterCallRequest,
+    ) -> Result<InterpreterCallResult, InterpreterCallError> {
+        match value.get("status").and_then(Value::as_str) {
+            Some("error") => {
+                let error = value.get("error").cloned().unwrap_or(Value::Null);
+                let code = error
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("interpreter_error")
+                    .to_owned();
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("実行できませんでした")
+                    .to_owned();
+                Err(InterpreterCallError::Provider { code, message })
+            }
+            Some("ok") => {
+                let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+                Ok(InterpreterCallResult {
+                    invocation_id: text("invocation_id")
+                        .unwrap_or_else(|| request.invocation_id.clone()),
+                    provider_id: text("provider_id").unwrap_or_default(),
+                    manifest_digest: text("manifest_digest").unwrap_or_default(),
+                    data: value.get("data").cloned().unwrap_or(Value::Null),
+                    displays: parse_interpreter_displays(value.get("displays")),
+                    partial: value
+                        .get("partial")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    watermark: text("watermark"),
+                })
+            }
+            _ => Err(InterpreterCallError::Failed {
+                code: Some(502),
+                contract_code: "interpreter_invalid_response".to_owned(),
+                message: "interpreter-call の status を解釈できません".to_owned(),
+            }),
+        }
+    }
+
+    /// Local non-node `wiki-server` has no node-backed Interpreter v2 bridge
+    /// (it answers 501 `unsupported`). Fall back to its local `provider_call`
+    /// shape so the built-in Wiki providers keep working.
+    fn legacy_call(
+        &self,
+        request: &InterpreterCallRequest,
+    ) -> Result<InterpreterCallResult, InterpreterCallError> {
+        let mut params = json!({
+            "name": request.provider,
+            "id": request
+                .input
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            "args": "",
+        });
+        if let Some(depth) = request.input.get("depth").and_then(Value::as_u64) {
+            params["depth"] = json!(depth);
+        }
+        let value = match rpc_detailed_at_timeout(
+            &self.socket,
+            "provider_call",
+            params,
+            INTERPRETER_CONTROL_TIMEOUT,
+        ) {
+            Ok(value) => value,
+            Err(failure) => {
+                return Err(InterpreterCallError::from_rpc(interpreter_rpc_error(
+                    failure,
+                )));
+            }
+        };
+        if value.get("status").and_then(Value::as_str) == Some("error") {
+            let error = value.get("error").cloned().unwrap_or(Value::Null);
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("interpreter_error")
+                .to_owned();
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("実行できませんでした")
+                .to_owned();
+            return Err(InterpreterCallError::Provider { code, message });
+        }
+        let mut displays = parse_interpreter_displays(value.get("displays"));
+        if displays.is_empty()
+            && let Some(display) = value.get("display").and_then(Value::as_str)
+        {
+            let media_type = value
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("text/plain")
+                .to_owned();
+            displays.push(match media_type.as_str() {
+                "text/plain" | "text/markdown" => InterpreterDisplay::Text {
+                    media_type,
+                    text: display.to_owned(),
+                },
+                _ => InterpreterDisplay::Fallback {
+                    media_type,
+                    text: display.to_owned(),
+                },
+            });
+        }
+        Ok(InterpreterCallResult {
+            invocation_id: request.invocation_id.clone(),
+            provider_id: String::new(),
+            manifest_digest: String::new(),
+            data: value.get("data").cloned().unwrap_or(Value::Null),
+            displays,
+            partial: value
+                .get("partial")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            watermark: None,
+        })
+    }
+}
+
+impl InterpreterTransport for RpcInterpreterTransport {
+    fn list(&self) -> Result<InterpreterList, InterpreterRpcError> {
+        let value = self.request("interpreter-list", json!({}), INTERPRETER_CONTROL_TIMEOUT)?;
+        let list: InterpreterList = serde_json::from_value(value).map_err(|error| {
+            interpreter_invalid_response(format!("interpreter-list の解釈に失敗: {error}"))
+        })?;
+        for provider in &list.providers {
+            self.remember_provider(provider);
+        }
+        Ok(list)
+    }
+
+    fn describe(&self, name: &str) -> Result<InterpreterProvider, InterpreterRpcError> {
+        self.describe_remote(name)
+    }
+
+    fn call(
+        &self,
+        request: &InterpreterCallRequest,
+    ) -> Result<InterpreterCallResult, InterpreterCallError> {
+        if self.legacy.load(Ordering::Relaxed) {
+            return self.legacy_call(request);
+        }
+        let provider = match self.resolve_provider(&request.provider) {
+            Ok(provider) => provider,
+            Err(error) if error.is_unsupported() => {
+                self.legacy.store(true, Ordering::Relaxed);
+                return self.legacy_call(request);
+            }
+            Err(error) => return Err(InterpreterCallError::from_rpc(error)),
+        };
+        let params = json!({
+            "invocation_id": request.invocation_id,
+            "provider": request.provider,
+            "provider_id": provider.provider_id,
+            "manifest_digest": provider.manifest_digest,
+            "input": request.input,
+            "no_cache": request.no_cache,
+        });
+        match rpc_detailed_at_timeout(
+            &self.socket,
+            "interpreter-call",
+            params,
+            INTERPRETER_CALL_TIMEOUT,
+        ) {
+            Ok(value) => self.parse_call_response(value, request),
+            Err(failure) if failure.code == Some(501) => {
+                self.legacy.store(true, Ordering::Relaxed);
+                self.legacy_call(request)
+            }
+            Err(failure) => {
+                let contract_code = failure
+                    .contract_code
+                    .as_deref()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| default_contract_code(failure.code));
+                if contract_code == "interpreter_mismatch" {
+                    // The pinned registration moved. Refresh the cached
+                    // description so the next run uses the new digest.
+                    let _ = self.describe_remote(&request.provider);
+                    return Err(InterpreterCallError::Mismatch {
+                        code: failure.code,
+                        message: failure.message,
+                    });
+                }
+                if contract_code == "interpreter_cancelled" {
+                    return Err(InterpreterCallError::Cancelled);
+                }
+                Err(InterpreterCallError::from_rpc(interpreter_rpc_error(
+                    failure,
+                )))
+            }
+        }
+    }
+
+    fn cancel(&self, invocation_id: &str) -> Result<(), InterpreterRpcError> {
+        let value = self.request(
+            "interpreter-cancel",
+            json!({ "invocation_id": invocation_id }),
+            INTERPRETER_CONTROL_TIMEOUT,
+        )?;
+        if value.get("cancelled").and_then(Value::as_bool) == Some(true) {
+            Ok(())
+        } else {
+            Err(InterpreterRpcError {
+                code: None,
+                contract_code: "interpreter_error".to_owned(),
+                message: "キャンセルできませんでした".to_owned(),
+                affects_status: false,
+            })
+        }
+    }
+
+    fn watch(
+        &self,
+        request: &InterpreterWatchRequest,
+    ) -> Result<InterpreterWatch, InterpreterRpcError> {
+        let wait_ms = request.wait_ms.unwrap_or(20_000).min(20_000);
+        let value = self.request(
+            "interpreter-watch",
+            json!({
+                "watch_epoch": request.watch_epoch,
+                "since_sequence": request.since_sequence,
+                "wait_ms": wait_ms,
+            }),
+            Duration::from_millis(wait_ms.saturating_add(5_000)),
+        )?;
+        serde_json::from_value(value).map_err(|error| {
+            interpreter_invalid_response(format!("interpreter-watch の解釈に失敗: {error}"))
+        })
+    }
+}
+
+/// Blocking Interpreter v2 transport used by the background call/watch workers.
+pub(crate) trait InterpreterTransport: Send + Sync {
+    fn list(&self) -> Result<InterpreterList, InterpreterRpcError>;
+    #[allow(dead_code)]
+    fn describe(&self, name: &str) -> Result<InterpreterProvider, InterpreterRpcError>;
+    fn call(
+        &self,
+        request: &InterpreterCallRequest,
+    ) -> Result<InterpreterCallResult, InterpreterCallError>;
+    fn cancel(&self, invocation_id: &str) -> Result<(), InterpreterRpcError>;
+    fn watch(
+        &self,
+        request: &InterpreterWatchRequest,
+    ) -> Result<InterpreterWatch, InterpreterRpcError>;
+}
+
+// ---------------------------------------------------------------------------
+// WikiSource
+// ---------------------------------------------------------------------------
 
 pub(crate) trait WikiSource {
     /// Stable identity of the connected store. Cached bases and the write log
@@ -1079,16 +1740,41 @@ pub(crate) trait WikiSource {
     /// 409 carries the structured conflict so the caller can tell it apart
     /// from a transport failure.
     fn delete(&self, id: &str, rev: u64) -> Result<(), SourceError>;
-    /// Calls one Interpreter provider for the page `id` with its raw `args`.
-    /// The local providers use `id`; the raw args are forwarded for future
-    /// providers (only a `depth:` argument is interpreted locally, for
-    /// `wiki/transclude`).
-    fn provider_call(
+    /// Fetches the visible Interpreter providers (`interpreter-list`).
+    #[allow(dead_code)]
+    fn interpreter_list(&self) -> Result<InterpreterList, InterpreterRpcError> {
+        Err(InterpreterRpcError::unsupported())
+    }
+    /// Fetches one provider description by name (`interpreter-describe`).
+    #[allow(dead_code)]
+    fn interpreter_describe(
         &self,
-        provider: &str,
-        id: &str,
-        args: &str,
-    ) -> Result<ProviderCallResult, ProviderCallError>;
+        _name: &str,
+    ) -> Result<InterpreterProvider, InterpreterRpcError> {
+        Err(InterpreterRpcError::unsupported())
+    }
+    /// Calls one Interpreter provider with a pinned provider identity.
+    fn interpreter_call(
+        &self,
+        request: &InterpreterCallRequest,
+    ) -> Result<InterpreterCallResult, InterpreterCallError>;
+    /// Cancels a running invocation from another connection.
+    #[allow(dead_code)]
+    fn interpreter_cancel(&self, _invocation_id: &str) -> Result<(), InterpreterRpcError> {
+        Err(InterpreterRpcError::unsupported())
+    }
+    /// Long-polls for provider list changes (`interpreter-watch`).
+    #[allow(dead_code)]
+    fn interpreter_watch(
+        &self,
+        _request: &InterpreterWatchRequest,
+    ) -> Result<InterpreterWatch, InterpreterRpcError> {
+        Err(InterpreterRpcError::unsupported())
+    }
+    /// A `Send + Sync` transport for the background Interpreter workers.
+    fn interpreter_transport(&self) -> Option<Arc<dyn InterpreterTransport>> {
+        None
+    }
     fn session(&self) -> Option<SessionFile>;
     fn store_session(&self, session: SessionFile);
     /// The palette frecency recorded in the cache (D-54).
@@ -1163,6 +1849,7 @@ pub(crate) struct LocalSource {
     /// loading forever and the entry just recorded is never the one evicted.
     attachment_failures: RefCell<BTreeMap<(String, String), (u64, AttachmentFailure)>>,
     socket: String,
+    interpreter: Arc<RpcInterpreterTransport>,
     status: Cell<Source>,
 }
 
@@ -1297,6 +1984,7 @@ impl LocalSource {
             attachment_cache: RefCell::new(BTreeMap::new()),
             attachment_clock: Cell::new(0),
             attachment_failures: RefCell::new(BTreeMap::new()),
+            interpreter: Arc::new(RpcInterpreterTransport::new(socket.clone())),
             socket,
             status: Cell::new(status),
         }
@@ -2112,73 +2800,93 @@ impl WikiSource for LocalSource {
         Ok(())
     }
 
-    fn provider_call(
-        &self,
-        provider: &str,
-        id: &str,
-        args: &str,
-    ) -> Result<ProviderCallResult, ProviderCallError> {
-        let mut params = json!({
-            "name": provider,
-            "id": id,
-            "args": args,
-        });
-        if let Some(depth) = interpreter_depth(args) {
-            params["depth"] = json!(depth);
-        }
-        match rpc_detailed_at(&self.socket, "provider_call", params) {
-            Ok(value) => {
+    fn interpreter_list(&self) -> Result<InterpreterList, InterpreterRpcError> {
+        match self.interpreter.list() {
+            Ok(list) => {
                 self.mark_connected();
-                let display = value
-                    .get("display")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let media_type = value
-                    .get("media_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("text/plain")
-                    .to_owned();
-                let data = value.get("data").cloned().unwrap_or(Value::Null);
-                let partial = value
-                    .get("partial")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                Ok(ProviderCallResult {
-                    display,
-                    media_type,
-                    data,
-                    partial,
-                })
+                Ok(list)
             }
-            Err(failure) => {
-                let message = failure.message.clone();
-                eprintln!("wiki-gui: provider_call failed: {message}");
-                if failure.affects_status {
-                    // A transport failure is scoped to this provider call: the
-                    // provider call is secondary to the page, so leave the
-                    // source status alone rather than marking the whole wiki
-                    // offline. The Interpreter shows 「未接続」/unavailable on
-                    // its own and the next successful call syncs the status.
-                    Err(ProviderCallError::Unavailable(message))
-                } else {
-                    // A JSON-RPC error is a healthy server answering. Honour
-                    // the server's transient flag: a temporary provider/node
-                    // outage is `Unavailable`, while a permanent rejection is
-                    // the provider's short message (for example an unknown
-                    // provider name) with its code.
+            Err(error) => {
+                if !error.affects_status {
                     self.mark_connected();
-                    if failure.is_transient() {
-                        Err(ProviderCallError::Unavailable(message))
-                    } else {
-                        Err(ProviderCallError::Failed {
-                            code: failure.code,
-                            message,
-                        })
-                    }
                 }
+                Err(error)
             }
         }
+    }
+
+    fn interpreter_describe(&self, name: &str) -> Result<InterpreterProvider, InterpreterRpcError> {
+        match self.interpreter.describe(name) {
+            Ok(provider) => {
+                self.mark_connected();
+                Ok(provider)
+            }
+            Err(error) => {
+                if !error.affects_status {
+                    self.mark_connected();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn interpreter_call(
+        &self,
+        request: &InterpreterCallRequest,
+    ) -> Result<InterpreterCallResult, InterpreterCallError> {
+        match self.interpreter.call(request) {
+            Ok(result) => {
+                self.mark_connected();
+                Ok(result)
+            }
+            Err(error) => {
+                // A transport failure is scoped to this provider call: leave
+                // the source status alone rather than marking the whole wiki
+                // offline. A healthy server answering (including an app error)
+                // keeps the connection marked connected.
+                if !error.affects_status() {
+                    self.mark_connected();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn interpreter_cancel(&self, invocation_id: &str) -> Result<(), InterpreterRpcError> {
+        match self.interpreter.cancel(invocation_id) {
+            Ok(()) => {
+                self.mark_connected();
+                Ok(())
+            }
+            Err(error) => {
+                if !error.affects_status {
+                    self.mark_connected();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn interpreter_watch(
+        &self,
+        request: &InterpreterWatchRequest,
+    ) -> Result<InterpreterWatch, InterpreterRpcError> {
+        match self.interpreter.watch(request) {
+            Ok(watch) => {
+                self.mark_connected();
+                Ok(watch)
+            }
+            Err(error) => {
+                if !error.affects_status {
+                    self.mark_connected();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn interpreter_transport(&self) -> Option<Arc<dyn InterpreterTransport>> {
+        (!self.snapshot).then(|| self.interpreter.clone() as Arc<dyn InterpreterTransport>)
     }
 
     fn session(&self) -> Option<SessionFile> {
@@ -2589,6 +3297,7 @@ mod tests {
             attachment_cache: RefCell::new(BTreeMap::new()),
             attachment_clock: Cell::new(0),
             attachment_failures: RefCell::new(BTreeMap::new()),
+            interpreter: Arc::new(RpcInterpreterTransport::new(socket.to_owned())),
             socket: socket.to_owned(),
             status: Cell::new(Source::Server),
         }
@@ -2863,47 +3572,520 @@ mod tests {
         }
     }
 
+    fn mock_interpreter_server(
+        name: &str,
+        connections: usize,
+        handler: impl Fn(usize, &Value) -> Value + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!(
+            "wiki-gui-interpreter-{}-{name}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        let socket = path.to_string_lossy().into_owned();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handle = std::thread::spawn(move || {
+            for index in 0..connections {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().expect("clone stream"))
+                    .read_line(&mut line)
+                    .expect("read request");
+                let request: Value = serde_json::from_str(&line).expect("request json");
+                recorded.lock().unwrap().push(request.clone());
+                let response = handler(index, &request);
+                let mut bytes = serde_json::to_vec(&response).expect("response serializes");
+                bytes.push(b'\n');
+                stream.write_all(&bytes).expect("write response");
+            }
+        });
+        (socket, requests, handle)
+    }
+
+    fn provider_description(name: &str, digest: &str) -> Value {
+        json!({
+            "provider_id": "ab".repeat(32),
+            "owner_app_id": "00".repeat(32),
+            "owner_app_name": "wiki-server",
+            "name": name,
+            "contract_version": 2,
+            "title": "Wiki Backlinks",
+            "description": "Return backlinks",
+            "reads": ["wiki"],
+            "manifest_digest": digest,
+            "status": "approved",
+            "connected": true,
+            "max_concurrency": 8,
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "object"},
+            "examples": [],
+            "runtime": {"kind": "external_process"},
+            "approved_at": "2026-12-30T00:00:00Z"
+        })
+    }
+
+    fn ok_call_response(invocation_id: &str, digest: &str, displays: Value) -> Value {
+        json!({
+            "invocation_id": invocation_id,
+            "provider_id": "ab".repeat(32),
+            "manifest_digest": digest,
+            "status": "ok",
+            "data": {"pages": []},
+            "displays": displays,
+            "partial": true,
+            "watermark": "w1"
+        })
+    }
+
+    fn rpc_error(code: i64, contract_code: &str, transient: bool) -> Value {
+        json!({
+            "id": 1,
+            "error": {
+                "code": code,
+                "message": format!("{contract_code} message"),
+                "data": {
+                    "code": contract_code,
+                    "status": code,
+                    "retryable": transient,
+                    "transient": transient
+                }
+            }
+        })
+    }
+
     #[test]
-    fn provider_calls_distinguish_permanent_and_transient_rpc_errors() {
-        let (socket, handle) = mock_error_server_with_data(
-            "provider-permanent",
-            502,
-            "provider protocol failure",
-            Some(json!({"transient": false})),
+    fn interpreter_call_pins_provider_and_sends_displays() {
+        use base64::Engine as _;
+
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGP4z8AARww4OQD1MQv1NXv7ggAAAABJRU5ErkJggg==";
+        let digest = "cd".repeat(32);
+        let invocation_id = "ef".repeat(32);
+        let digest_for_handler = digest.clone();
+        let invocation_for_handler = invocation_id.clone();
+        let response_displays = json!([
+            {"media_type": "text/plain", "text": "plain"},
+            {"media_type": "text/markdown", "text": "- [[Page A]]"},
+            {
+                "media_type": "image/png",
+                "encoding": "base64",
+                "data": png,
+                "alt": "graph"
+            }
+        ]);
+        let (socket, requests, handle) = mock_interpreter_server(
+            "call-pins",
+            2,
+            move |index, request| match index {
+                0 => {
+                    assert_eq!(request["method"], "interpreter-describe");
+                    assert_eq!(request["params"]["name"], "wiki/backlinks");
+                    json!({"id": 1, "result": provider_description("wiki/backlinks", &digest_for_handler)})
+                }
+                _ => {
+                    assert_eq!(request["method"], "interpreter-call");
+                    assert_eq!(request["params"]["provider"], "wiki/backlinks");
+                    assert_eq!(request["params"]["provider_id"], "ab".repeat(32));
+                    assert_eq!(request["params"]["manifest_digest"], digest_for_handler);
+                    assert_eq!(request["params"]["invocation_id"], invocation_for_handler);
+                    assert_eq!(request["params"]["input"], json!({"id": "p1"}));
+                    assert_eq!(request["params"]["no_cache"], true);
+                    json!({
+                        "id": 1,
+                        "result": ok_call_response(
+                            &invocation_for_handler,
+                            &digest_for_handler,
+                            response_displays.clone()
+                        )
+                    })
+                }
+            },
         );
         let source = test_local_source(&socket);
+        let result = source
+            .interpreter_call(&InterpreterCallRequest {
+                invocation_id: invocation_id.clone(),
+                provider: "wiki/backlinks".to_owned(),
+                input: json!({"id": "p1"}),
+                no_cache: true,
+            })
+            .expect("call succeeds");
+        assert_eq!(result.invocation_id, invocation_id);
+        assert_eq!(result.provider_id, "ab".repeat(32));
+        assert_eq!(result.manifest_digest, digest);
+        assert!(result.partial);
+        assert_eq!(result.watermark.as_deref(), Some("w1"));
+        assert_eq!(result.data, json!({"pages": []}));
+        assert_eq!(result.displays.len(), 3, "{:?}", result.displays);
+        assert!(matches!(
+            &result.displays[0],
+            InterpreterDisplay::Text { media_type, text }
+                if media_type == "text/plain" && text == "plain"
+        ));
+        assert!(matches!(
+            &result.displays[1],
+            InterpreterDisplay::Text { media_type, text }
+                if media_type == "text/markdown" && text == "- [[Page A]]"
+        ));
+        match &result.displays[2] {
+            InterpreterDisplay::Image {
+                media_type,
+                bytes,
+                alt,
+            } => {
+                assert_eq!(media_type, "image/png");
+                assert_eq!(
+                    bytes.as_ref(),
+                    base64::engine::general_purpose::STANDARD
+                        .decode(png)
+                        .unwrap()
+                        .as_slice()
+                );
+                assert_eq!(alt.as_deref(), Some("graph"));
+            }
+            other => panic!("expected decoded image, got {other:?}"),
+        }
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn interpreter_call_with_empty_displays_keeps_data_for_the_fallback() {
+        let digest = "cd".repeat(32);
+        let (socket, _requests, handle) = mock_interpreter_server(
+            "call-empty-displays",
+            2,
+            move |index, _request| match index {
+                0 => json!({"id": 1, "result": provider_description("wiki/backlinks", &digest)}),
+                _ => json!({
+                    "id": 1,
+                    "result": {
+                        "invocation_id": "ef".repeat(32),
+                        "provider_id": "ab".repeat(32),
+                        "manifest_digest": digest,
+                        "status": "ok",
+                        "data": {"pages": [{"id": "p2"}]},
+                        "displays": []
+                    }
+                }),
+            },
+        );
+        let source = test_local_source(&socket);
+        let result = source
+            .interpreter_call(&InterpreterCallRequest {
+                invocation_id: "ef".repeat(32),
+                provider: "wiki/backlinks".to_owned(),
+                input: json!({"id": "p1"}),
+                no_cache: false,
+            })
+            .expect("call succeeds");
+        assert!(result.displays.is_empty());
+        assert_eq!(result.data, json!({"pages": [{"id": "p2"}]}));
+        assert!(!result.partial);
+        assert!(result.watermark.is_none());
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn interpreter_mismatch_refreshes_describe_and_uses_the_new_digest() {
+        let old_digest = "11".repeat(32);
+        let new_digest = "22".repeat(32);
+        let old_digest_for_handler = old_digest.clone();
+        let new_digest_for_handler = new_digest.clone();
+        let (socket, requests, handle) = mock_interpreter_server(
+            "mismatch",
+            4,
+            move |index, request| match index {
+                0 => {
+                    assert_eq!(request["method"], "interpreter-describe");
+                    json!({"id": 1, "result": provider_description("wiki/backlinks", &old_digest_for_handler)})
+                }
+                1 => {
+                    assert_eq!(request["method"], "interpreter-call");
+                    assert_eq!(request["params"]["manifest_digest"], old_digest_for_handler);
+                    rpc_error(409, "interpreter_mismatch", false)
+                }
+                2 => {
+                    assert_eq!(request["method"], "interpreter-describe");
+                    json!({"id": 1, "result": provider_description("wiki/backlinks", &new_digest_for_handler)})
+                }
+                _ => {
+                    assert_eq!(request["method"], "interpreter-call");
+                    assert_eq!(request["params"]["manifest_digest"], new_digest_for_handler);
+                    json!({
+                        "id": 1,
+                        "result": ok_call_response(
+                            &"ef".repeat(32),
+                            &new_digest_for_handler,
+                            json!([{"media_type": "text/plain", "text": "fresh"}])
+                        )
+                    })
+                }
+            },
+        );
+        let source = test_local_source(&socket);
+        let request = InterpreterCallRequest {
+            invocation_id: "ef".repeat(32),
+            provider: "wiki/backlinks".to_owned(),
+            input: json!({"id": "p1"}),
+            no_cache: false,
+        };
         let error = source
-            .provider_call("demo", "p1", "")
-            .expect_err("permanent provider error");
+            .interpreter_call(&request)
+            .expect_err("the first call is a mismatch");
         assert!(
             matches!(
                 error,
-                ProviderCallError::Failed {
-                    code: Some(502),
+                InterpreterCallError::Mismatch {
+                    code: Some(409),
                     ..
                 }
             ),
             "{error:?}"
         );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            3,
+            "describe is fetched again after the mismatch"
+        );
+        let result = source
+            .interpreter_call(&request)
+            .expect("the next call uses the refreshed digest");
+        assert_eq!(result.manifest_digest, new_digest);
+        assert_eq!(requests.lock().unwrap().len(), 4);
         handle.join().expect("mock server");
         let _ = std::fs::remove_file(socket);
+    }
 
-        let (socket, handle) = mock_error_server_with_data(
-            "provider-transient",
-            503,
-            "provider unavailable",
-            Some(json!({"transient": true})),
-        );
+    #[test]
+    fn interpreter_cancelled_is_natural_and_cancel_uses_another_connection() {
+        let digest = "cd".repeat(32);
+        let invocation_id = "ef".repeat(32);
+        let invocation_for_handler = invocation_id.clone();
+        let (socket, requests, handle) =
+            mock_interpreter_server("cancelled", 3, move |index, request| match index {
+                0 => json!({"id": 1, "result": provider_description("wiki/backlinks", &digest)}),
+                1 => {
+                    assert_eq!(request["method"], "interpreter-call");
+                    rpc_error(409, "interpreter_cancelled", false)
+                }
+                _ => {
+                    assert_eq!(request["method"], "interpreter-cancel");
+                    assert_eq!(request["params"]["invocation_id"], invocation_for_handler);
+                    json!({"id": 1, "result": {"cancelled": true}})
+                }
+            });
         let source = test_local_source(&socket);
         let error = source
-            .provider_call("demo", "p1", "")
-            .expect_err("transient provider error");
-        assert!(
-            matches!(error, ProviderCallError::Unavailable(_)),
-            "{error:?}"
-        );
+            .interpreter_call(&InterpreterCallRequest {
+                invocation_id: invocation_id.clone(),
+                provider: "wiki/backlinks".to_owned(),
+                input: json!({"id": "p1"}),
+                no_cache: false,
+            })
+            .expect_err("cancelled call");
+        assert_eq!(error, InterpreterCallError::Cancelled);
+        source
+            .interpreter_cancel(&invocation_id)
+            .expect("cancel succeeds");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2]["method"], "interpreter-cancel");
         handle.join().expect("mock server");
         let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn interpreter_call_falls_back_to_local_provider_call_when_unsupported() {
+        let (socket, requests, handle) =
+            mock_interpreter_server("fallback", 2, move |index, request| match index {
+                0 => {
+                    assert_eq!(request["method"], "interpreter-describe");
+                    json!({
+                        "id": 1,
+                        "error": {
+                            "code": 501,
+                            "message": "Interpreter RPC requires a node-backed wiki-server"
+                        }
+                    })
+                }
+                _ => {
+                    assert_eq!(request["method"], "provider_call");
+                    assert_eq!(request["params"]["name"], "wiki/transclude");
+                    assert_eq!(request["params"]["id"], "p1");
+                    assert_eq!(request["params"]["depth"], 3);
+                    json!({
+                        "id": 1,
+                        "result": {
+                            "status": "ok",
+                            "display": "expanded",
+                            "media_type": "text/markdown",
+                            "displays": [
+                                {"media_type": "text/markdown", "text": "expanded"}
+                            ],
+                            "data": {"body": "expanded"},
+                            "partial": false
+                        }
+                    })
+                }
+            });
+        let source = test_local_source(&socket);
+        let result = source
+            .interpreter_call(&InterpreterCallRequest {
+                invocation_id: "ef".repeat(32),
+                provider: "wiki/transclude".to_owned(),
+                input: json!({"id": "p1", "depth": 3}),
+                no_cache: false,
+            })
+            .expect("legacy fallback succeeds");
+        assert_eq!(result.displays.len(), 1);
+        assert!(matches!(
+            &result.displays[0],
+            InterpreterDisplay::Text { media_type, text }
+                if media_type == "text/markdown" && text == "expanded"
+        ));
+        assert_eq!(result.data, json!({"body": "expanded"}));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn interpreter_list_and_watch_round_trip() {
+        let epoch = "aa".repeat(32);
+        let epoch_for_handler = epoch.clone();
+        let (socket, requests, handle) =
+            mock_interpreter_server("list-watch", 2, move |index, request| match index {
+                0 => {
+                    assert_eq!(request["method"], "interpreter-list");
+                    json!({
+                        "id": 1,
+                        "result": {
+                            "watch_epoch": epoch_for_handler,
+                            "sequence": "4",
+                            "providers": [provider_description("wiki/backlinks", &"cd".repeat(32))]
+                        }
+                    })
+                }
+                _ => {
+                    assert_eq!(request["method"], "interpreter-watch");
+                    assert_eq!(request["params"]["watch_epoch"], epoch_for_handler);
+                    assert_eq!(request["params"]["since_sequence"], "4");
+                    assert_eq!(request["params"]["wait_ms"], 20000);
+                    json!({
+                        "id": 1,
+                        "result": {
+                            "reset_required": false,
+                            "watch_epoch": epoch_for_handler,
+                            "sequence": "5",
+                            "changed": true
+                        }
+                    })
+                }
+            });
+        let source = test_local_source(&socket);
+        let list = source.interpreter_list().expect("list succeeds");
+        assert_eq!(list.watch_epoch, epoch);
+        assert_eq!(list.sequence, "4");
+        assert_eq!(list.providers.len(), 1);
+        assert_eq!(list.providers[0].name, "wiki/backlinks");
+        assert_eq!(list.providers[0].manifest_digest, "cd".repeat(32));
+        assert!(list.providers[0].connected);
+        assert_eq!(
+            list.providers[0].input_schema,
+            Some(json!({"type": "object"}))
+        );
+        let watch = source
+            .interpreter_watch(&InterpreterWatchRequest {
+                watch_epoch: epoch.clone(),
+                since_sequence: "4".to_owned(),
+                wait_ms: Some(20_000),
+            })
+            .expect("watch succeeds");
+        assert!(!watch.reset_required);
+        assert!(watch.changed);
+        assert_eq!(watch.sequence, "5");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        handle.join().expect("mock server");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[test]
+    fn malformed_displays_fall_back_without_panicking() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGP4z8AARww4OQD1MQv1NXv7ggAAAABJRU5ErkJggg==";
+        let displays = parse_interpreter_displays(Some(&json!([
+            {"media_type": "text/plain", "text": "plain"},
+            {"media_type": "text/markdown", "text": "# md"},
+            {"media_type": "image/png", "encoding": "base64", "data": png, "alt": "ok"},
+            {"media_type": "image/png", "encoding": "base64", "data": "!!!not base64!!!"},
+            {"media_type": "text/html", "text": "<script>alert(1)</script>"},
+            {"media_type": "text/plain"},
+            {"media_type": "image/webp", "encoding": "raw", "data": "abc"},
+            {"media_type": "image/jpeg", "encoding": "base64", "data": ""}
+        ])));
+        assert_eq!(displays.len(), 8);
+        assert!(matches!(displays[0], InterpreterDisplay::Text { .. }));
+        assert!(matches!(displays[1], InterpreterDisplay::Text { .. }));
+        assert!(matches!(displays[2], InterpreterDisplay::Image { .. }));
+        assert!(matches!(displays[3], InterpreterDisplay::Fallback { .. }));
+        assert!(matches!(
+            &displays[4],
+            InterpreterDisplay::Fallback { media_type, text }
+                if media_type == "text/html" && text == "<script>alert(1)</script>"
+        ));
+        assert!(matches!(displays[5], InterpreterDisplay::Fallback { .. }));
+        assert!(matches!(displays[6], InterpreterDisplay::Fallback { .. }));
+        assert!(matches!(displays[7], InterpreterDisplay::Fallback { .. }));
+    }
+
+    #[test]
+    fn contract_error_codes_map_to_distinct_states() {
+        let rpc = |code: i64, contract_code: &str, affects_status: bool| InterpreterRpcError {
+            code: Some(code),
+            contract_code: contract_code.to_owned(),
+            message: "message".to_owned(),
+            affects_status,
+        };
+        assert!(matches!(
+            InterpreterCallError::from_rpc(rpc(503, "interpreter_unavailable", false)),
+            InterpreterCallError::Unavailable {
+                transport: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            InterpreterCallError::from_rpc(rpc(503, "interpreter_buffer_exhausted", false)),
+            InterpreterCallError::Failed { code: Some(503), contract_code, .. }
+                if contract_code == "interpreter_buffer_exhausted"
+        ));
+        assert!(matches!(
+            InterpreterCallError::from_rpc(rpc(502, "interpreter_invalid_response", false)),
+            InterpreterCallError::Failed { code: Some(502), contract_code, .. }
+                if contract_code == "interpreter_invalid_response"
+        ));
+        assert!(matches!(
+            InterpreterCallError::from_rpc(rpc(429, "interpreter_capacity", false)),
+            InterpreterCallError::Failed { code: Some(429), contract_code, .. }
+                if contract_code == "interpreter_capacity"
+        ));
+        assert!(matches!(
+            InterpreterCallError::from_rpc(rpc(504, "interpreter_timeout", false)),
+            InterpreterCallError::Failed { code: Some(504), contract_code, .. }
+                if contract_code == "interpreter_timeout"
+        ));
+        assert!(matches!(
+            InterpreterCallError::from_rpc(rpc(0, "interpreter_error", true)),
+            InterpreterCallError::Unavailable {
+                transport: true,
+                ..
+            }
+        ));
     }
 
     #[test]

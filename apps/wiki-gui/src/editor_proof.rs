@@ -28,7 +28,7 @@ use crate::folio_theme::{
     TYPE_SMALL,
 };
 use crate::icons;
-use crate::source::Conflict;
+use crate::source::{Conflict, InterpreterDisplay};
 use crate::syntax;
 use crate::ui::icon;
 use anti_webui::prelude::*;
@@ -3794,6 +3794,12 @@ pub(crate) struct EmbedContent {
     pub(crate) body: String,
     /// An Interpreter answer that only covers part of the requested result.
     pub(crate) partial: bool,
+    /// Interpreter v2 `displays[]`, rendered in order.
+    pub(crate) displays: Vec<InterpreterDisplay>,
+    /// Pretty-printed `data` JSON, shown when `displays` is empty.
+    pub(crate) data_text: String,
+    /// Interpreter v2 opaque watermark, shown quietly when present.
+    pub(crate) watermark: Option<String>,
     /// Attachment metadata and bytes when `kind == "attachment"`.
     pub(crate) attachment: Option<AttachmentContent>,
 }
@@ -3830,9 +3836,22 @@ pub(crate) enum EmbedState {
     /// An Interpreter provider could not be reached (not connected, transport
     /// failure). Shown as a quiet one-line placeholder, not a danger state.
     InterpreterUnavailable,
+    /// The provider registration changed since it was described. The source
+    /// refreshed its description; the user re-runs with the new schema/digest.
+    InterpreterMismatch {
+        message: String,
+    },
+    /// A running call was cancelled (409 `interpreter_cancelled` or a local
+    /// cancel). Shown as a quiet cancellation state, not an error.
+    InterpreterCancelled,
+    /// A call is in flight on a worker thread; the block offers cancel.
+    InterpreterRunning {
+        invocation_id: String,
+    },
     /// An Interpreter provider answered with an error code and message.
     InterpreterError {
         code: Option<i64>,
+        contract_code: String,
         message: String,
     },
 }
@@ -3896,6 +3915,9 @@ pub(crate) trait EmbedResolver {
     /// resolver has no provider); the shell invalidates its cache entry and
     /// lets the prefetch effect call the provider again.
     fn rerun(&self, _embed: &EmbedRef) {}
+
+    /// Cancels a running Interpreter invocation through `interpreter-cancel`.
+    fn cancel(&self, _invocation_id: &str) {}
 
     /// Opens an attachment image in the shell's full-screen viewer.
     fn open_attachment(
@@ -4010,6 +4032,8 @@ pub(crate) struct StaticEmbedResolver {
     copied_attachments: Rc<RefCell<Vec<String>>>,
     saved_attachments: Rc<RefCell<Vec<String>>>,
     externally_opened_attachments: Rc<RefCell<Vec<String>>>,
+    reruns: Rc<RefCell<Vec<String>>>,
+    cancels: Rc<RefCell<Vec<String>>>,
 }
 
 impl StaticEmbedResolver {
@@ -4048,6 +4072,16 @@ impl StaticEmbedResolver {
     #[cfg(test)]
     pub(crate) fn externally_opened_attachments(&self) -> Vec<String> {
         self.externally_opened_attachments.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reruns(&self) -> Vec<String> {
+        self.reruns.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancels(&self) -> Vec<String> {
+        self.cancels.borrow().clone()
     }
 }
 
@@ -4098,6 +4132,14 @@ impl EmbedResolver for StaticEmbedResolver {
             .borrow_mut()
             .push(name.to_owned());
     }
+
+    fn rerun(&self, embed: &EmbedRef) {
+        self.reruns.borrow_mut().push(embed_cache_key(embed));
+    }
+
+    fn cancel(&self, invocation_id: &str) {
+        self.cancels.borrow_mut().push(invocation_id.to_owned());
+    }
 }
 
 /// A read-only resolver for the body of one collection item. It hides the item
@@ -4140,6 +4182,10 @@ impl EmbedResolver for SeenResolver {
 
     fn rerun(&self, embed: &EmbedRef) {
         self.inner.rerun(embed);
+    }
+
+    fn cancel(&self, invocation_id: &str) {
+        self.inner.cancel(invocation_id);
     }
 
     fn open_attachment(
@@ -6541,7 +6587,9 @@ fn interpreter_block_view(
     };
     match state {
         EmbedState::Resolved(content) => {
-            let has_body = !content.body.trim().is_empty();
+            let has_body = !content.body.trim().is_empty()
+                || !content.displays.is_empty()
+                || !content.data_text.trim().is_empty();
             let collapsed = signal(false);
             let fold = has_body.then_some(collapsed);
             let cap = interpreter_cap(
@@ -6550,6 +6598,7 @@ fn interpreter_block_view(
                 source_text,
                 resolver.clone(),
                 content.partial,
+                content.watermark.as_deref(),
                 fold,
                 breakout,
                 unlink,
@@ -6557,11 +6606,12 @@ fn interpreter_block_view(
             let mut column = div().flex().flex_col().child(cap);
             if has_body {
                 let body_content = content.clone();
+                let titles = resolver.titles();
                 column = column.child(dyn_view(move || {
                     if collapsed.get() {
                         div().into_view()
                     } else {
-                        interpreter_body_view(&body_content, breakout)
+                        interpreter_body_view(&body_content, &titles, breakout)
                     }
                 }));
             }
@@ -6570,12 +6620,35 @@ fn interpreter_block_view(
         EmbedState::InterpreterUnavailable => {
             interpreter_line_view(embed, provider, icons::LINK_OFF, "未接続", None, resolver)
         }
-        EmbedState::InterpreterError { code, message } => interpreter_line_view(
+        EmbedState::InterpreterMismatch { .. } => interpreter_line_view(
             embed,
             provider,
             icons::WARNING,
-            "実行できませんでした",
-            Some(interpreter_error_detail(*code, message)),
+            "定義が更新されました",
+            Some("再実行してください".to_owned()),
+            resolver,
+        ),
+        EmbedState::InterpreterCancelled => interpreter_line_view(
+            embed,
+            provider,
+            icons::CLOSE,
+            "キャンセルしました",
+            None,
+            resolver,
+        ),
+        EmbedState::InterpreterRunning { invocation_id } => {
+            interpreter_running_view(embed, provider, invocation_id, resolver)
+        }
+        EmbedState::InterpreterError {
+            code,
+            contract_code,
+            message,
+        } => interpreter_line_view(
+            embed,
+            provider,
+            icons::WARNING,
+            interpreter_error_heading(*code, contract_code),
+            Some(interpreter_error_detail(*code, contract_code, message)),
             resolver,
         ),
         EmbedState::Unresolved => interpreter_unresolved_view(provider),
@@ -6599,10 +6672,38 @@ fn interpreter_labels(provider: &str) -> (String, String) {
 
 /// The quiet inline error detail: the server's code (when it sent one) and
 /// its short message. The full error is already logged to stderr.
-fn interpreter_error_detail(code: Option<i64>, message: &str) -> String {
+fn interpreter_error_heading(code: Option<i64>, contract_code: &str) -> &'static str {
+    match contract_code {
+        "interpreter_mismatch" => "定義が更新されました",
+        "interpreter_buffer_exhausted" => "応答を処理できません",
+        "interpreter_invalid_response" => "応答を解釈できません",
+        "interpreter_capacity" => "混雑しています",
+        "interpreter_timeout" => "時間切れ",
+        "interpreter_input_too_large" => "入力が大きすぎます",
+        "interpreter_unavailable" => "未接続",
+        "forbidden" => "権限がありません",
+        "not_found" => "見つかりません",
+        _ => match code {
+            Some(403) => "権限がありません",
+            Some(404) => "見つかりません",
+            Some(413) => "入力が大きすぎます",
+            Some(429) => "混雑しています",
+            Some(503) => "未接続",
+            Some(504) => "時間切れ",
+            _ => "実行できませんでした",
+        },
+    }
+}
+
+fn interpreter_error_detail(code: Option<i64>, contract_code: &str, message: &str) -> String {
     let message = short_interpreter_error(message);
-    match code {
-        Some(code) => format!("{code} {message}"),
+    let label = if !contract_code.is_empty() && contract_code != "interpreter_error" {
+        Some(contract_code.to_owned())
+    } else {
+        code.map(|code| code.to_string())
+    };
+    match label {
+        Some(label) => format!("{label} {message}"),
         None => message,
     }
 }
@@ -6653,6 +6754,7 @@ fn interpreter_cap(
     source_text: &str,
     resolver: Rc<dyn EmbedResolver>,
     partial: bool,
+    watermark: Option<&str>,
     collapsed: Option<Signal<bool>>,
     breakout: Option<Signal<f32>>,
     unlink: Option<EmbedUnlink>,
@@ -6720,6 +6822,17 @@ fn interpreter_cap(
                 .font_family(sans.as_str())
                 .text_size(TYPE_LABEL)
                 .text_color(TEXT_MUTED),
+        );
+    }
+    if let Some(watermark) = watermark.filter(|watermark| !watermark.is_empty()) {
+        let shown: String = watermark.chars().take(120).collect();
+        left = left.child(
+            text(shown)
+                .font_family(mono.as_str())
+                .text_size(TYPE_LABEL)
+                .text_color(TEXT_FAINT)
+                .max_w(240.0_f32)
+                .select_text(),
         );
     }
     let rerun_embed = embed.clone();
@@ -6813,6 +6926,70 @@ fn interpreter_cap(
             .child(more),
     )
     .child(popup)
+}
+
+/// The quiet row shown while an Interpreter call is still running. The cancel
+/// control sends `interpreter-cancel` from another connection; the result then
+/// arrives as a normal cancellation state.
+fn interpreter_running_view(
+    _embed: &EmbedRef,
+    provider: &str,
+    invocation_id: &str,
+    resolver: Rc<dyn EmbedResolver>,
+) -> View {
+    let (sans, mono) = super::fonts();
+    let (title, kind) = interpreter_labels(provider);
+    let cancel_id = invocation_id.to_owned();
+    let cancel = interpreter_icon_action(icons::CLOSE, "キャンセル", TEXT_FAINT, move || {
+        resolver.cancel(&cancel_id);
+    });
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .min_w(0.0_f32)
+        .flex_1()
+        .child(icon(icons::SCHEDULE, 15.0_f32).text_color(TEXT_FAINT))
+        .child(
+            text(title)
+                .font_family(sans.as_str())
+                .text_size(TYPE_SMALL)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT_MUTED)
+                .flex_none(),
+        );
+    if !kind.is_empty() {
+        left = left.child(
+            text(kind)
+                .font_family(mono.as_str())
+                .text_size(TYPE_LABEL)
+                .text_color(TEXT_FAINT)
+                .flex_none(),
+        );
+    }
+    left = left.child(
+        text("実行中")
+            .font_family(sans.as_str())
+            .text_size(TYPE_SMALL)
+            .text_color(TEXT_MUTED)
+            .flex_none(),
+    );
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .min_h(40.0_f32)
+        .pl(16.0_f32)
+        .pr(6.0_f32)
+        .py(4.0_f32)
+        .items_center()
+        .gap(8.0_f32)
+        .bg(SURFACE_RAISED)
+        .rounded(BLOCK_RADIUS)
+        .child(left)
+        .child(cancel)
+        .into_view()
 }
 
 /// One quiet line for an Interpreter error or unavailable provider. Only the
@@ -6942,22 +7119,66 @@ fn interpreter_unresolved_view(provider: &str) -> View {
         .into_view()
 }
 
-/// The Interpreter display text. `text/markdown` is shown as plain text in
-/// this proof surface rather than pulling in the markdown renderer; JSON is
-/// monospace; any other media type is prefixed with its type name.
-fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) -> View {
+fn push_interpreter_plain_text(mut column: Div, body: &str, font: &str, size: f32) -> Div {
+    for line in body.split('\n') {
+        let line = line.trim_end_matches('\r');
+        let shown = if line.is_empty() { " " } else { line };
+        column = column.child(
+            text(shown.to_owned())
+                .font_family(font)
+                .text_size(size)
+                .line_height(LineHeight::Relative(LINE_EMBED))
+                .text_color(TEXT_MUTED)
+                .select_text(),
+        );
+    }
+    column
+}
+
+fn push_interpreter_markdown(mut column: Div, body: &str, titles: &TitleSet) -> Div {
+    let (sans, _) = super::fonts();
+    for line in body.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            column = column.child(div().h(6.0_f32));
+        } else if let Some(heading) = markdown_heading(line) {
+            column = column.child(
+                text(heading.to_owned())
+                    .font_family(sans.as_str())
+                    .text_size(TYPE_SMALL)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT_MUTED)
+                    .select_text(),
+            );
+        } else {
+            column = column.child(embed_body_inline_view(line, titles));
+        }
+    }
+    column
+}
+
+/// The text of an ATX Markdown heading line (`## Title`), if the line is one.
+fn markdown_heading(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed[hashes..].strip_prefix(' ')?;
+    Some(rest.trim_end())
+}
+
+/// Render the Interpreter result in `displays[]` order. `text/plain` stays
+/// monospace, `text/markdown` uses the safe inline preview renderer, raster
+/// images become inline pictures with their `alt` label, and anything invalid
+/// falls back to a quiet row. An empty `displays` falls back to the pretty
+/// `data` JSON (or the legacy `body` + `language` pair).
+fn interpreter_body_view(
+    content: &EmbedContent,
+    titles: &TitleSet,
+    breakout: Option<Signal<f32>>,
+) -> View {
     let (sans, mono) = super::fonts();
-    let media_type = content.language.trim();
-    let is_json = media_type == "application/json";
-    let known = matches!(
-        media_type,
-        "" | "text/markdown" | "text/plain" | "application/json"
-    );
-    let font = if is_json {
-        mono.as_str()
-    } else {
-        sans.as_str()
-    };
     let mut column = breakout_padding(
         div()
             .flex()
@@ -6974,25 +7195,74 @@ fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) 
         16.0_f32,
         16.0_f32,
     );
-    if !known {
-        column = column.child(
-            text(media_type.to_owned())
-                .font_family(mono.as_str())
-                .text_size(TYPE_LABEL)
-                .text_color(TEXT_FAINT),
-        );
-    }
-    for line in content.body.split('\n') {
-        let line = line.trim_end_matches('\r');
-        let shown = if line.is_empty() { " " } else { line };
-        column = column.child(
-            text(shown.to_owned())
-                .font_family(font)
-                .text_size(if is_json { 12.5_f32 } else { 14.0_f32 })
-                .line_height(LineHeight::Relative(LINE_EMBED))
-                .text_color(TEXT_MUTED)
-                .select_text(),
-        );
+    if content.displays.is_empty() && !content.body.is_empty() {
+        let media_type = content.language.trim();
+        match media_type {
+            "text/markdown" => {
+                column = push_interpreter_markdown(column, &content.body, titles);
+            }
+            "" | "text/plain" | "application/json" => {
+                column =
+                    push_interpreter_plain_text(column, &content.body, mono.as_str(), 12.5_f32);
+            }
+            other => {
+                column = column.child(
+                    text(other.to_owned())
+                        .font_family(mono.as_str())
+                        .text_size(TYPE_LABEL)
+                        .text_color(TEXT_FAINT),
+                );
+                column =
+                    push_interpreter_plain_text(column, &content.body, sans.as_str(), 14.0_f32);
+            }
+        }
+    } else if content.displays.is_empty() {
+        let data = if content.data_text.trim().is_empty() {
+            "null".to_owned()
+        } else {
+            content.data_text.clone()
+        };
+        column = push_interpreter_plain_text(column, &data, mono.as_str(), 12.5_f32);
+    } else {
+        for display in &content.displays {
+            match display {
+                InterpreterDisplay::Text { media_type, text } => {
+                    if media_type == "text/markdown" {
+                        column = push_interpreter_markdown(column, text, titles);
+                    } else {
+                        column = push_interpreter_plain_text(column, text, mono.as_str(), 12.5_f32);
+                    }
+                }
+                InterpreterDisplay::Image { bytes, alt, .. } => {
+                    let max_height = inline_image_max_height().min(360.0_f32);
+                    let label = alt
+                        .clone()
+                        .filter(|alt| !alt.trim().is_empty())
+                        .unwrap_or_else(|| "画像".to_owned());
+                    column = column.child(
+                        img(ImageSource::Bytes(bytes.clone()))
+                            .max_w(Length::Percent(100.0))
+                            .max_h(max_height)
+                            .object_fit(ObjectFit::Contain)
+                            .access(move |access| access.label(label.clone())),
+                    );
+                }
+                InterpreterDisplay::Fallback {
+                    media_type,
+                    text: body,
+                } => {
+                    if !media_type.is_empty() {
+                        column = column.child(
+                            text(media_type.clone())
+                                .font_family(mono.as_str())
+                                .text_size(TYPE_LABEL)
+                                .text_color(TEXT_FAINT),
+                        );
+                    }
+                    column = push_interpreter_plain_text(column, body, sans.as_str(), 14.0_f32);
+                }
+            }
+        }
     }
     column
         .focusable()
@@ -13770,6 +14040,7 @@ mod tests {
             body: body.to_owned(),
             partial: false,
             attachment: None,
+            ..EmbedContent::default()
         })
     }
 
@@ -13791,6 +14062,7 @@ mod tests {
                 bytes: bytes.map(|bytes| Arc::from(bytes.into_boxed_slice())),
                 failure: None,
             }),
+            ..EmbedContent::default()
         })
     }
 
@@ -13966,6 +14238,7 @@ mod tests {
                 body: "2026-11-16 買い物".to_owned(),
                 partial: false,
                 attachment: None,
+                ..EmbedContent::default()
             }),
         );
         let mut ui = mount(proof.clone());
@@ -14152,6 +14425,7 @@ mod tests {
                 body: "2026-11-16 買い物".to_owned(),
                 partial: false,
                 attachment: None,
+                ..EmbedContent::default()
             }),
         );
         let mut ui = mount(proof.clone());
@@ -14185,6 +14459,7 @@ mod tests {
                 body,
                 partial: false,
                 attachment: None,
+                ..EmbedContent::default()
             }),
         );
         let mut ui = mount(proof.clone());
@@ -14411,6 +14686,7 @@ mod tests {
                 body: "let x = 1;".to_owned(),
                 partial: false,
                 attachment: None,
+                ..EmbedContent::default()
             }),
         );
         assert_more_button_does_not_move(snippet, "ページで開く");
@@ -14429,6 +14705,7 @@ mod tests {
                 body: "linked pages".to_owned(),
                 partial: false,
                 attachment: None,
+                ..EmbedContent::default()
             }),
         );
         assert_more_button_does_not_move(interpreter, "参照をコピー");
@@ -14852,6 +15129,7 @@ mod tests {
                 body: "linked pages".to_owned(),
                 partial: false,
                 attachment: None,
+                ..EmbedContent::default()
             }),
         );
         let mut ui = mount(proof.clone());
@@ -15250,6 +15528,7 @@ mod tests {
                 body: "linked pages".to_owned(),
                 partial: false,
                 attachment: None,
+                ..EmbedContent::default()
             }),
         );
         let mut ui = mount(proof.clone());
@@ -15281,6 +15560,7 @@ mod tests {
                 body: "linked pages".to_owned(),
                 partial: false,
                 attachment: None,
+                ..EmbedContent::default()
             }),
         );
         let mut ui = mount(proof.clone());
@@ -15357,6 +15637,7 @@ mod tests {
             &interpreter_embed("wiki/error", ""),
             EmbedState::InterpreterError {
                 code: Some(500),
+                contract_code: "interpreter_error".to_owned(),
                 message: "provider failed".to_owned(),
             },
         );
@@ -15381,6 +15662,170 @@ mod tests {
                     || *text == icons::CHEVRON_RIGHT.ch.to_string()
             }),
             "one-line error and unavailable rows have no fold chevron: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn interpreter_displays_render_text_markdown_and_images_in_order() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![demo/mixed()]\n".to_owned());
+        proof.resolver.insert(
+            &interpreter_embed("demo/mixed", ""),
+            EmbedState::Resolved(EmbedContent {
+                kind: "interpreter".to_owned(),
+                displays: vec![
+                    InterpreterDisplay::Text {
+                        media_type: "text/plain".to_owned(),
+                        text: "plain line".to_owned(),
+                    },
+                    InterpreterDisplay::Text {
+                        media_type: "text/markdown".to_owned(),
+                        text: "## heading\n\n**bold** item".to_owned(),
+                    },
+                    InterpreterDisplay::Image {
+                        media_type: "image/png".to_owned(),
+                        bytes: Arc::from(tiny_png().into_boxed_slice()),
+                        alt: Some("graph".to_owned()),
+                    },
+                    InterpreterDisplay::Fallback {
+                        media_type: "text/html".to_owned(),
+                        text: "<b>raw</b>".to_owned(),
+                    },
+                ],
+                data_text: "{}".to_owned(),
+                partial: true,
+                watermark: Some("w1".to_owned()),
+                ..EmbedContent::default()
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "plain line"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text.contains("heading")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text.contains("bold")), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "text/html"),
+            "the unknown media type keeps its label: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "<b>raw</b>"),
+            "unknown media type text is never interpreted as markup: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "一部"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "w1"), "{texts:?}");
+        assert!(image_node(&proof).is_some(), "the base64 image is drawn");
+    }
+
+    #[test]
+    fn interpreter_empty_displays_render_the_data_json_fallback() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![demo/data()]\n".to_owned());
+        let data = serde_json::to_string_pretty(&serde_json::json!({
+            "pages": [{"id": "p2"}]
+        }))
+        .expect("json");
+        proof.resolver.insert(
+            &interpreter_embed("demo/data", ""),
+            EmbedState::Resolved(EmbedContent {
+                kind: "interpreter".to_owned(),
+                data_text: data,
+                ..EmbedContent::default()
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        assert!(
+            texts.iter().any(|text| text.contains("\"id\": \"p2\"")),
+            "empty displays fall back to pretty data JSON: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn interpreter_running_block_offers_cancel_and_reports_it() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n\n![wiki/backlinks()]\n".to_owned());
+        let invocation_id = "ef".repeat(32);
+        proof.resolver.insert(
+            &interpreter_embed("wiki/backlinks", ""),
+            EmbedState::InterpreterRunning {
+                invocation_id: invocation_id.clone(),
+            },
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        assert!(texts.iter().any(|text| text == "実行中"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == icons::CLOSE.ch.to_string()),
+            "the running block offers cancel: {texts:?}"
+        );
+        click_text_node(&mut ui, &proof, &icons::CLOSE.ch.to_string());
+        assert_eq!(proof.resolver.cancels(), vec![invocation_id]);
+    }
+
+    #[test]
+    fn interpreter_mismatch_and_cancelled_states_are_quiet_and_rerunnable() {
+        let proof = Proof::new();
+        proof
+            .source
+            .set("intro\n\n![wiki/mismatch()]\n\n![wiki/cancelled()]\n".to_owned());
+        proof.resolver.insert(
+            &interpreter_embed("wiki/mismatch", ""),
+            EmbedState::InterpreterMismatch {
+                message: "manifest changed".to_owned(),
+            },
+        );
+        proof.resolver.insert(
+            &interpreter_embed("wiki/cancelled", ""),
+            EmbedState::InterpreterCancelled,
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        assert!(
+            texts.iter().any(|text| text == "定義が更新されました"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "再実行してください"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "キャンセルしました"),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == icons::REFRESH.ch.to_string()),
+            "both states keep the rerun control: {texts:?}"
+        );
+        click_text_node(&mut ui, &proof, &icons::REFRESH.ch.to_string());
+        assert_eq!(
+            proof.resolver.reruns().len(),
+            1,
+            "the rerun control asks the resolver to re-run the embed"
         );
     }
 
