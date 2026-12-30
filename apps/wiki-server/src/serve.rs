@@ -550,8 +550,16 @@ pub(super) fn dispatch_result(
         "provider_list" => Ok(provider::list()),
         "provider_call" => {
             let name = required_str(params, "name")?;
+            // `name` routes the RPC and `args` is a legacy transport field from
+            // the old `provider_call` shape. The Provider itself only sees its
+            // manifest input, so strict validation still rejects every other
+            // unknown key.
+            let mut input = params.as_object().cloned().unwrap_or_default();
+            input.remove("name");
+            input.remove("args");
+            let input = Value::Object(input);
             let state = state.lock().expect("state lock");
-            provider::call(&state, &name, params)
+            provider::call(&state, &name, &input)
         }
         "interpreter-list" | "interpreter_list" => {
             let dir = interpreter_node_dir(state)?;

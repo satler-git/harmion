@@ -448,7 +448,7 @@ mod tests {
         let mut value = credentials();
         value.providers = vec![
             ProviderBinding {
-                name: "wiki/backlinks".to_owned(),
+                name: "wiki/links".to_owned(),
                 provider_id: "11".repeat(32),
             },
             ProviderBinding {

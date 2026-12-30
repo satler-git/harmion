@@ -1144,8 +1144,19 @@ fn list_and_workspace_share_resolved_link_counts() {
     assert_eq!(summary("d1").backlinks_count, Some(0));
 
     // The provider reads the same workspace links.
-    let value = crate::provider::call(&state, "wiki/backlinks", &json!({"id": "t"})).unwrap();
-    assert_eq!(value["data"].as_array().unwrap().len(), 2);
+    let value = crate::provider::call(
+        &state,
+        "wiki/links",
+        &json!({"id": "t", "include": ["backlinks"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        value["data"]["backlinks"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -1186,6 +1197,68 @@ fn workspace_two_hop_includes_missing_shared_targets_and_missing_children() {
         .find(|summary| summary.id == "p1")
         .unwrap();
     assert_eq!(root_summary.outgoing_count, Some(0));
+}
+
+#[test]
+fn links_provider_serializes_missing_nodes_and_marks_partial() {
+    let root = Content::fixture("p1", "page", "Root", "[[Ghost]]\n".to_owned());
+    let other = Content::fixture("p2", "page", "Other", "[[Ghost]]\n".to_owned());
+    let via = Content::fixture("p3", "page", "Via", "[[Root]] [[Fresh]]\n".to_owned());
+    let state = State::from_contents(
+        [
+            (root.id.clone(), root),
+            (other.id.clone(), other),
+            (via.id.clone(), via),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let value = crate::provider::call(
+        &state,
+        "wiki/links",
+        &json!({"id": "p1", "include": ["two_hop"]}),
+    )
+    .unwrap();
+    let items = value["data"]["two_hop"]["items"].as_array().unwrap();
+    let missing_via = items
+        .iter()
+        .find(|item| item["via"]["id"].is_null())
+        .expect("a shared uncreated title is a missing via");
+    assert_eq!(missing_via["via"]["title"], "Ghost");
+    assert_eq!(missing_via["via"]["missing"], true);
+    assert_eq!(missing_via["target"]["id"], "p2");
+    assert_eq!(missing_via["target"]["missing"], false);
+    let missing_target = items
+        .iter()
+        .find(|item| item["target"]["missing"] == true)
+        .expect("a missing target survives through an incoming neighbor");
+    assert!(missing_target["target"]["id"].is_null());
+    assert!(missing_target["target"]["content_type"].is_null());
+    assert_eq!(missing_target["target"]["excerpt"], "");
+    assert_eq!(missing_target["target"]["title"], "Fresh");
+    assert_eq!(missing_target["via"]["id"], "p3");
+    assert_eq!(value["partial"], false);
+    let display = value["display"].as_str().unwrap();
+    assert!(display.contains("[[Ghost]]"), "{display}");
+    assert!(display.contains("[[p3|Via]]"), "{display}");
+    assert!(display.contains("[[Fresh]]"), "{display}");
+
+    let limited = crate::provider::call(
+        &state,
+        "wiki/links",
+        &json!({"id": "p1", "include": ["two_hop"], "limit": 1}),
+    )
+    .unwrap();
+    assert_eq!(limited["partial"], true);
+    assert_eq!(
+        limited["data"]["two_hop"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(limited["data"]["two_hop"]["total"].as_u64().unwrap() > 1);
+    assert!(limited["display"].as_str().unwrap().contains("…他 "));
 }
 
 fn survey_contents() -> Vec<Content> {

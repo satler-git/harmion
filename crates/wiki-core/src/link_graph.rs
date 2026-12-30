@@ -402,6 +402,68 @@ pub struct Related {
     pub weight: usize,
 }
 
+/// Sections selectable by the unified `wiki/links` query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LinkQuerySection {
+    Outgoing,
+    Backlinks,
+    TwoHop,
+}
+
+/// One resolved node returned by [`LinkGraph::query_links`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkQueryNode {
+    /// Content ID for an existing Content, or `missing:<title>`.
+    pub key: String,
+    /// Existing Content ID, or `None` for an uncreated title node.
+    pub id: Option<String>,
+    pub title: String,
+    pub content_type: Option<String>,
+    pub missing: bool,
+}
+
+/// One deduplicated 2-hop route with its representative `via`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkQueryHop {
+    pub via: LinkQueryNode,
+    pub target: LinkQueryNode,
+    /// Number of distinct `via` nodes reaching `target`.
+    pub weight: usize,
+}
+
+/// One requested section after applying `limit`, keeping the pre-truncation
+/// count in `total`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkQueryPage<T> {
+    pub items: Vec<T>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+impl<T> LinkQueryPage<T> {
+    fn new(mut items: Vec<T>, limit: usize) -> Self {
+        let total = items.len();
+        let truncated = total > limit;
+        if truncated {
+            items.truncate(limit);
+        }
+        Self {
+            items,
+            total,
+            truncated,
+        }
+    }
+}
+
+/// The deterministic result of one unified link query. Unrequested sections
+/// are `None`; requested sections are always present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkQueryResult {
+    pub outgoing: Option<LinkQueryPage<LinkQueryNode>>,
+    pub backlinks: Option<LinkQueryPage<LinkQueryNode>>,
+    pub two_hop: Option<LinkQueryPage<LinkQueryHop>>,
+}
+
 /// Resolved node adjacency used by the shared undirected 2-hop rule.
 ///
 /// Nodes are page ids or uncreated-title keys (`missing:<title>`); every
@@ -974,6 +1036,104 @@ impl LinkGraph {
         });
         related.truncate(limit);
         related
+    }
+
+    /// Unified deterministic link query shared by `wiki/links`.
+    ///
+    /// - `outgoing` keeps resolved existing targets in first-link order,
+    ///   including a self-link.
+    /// - `backlinks` keeps resolved existing senders, excluding a self-link,
+    ///   ordered by title then Content ID.
+    /// - `two_hop` excludes the root and its direct `out ∪ in` neighbors and
+    ///   includes uncreated `missing:<title>` nodes as either `via` or target.
+    ///   Entries are deduplicated per target with the distinct-`via` count in
+    ///   `weight` and the smallest `via` key as representative, ordered by
+    ///   weight descending, `via` key, target title, then target key.
+    ///
+    /// The result never depends on `updated_at`, so reordering metadata cannot
+    /// reorder the output.
+    pub fn query_links(
+        &self,
+        id: &str,
+        include: &[LinkQuerySection],
+        limit: usize,
+    ) -> LinkQueryResult {
+        let wants = |section| include.contains(&section);
+        let node = |key: &str| self.query_node(key);
+        let outgoing = wants(LinkQuerySection::Outgoing).then(|| {
+            let items = self
+                .outgoing(id)
+                .iter()
+                .map(|target| node(target))
+                .collect::<Vec<_>>();
+            LinkQueryPage::new(items, limit)
+        });
+        let backlinks = wants(LinkQuerySection::Backlinks).then(|| {
+            let mut items = self
+                .incoming
+                .get(id)
+                .map(|senders| {
+                    senders
+                        .iter()
+                        .filter(|sender| sender.as_str() != id)
+                        .filter(|sender| self.resolver.contains(sender))
+                        .map(|sender| node(sender))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            items.sort_by(|left, right| {
+                left.title
+                    .cmp(&right.title)
+                    .then_with(|| left.key.cmp(&right.key))
+            });
+            LinkQueryPage::new(items, limit)
+        });
+        let two_hop = wants(LinkQuerySection::TwoHop).then(|| {
+            let mut items = undirected_two_hop(self, id)
+                .into_iter()
+                .filter(|entry| {
+                    self.resolver.contains(&entry.page) || entry.page.starts_with("missing:")
+                })
+                .map(|entry| LinkQueryHop {
+                    via: node(&entry.via),
+                    target: node(&entry.page),
+                    weight: entry.weight,
+                })
+                .collect::<Vec<_>>();
+            items.sort_by(|left, right| {
+                right
+                    .weight
+                    .cmp(&left.weight)
+                    .then_with(|| left.via.key.cmp(&right.via.key))
+                    .then_with(|| left.target.title.cmp(&right.target.title))
+                    .then_with(|| left.target.key.cmp(&right.target.key))
+            });
+            LinkQueryPage::new(items, limit)
+        });
+        LinkQueryResult {
+            outgoing,
+            backlinks,
+            two_hop,
+        }
+    }
+
+    fn query_node(&self, key: &str) -> LinkQueryNode {
+        match self.resolver.page(key) {
+            Some(page) => LinkQueryNode {
+                key: key.to_owned(),
+                id: Some(page.id.clone()),
+                title: page.title.clone(),
+                content_type: Some(page.content_type.clone()),
+                missing: false,
+            },
+            None => LinkQueryNode {
+                key: key.to_owned(),
+                id: None,
+                title: key.strip_prefix("missing:").unwrap_or(key).to_owned(),
+                content_type: None,
+                missing: key.starts_with("missing:"),
+            },
+        }
     }
 }
 
@@ -1863,5 +2023,183 @@ mod tests {
 
     fn text_body(text: &str) -> String {
         text.to_owned()
+    }
+
+    #[test]
+    fn query_links_orders_backlinks_and_outgoing_deterministically_without_updated_at() {
+        let build = |updated_at: (i64, i64, i64, i64)| {
+            let mut root = page("r", "Root");
+            root.updated_at = updated_at.3;
+            let mut same_a = page("sa", "Same");
+            same_a.updated_at = updated_at.0;
+            let mut same_b = page("sb", "Same");
+            same_b.updated_at = updated_at.1;
+            let mut alpha = page("sc", "Alpha");
+            alpha.updated_at = updated_at.2;
+            let pages = vec![
+                root,
+                same_a,
+                same_b,
+                alpha,
+                page("o2", "Beta"),
+                page("o1", "Alpha Out"),
+                typed("embed", "Embed", "attachment"),
+            ];
+            let bodies = BTreeMap::from([
+                (
+                    "r".to_owned(),
+                    "[[Beta]] [[Alpha Out]] [[Root]] ![[Embed]]".to_owned(),
+                ),
+                ("sa".to_owned(), "[[Root]]".to_owned()),
+                ("sb".to_owned(), "[[Root]]".to_owned()),
+                ("sc".to_owned(), "[[Root]]".to_owned()),
+            ]);
+            LinkGraph::new(pages, &bodies)
+        };
+        let first = build((100, 1, 50, 10));
+        let second = build((1, 100, 50, 1000));
+        let include = [LinkQuerySection::Outgoing, LinkQuerySection::Backlinks];
+        let first_result = first.query_links("r", &include, 50);
+        let second_result = second.query_links("r", &include, 50);
+        assert_eq!(first_result, second_result);
+
+        let outgoing = first_result.outgoing.unwrap();
+        assert_eq!(
+            outgoing
+                .items
+                .iter()
+                .map(|node| node.id.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["o2", "o1", "r"],
+            "first-link order, self included, embed excluded"
+        );
+        let backlinks = first_result.backlinks.unwrap();
+        assert_eq!(
+            backlinks
+                .items
+                .iter()
+                .map(|node| node.id.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["sc", "sa", "sb"],
+            "title ascending then Content ID ascending"
+        );
+        assert!(first_result.two_hop.is_none());
+    }
+
+    #[test]
+    fn query_links_two_hop_aggregates_vias_and_includes_missing_nodes() {
+        let graph = graph(
+            &[
+                ("r", "Root"),
+                ("v1", "Via1"),
+                ("v2", "Via2"),
+                ("s", "Shared"),
+                ("z", "Zed"),
+                ("e", "Embed"),
+            ],
+            &[
+                ("r", "[[Via1]] [[Via2]] [[Root]] ![[Embed]]"),
+                ("v1", "[[Shared]] [[Ghost]] [[Zed]] [[Root]]"),
+                ("v2", "[[Shared]] [[Ghost]] [[Zed]] [[Solo]]"),
+            ],
+        );
+        let result = graph.query_links("r", &[LinkQuerySection::TwoHop], 50);
+        let two_hop = result.two_hop.unwrap();
+        let summary = two_hop
+            .items
+            .iter()
+            .map(|hop| {
+                (
+                    hop.via.key.as_str(),
+                    hop.target.key.as_str(),
+                    hop.target.title.as_str(),
+                    hop.target.missing,
+                    hop.weight,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            vec![
+                ("v1", "missing:Ghost", "Ghost", true, 2),
+                ("v1", "s", "Shared", false, 2),
+                ("v1", "z", "Zed", false, 2),
+                ("v2", "missing:Solo", "Solo", true, 1),
+            ],
+            "weight descending, then representative via key, target title and key"
+        );
+        let ghost = &two_hop.items[0];
+        assert_eq!(ghost.target.id, None);
+        assert_eq!(ghost.target.content_type, None);
+        assert_eq!(ghost.via.id.as_deref(), Some("v1"));
+        assert_eq!(ghost.via.content_type.as_deref(), Some("page"));
+        assert!(!ghost.via.missing);
+        assert!(
+            two_hop.items.iter().all(|hop| hop.target.key != "r"
+                && hop.target.key != "v1"
+                && hop.target.key != "v2"
+                && hop.via.key != "r"),
+            "the root and direct neighbors are excluded"
+        );
+    }
+
+    #[test]
+    fn query_links_excludes_embeds_from_every_section() {
+        let graph = graph(
+            &[("r", "Root"), ("e", "Embed"), ("t", "Target")],
+            &[("r", "![[Embed]]"), ("e", "[[Target]]")],
+        );
+        let result = graph.query_links(
+            "r",
+            &[
+                LinkQuerySection::Outgoing,
+                LinkQuerySection::Backlinks,
+                LinkQuerySection::TwoHop,
+            ],
+            50,
+        );
+        assert!(result.outgoing.unwrap().items.is_empty());
+        assert!(result.backlinks.unwrap().items.is_empty());
+        assert!(result.two_hop.unwrap().items.is_empty());
+        let embed = graph.query_links("e", &[LinkQuerySection::Backlinks], 50);
+        assert!(embed.backlinks.unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn query_links_reports_total_and_truncates_each_section_independently() {
+        let graph = graph(
+            &[
+                ("r", "Root"),
+                ("o1", "Out 1"),
+                ("o2", "Out 2"),
+                ("o3", "Out 3"),
+                ("b1", "Back 1"),
+                ("b2", "Back 2"),
+            ],
+            &[
+                ("r", "[[Out 1]] [[Out 2]] [[Out 3]]"),
+                ("b1", "[[Root]]"),
+                ("b2", "[[Root]]"),
+            ],
+        );
+        let include = [LinkQuerySection::Outgoing, LinkQuerySection::Backlinks];
+        let result = graph.query_links("r", &include, 2);
+        let outgoing = result.outgoing.unwrap();
+        assert_eq!(outgoing.items.len(), 2);
+        assert_eq!(outgoing.total, 3);
+        assert!(outgoing.truncated);
+        let backlinks = result.backlinks.unwrap();
+        assert_eq!(backlinks.items.len(), 2);
+        assert_eq!(backlinks.total, 2);
+        assert!(!backlinks.truncated);
+
+        let exact = graph.query_links("r", &include, 3);
+        let outgoing = exact.outgoing.unwrap();
+        assert_eq!(outgoing.items.len(), 3);
+        assert!(!outgoing.truncated);
+
+        let zero = graph.query_links("r", &include, 0);
+        assert!(zero.outgoing.unwrap().items.is_empty());
+        assert!(zero.backlinks.unwrap().items.is_empty());
     }
 }

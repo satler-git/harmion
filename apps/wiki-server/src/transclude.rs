@@ -13,9 +13,9 @@
 use std::collections::BTreeMap;
 
 use harmion_wiki_core::{
-    LinkGraph, LinkResolver as CoreLinkResolver, OutlineItem, PageRef, TwoHopGraph, TwoHopLink,
-    WikiLink, link_target_base as core_link_target_base, missing_node_key as core_missing_node_key,
-    outline, parse_links, scan_embedded_blocks,
+    LinkGraph, LinkQueryResult, LinkQuerySection, LinkResolver as CoreLinkResolver, OutlineItem,
+    PageRef, TwoHopGraph, TwoHopLink, WikiLink, link_target_base as core_link_target_base,
+    missing_node_key as core_missing_node_key, outline, parse_links, scan_embedded_blocks,
 };
 use serde::Serialize;
 
@@ -188,6 +188,16 @@ impl<'a> LinkView<'a> {
     /// `via` then `target`.
     pub fn two_hop(&self, id: &str) -> Vec<TwoHopLink> {
         self.graph.two_hop(id)
+    }
+
+    /// Unified deterministic query used by `wiki/links`.
+    pub fn query_links(
+        &self,
+        id: &str,
+        include: &[LinkQuerySection],
+        limit: usize,
+    ) -> LinkQueryResult {
+        self.graph.query_links(id, include, limit)
     }
 }
 

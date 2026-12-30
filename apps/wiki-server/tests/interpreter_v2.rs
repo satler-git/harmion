@@ -1128,6 +1128,34 @@ fn wait_for_provider_callable(socket: &Path) -> Value {
     }
 }
 
+fn call_provider(
+    socket: &Path,
+    list: &Value,
+    name: &str,
+    invocation_id: &str,
+    input: Value,
+) -> Value {
+    let provider = list["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["name"] == name)
+        .unwrap_or_else(|| panic!("provider {name} missing from {list}"));
+    rpc(
+        socket,
+        "interpreter-call",
+        json!({
+            "invocation_id": invocation_id,
+            "provider": name,
+            "provider_id": provider["provider_id"],
+            "manifest_digest": provider["manifest_digest"],
+            "input": input,
+            "timeout_ms": 5000,
+            "no_cache": true,
+        }),
+    )
+}
+
 #[test]
 fn built_in_providers_register_v2_attach_on_one_ws_and_call_returns_data_and_displays() {
     let (root, node, fake) = setup("interp-v2-register");
@@ -1156,7 +1184,7 @@ fn built_in_providers_register_v2_attach_on_one_ws_and_call_returns_data_and_dis
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(
             names,
-            ["wiki/backlinks", "wiki/outline", "wiki/transclude"]
+            ["wiki/links", "wiki/outline", "wiki/transclude"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect()
@@ -1249,6 +1277,132 @@ fn built_in_providers_register_v2_attach_on_one_ws_and_call_returns_data_and_dis
         displays[0]["text"].as_str().unwrap().contains("Home"),
         "display: {displays:?}"
     );
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn wiki_links_returns_data_displays_and_partial_over_interpreter_v2() {
+    let (root, node, fake) = setup("interp-v2-links");
+    let alpha = "bb".repeat(32);
+    let beta = "dd".repeat(32);
+    let gamma = "ee".repeat(32);
+    fake.add_page(&alpha, "Alpha", "# Alpha\n\n[[Home]]\n");
+    fake.add_page(&beta, "Beta", "# Beta\n\n[[Home]]\n");
+    fake.add_page(&gamma, "Gamma", "# Gamma\n\n[[Home]] [[Ghost]]\n");
+    let server = start_server(&root, &node);
+    let socket = server.socket.clone();
+    wait_provider_connected(&fake, 3);
+    let list = wait_for_provider_callable(&socket);
+
+    let limited = call_provider(
+        &socket,
+        &list,
+        "wiki/links",
+        &"11".repeat(32),
+        json!({"id": PAGE_ID, "include": ["backlinks"], "limit": 2}),
+    );
+    assert!(limited.get("error").is_none(), "call failed: {limited}");
+    let result = limited["result"].clone();
+    assert_eq!(result["status"], "ok");
+    assert_eq!(result["partial"], true);
+    assert!(result["watermark"].is_null());
+    assert!(result["data"].get("outgoing").is_none());
+    assert!(result["data"].get("two_hop").is_none());
+    let backlinks = &result["data"]["backlinks"];
+    assert_eq!(backlinks["total"], 3);
+    assert_eq!(backlinks["truncated"], true);
+    let items = backlinks["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], alpha);
+    assert_eq!(items[0]["title"], "Alpha");
+    assert_eq!(items[0]["content_type"], "page");
+    assert_eq!(items[1]["id"], beta);
+    let displays = result["displays"].as_array().unwrap();
+    assert_eq!(displays.len(), 1);
+    assert_eq!(displays[0]["media_type"], "text/markdown");
+    let text = displays[0]["text"].as_str().unwrap();
+    assert!(text.contains("…他 1 件"), "{text}");
+    assert!(text.contains(&format!("[[{alpha}|Alpha]]")), "{text}");
+    assert!(!text.contains("発リンク"), "{text}");
+    assert!(!text.contains("2-hop"), "{text}");
+
+    let full = call_provider(
+        &socket,
+        &list,
+        "wiki/links",
+        &"22".repeat(32),
+        json!({"id": PAGE_ID, "include": ["backlinks"], "limit": 3}),
+    );
+    assert!(full.get("error").is_none(), "call failed: {full}");
+    let result = full["result"].clone();
+    assert_eq!(result["partial"], false);
+    let backlinks = &result["data"]["backlinks"];
+    assert_eq!(backlinks["truncated"], false);
+    assert_eq!(backlinks["items"].as_array().unwrap().len(), 3);
+    let text = result["displays"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("…他"), "{text}");
+
+    let all = call_provider(
+        &socket,
+        &list,
+        "wiki/links",
+        &"33".repeat(32),
+        json!({"id": PAGE_ID}),
+    );
+    assert!(all.get("error").is_none(), "call failed: {all}");
+    let result = all["result"].clone();
+    assert_eq!(result["partial"], false);
+    assert_eq!(result["watermark"], Value::Null);
+    assert!(
+        result["data"]["outgoing"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(result["data"]["backlinks"]["total"], 3);
+    let two_hop = result["data"]["two_hop"]["items"].as_array().unwrap();
+    assert_eq!(two_hop.len(), 1);
+    assert_eq!(two_hop[0]["via"]["id"], gamma);
+    assert_eq!(two_hop[0]["via"]["missing"], false);
+    assert_eq!(two_hop[0]["target"]["missing"], true);
+    assert_eq!(two_hop[0]["target"]["id"], Value::Null);
+    assert_eq!(two_hop[0]["target"]["content_type"], Value::Null);
+    assert_eq!(two_hop[0]["target"]["excerpt"], "");
+    assert_eq!(two_hop[0]["target"]["title"], "Ghost");
+    assert_eq!(two_hop[0]["weight"], 1);
+    let text = result["displays"][0]["text"].as_str().unwrap();
+    assert!(text.contains("発リンク"), "{text}");
+    assert!(text.contains("バックリンク"), "{text}");
+    assert!(text.contains("2-hop"), "{text}");
+    assert!(text.contains("(なし)"), "{text}");
+    assert!(text.contains("[[Ghost]]"), "{text}");
+    assert!(text.contains(&format!("[[{gamma}|Gamma]]")), "{text}");
+
+    // The retired provider name is not found locally or through the node.
+    let retired = rpc(
+        &socket,
+        "provider_call",
+        json!({"name": "wiki/backlinks", "id": PAGE_ID}),
+    );
+    assert_eq!(retired["error"]["code"], 404, "{retired}");
+
+    // The local RPC wrapper routes `name` and leaves the Provider input intact.
+    let local = rpc(
+        &socket,
+        "provider_call",
+        json!({
+            "name": "wiki/links",
+            "id": PAGE_ID,
+            "include": ["backlinks"],
+            "limit": 2,
+        }),
+    );
+    assert!(local.get("error").is_none(), "local call failed: {local}");
+    assert_eq!(local["result"]["partial"], true);
+    assert_eq!(local["result"]["data"]["backlinks"]["total"], 3);
+    assert_eq!(local["result"]["displays"].as_array().unwrap().len(), 1);
 
     drop(server);
     let _ = std::fs::remove_dir_all(root);

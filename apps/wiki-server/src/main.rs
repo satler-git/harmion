@@ -104,7 +104,7 @@ enum Command {
         #[arg(long = "provide-name", value_delimiter = ',')]
         provide_name: Vec<String>,
         /// Register only one built-in Provider manifest instead of all three:
-        /// `wiki/backlinks`, `wiki/outline` or `wiki/transclude`.
+        /// `wiki/links`, `wiki/outline` or `wiki/transclude`.
         #[arg(
             long = "provider-name",
             value_name = "NAME",

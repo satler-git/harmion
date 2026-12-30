@@ -260,6 +260,24 @@ impl State {
             .ok_or_else(|| RpcError::not_found(format!("content {id:?} not found")))
     }
 
+    pub(crate) fn content(&self, id: &str) -> Option<&Content> {
+        self.contents.get(id)
+    }
+
+    /// Run the unified `wiki/links` query against one snapshot. `LinkView` is
+    /// built exactly once per call and serves every requested section.
+    pub(crate) fn links_query(
+        &self,
+        id: &str,
+        include: &[harmion_wiki_core::LinkQuerySection],
+        limit: usize,
+    ) -> RpcResult<(Content, harmion_wiki_core::LinkQueryResult)> {
+        let page = self.open(id)?;
+        let links = LinkView::new(&self.contents);
+        let result = links.query_links(id, include, limit);
+        Ok((page, result))
+    }
+
     /// Store an attachment original and create its `kind=attachment` Content.
     /// The bytes are written to the hash-addressed CAS first; the Content is a
     /// separate record, so the same original can back several Contents. A

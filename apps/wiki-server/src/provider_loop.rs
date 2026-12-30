@@ -855,13 +855,15 @@ impl ProviderLoop {
                             let sent = match outcome {
                                 Ok(output) => {
                                     let displays = output.displays();
+                                    let partial = output.partial;
+                                    let watermark = output.watermark.clone();
                                     client
                                         .succeed_with(
                                             call_id,
                                             output.data,
                                             displays,
-                                            false,
-                                            None,
+                                            partial,
+                                            watermark,
                                         )
                                         .await
                                 }
@@ -1120,8 +1122,15 @@ mod tests {
     #[test]
     fn websocket_dispatch_matches_local_provider_call() {
         let state = State::fixture_state();
-        for name in NAMES {
-            let input = json!({"id": "p-home", "depth": 2});
+        for (name, input) in [
+            (
+                "wiki/links",
+                json!({"id": "p-home", "include": ["outgoing"], "limit": 5}),
+            ),
+            ("wiki/outline", json!({"id": "p-home"})),
+            ("wiki/transclude", json!({"id": "p-home", "depth": 2})),
+        ] {
+            assert!(NAMES.contains(&name));
             let local = provider::call(&state, name, &input).unwrap();
             let attached = dispatch(&state, name, &input).unwrap();
             assert_eq!(local["data"], attached.data, "{name} data drifted");
@@ -1129,6 +1138,12 @@ mod tests {
             assert_eq!(
                 local["media_type"], attached.media_type,
                 "{name} media type drifted"
+            );
+            assert_eq!(local["partial"], attached.partial, "{name} partial drifted");
+            assert_eq!(
+                local["watermark"],
+                serde_json::to_value(&attached.watermark).unwrap(),
+                "{name} watermark drifted"
             );
             assert_eq!(
                 local["displays"],
@@ -1144,10 +1159,27 @@ mod tests {
         let unknown = dispatch(&state, "wiki/nope", &json!({"id": "p-home"})).unwrap_err();
         assert_eq!(unknown.code, "not_found");
         assert!(unknown.message.contains("unknown Wiki provider"));
+        let retired = dispatch(&state, "wiki/backlinks", &json!({"id": "p-home"})).unwrap_err();
+        assert_eq!(retired.code, "not_found");
 
         let missing_id = dispatch(&state, "wiki/outline", &json!({})).unwrap_err();
         assert_eq!(missing_id.code, "invalid_input");
         assert!(missing_id.message.contains("id"));
+
+        for (name, input) in [
+            ("wiki/links", json!({"id": "p-home", "bogus": true})),
+            ("wiki/outline", json!({"id": "p-home", "bogus": true})),
+            ("wiki/transclude", json!({"id": "p-home", "bogus": true})),
+            ("wiki/transclude", json!({"id": "p-home", "depth": 0})),
+            ("wiki/transclude", json!({"id": "p-home", "depth": 4})),
+            ("wiki/links", json!({"id": "p-home", "include": []})),
+            ("wiki/links", json!({"id": "p-home", "include": ["nope"]})),
+            ("wiki/links", json!({"id": "p-home", "limit": 0})),
+            ("wiki/links", json!({"id": "p-home", "limit": 201})),
+        ] {
+            let failure = dispatch(&state, name, &input).unwrap_err();
+            assert_eq!(failure.code, "invalid_input", "{name} {input}: {failure:?}");
+        }
     }
 
     #[test]
@@ -1163,7 +1195,7 @@ mod tests {
             ProviderId([0x11; 32])
         );
         assert!(
-            completion_provider_id(&completion, Some("wiki/backlinks"))
+            completion_provider_id(&completion, Some("wiki/links"))
                 .unwrap_err()
                 .contains("expected")
         );
@@ -1202,7 +1234,7 @@ mod tests {
     fn completion_returns_every_provider() {
         let completion = json!({
             "providers": [
-                {"provider_id": "11".repeat(32), "name": "wiki/backlinks"},
+                {"provider_id": "11".repeat(32), "name": "wiki/links"},
                 {"provider_id": "22".repeat(32), "name": "wiki/outline"},
                 {"provider_id": "33".repeat(32), "name": "wiki/transclude"}
             ]
