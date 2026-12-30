@@ -2,7 +2,7 @@
 
 > 2026-12-26 更新: 管理 Web アプリ (`harmion-admin` / `apps/admin/ui`)、ブラウザ OAuth、管理用 loopback TLS/CA は削除した。現行の native 構成は `harmiond` / `harmion` CLI・TUI / `mote` / `mote-hud` / `folio-desktop` / `wiki-server` / `wiki-lsp` / `notes-import` で、npm ビルドは不要。
 
-状態: 設計（実装済み）/ 対象: このリポジトリ全体 / 最終更新: 2026-12-27
+状態: 設計（実装済み）/ 対象: このリポジトリ全体 / 最終更新: 2026-12-30
 正となる実装: [.github/workflows](../../.github/workflows)、[scripts/](../../scripts)、[android/release-apps.toml](../../android/release-apps.toml)
 
 この文書は「どう作るか」ではなく「どう署名し、どう配り、secret をどこに置くか」の設計です。
@@ -248,7 +248,7 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 
 **systemd**
 
-- unit は `default` package の `share/systemd/user/` に入れる。`harmion-update --systemd` で `~/.config/systemd/user/` に置き、`--restart` のときだけ `harmion@<instance>` と `harmion-wiki@<instance>` を再起動する。
+- unit は `default` package の `share/systemd/user/` に入れる。`harmion-update --systemd` で `~/.config/systemd/user/` に置き、`--restart` のときだけ `harmion@<instance>`、`harmion-wiki@<instance>`、および active / enabled な `harmion-mcp@<instance>.service` インスタンスを再起動する（未設定ホストでは `harmion-mcp@` を起動しない）。
 - dotfiles / home-manager の module は作らない。
 
 ### 6.2 Android
@@ -447,7 +447,7 @@ checks.<system> = { ... };
 - `profiles/<tag>` は `nix build --out-link` の後、`nix-store --add-root` で GC root として登録する。out-link を `mv` すると auto root が切れるため。
 - `current` を付け替えるだけで version が変わる。旧 profile を残せば `--rollback` できる。
 - 初回は既存の `~/.local/bin/harmion*`（実ファイル）を `~/.local/share/harmion/pre-install/` に退避してから symlink に置き換える。
-- systemd unit は `harmion-update --systemd` で `~/.config/systemd/user/` に置く。`--restart` のときだけ `harmion@<instance>` と `harmion-wiki@<instance>` を再起動する。
+- systemd unit は `harmion-update --systemd` で `~/.config/systemd/user/` に置く。`--restart` のときだけ `harmion@<instance>`、`harmion-wiki@<instance>`、および active / enabled な `harmion-mcp@<instance>.service` インスタンスを再起動する（未設定ホストでは `harmion-mcp@` を起動しない）。
 
 ### 8.3 なぜ musl を使わないか
 

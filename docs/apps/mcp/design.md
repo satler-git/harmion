@@ -185,6 +185,6 @@ A-3 Step 3 で実装済み（配布）:
 - Nix パッケージ `harmion-mcp`（`flake.nix` の `packages` と `default` 環境）。`Cargo.nix` / `crate-hashes.json` は crate2nix で再生成済み。
 - systemd user service [deploy/systemd/harmion-mcp@.service](../../../deploy/systemd/harmion-mcp@.service)。`EnvironmentFile` で 0600 のトークンファイルを必須にし、既定 bind `127.0.0.1:8787`、Bearer 認証必須のまま起動する。運用手順は [Linux user service](../../ops/linux-service.md#mcp-serverharmion-mcp)。
 - `harmion-mcp` のサードパーティライセンス通知（`scripts/generate-third-party-notices.sh` と `licenses/harmion-mcp/THIRD-PARTY-NOTICES.txt`）を同梱。
-- `harmion-update` のバイナリ symlink、`--systemd` の unit 配置、`--restart` の対象（導入済み unit のみ）に追加。
+- `harmion-update` のバイナリ symlink、`--systemd` の unit 配置、`--restart` の対象（active / enabled な `harmion-mcp@<instance>.service` インスタンスのみ。未設定ホストではスキップ）に追加。
 
 A-3 は完了。残りは A-4 で、`agent` kind 外のユーザー資産への書き込みを、R2 相当の承認を伴う別経路として追加する。
