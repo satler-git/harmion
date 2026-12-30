@@ -1,6 +1,8 @@
 # Folio Desktop の設計
 
-状態: 設計 / 対象: Folio Desktop GUI（作り直し） / 最終更新: 2026-12-30
+状態: 設計
+対象: Folio Desktop GUI（作り直し）
+最終更新: 2026-12-30
 正となる実装: [mockups/folio-desktop](../../../mockups/folio-desktop)（Elyx の設計。実装後は [apps/wiki-gui](../../../apps/wiki-gui)）
 
 この文書は Folio Desktop GUI（`apps/wiki-gui`）の設計である。2026-12-24 に旧シェルを削除し、Folio シェルを既定起動にした。画面の正本は Elyx のモック（[mockups/folio-desktop](../../../mockups/folio-desktop)）とし、この文書は判断と規則を持つ。2026-12-23 以降は実UIスクリーンショット評価のフィードバックをモックより優先し、モック未追随の差分は §12 に記録する。本文テキストの正本をどこに置くかは [text-buffer.md](text-buffer.md) を正とする。
@@ -299,7 +301,9 @@
 - 409 `interpreter_mismatch` は説明を再取得したうえで「定義が更新されました / 再実行してください」の静かな1行にし、次の再実行では新しい digest を使う。その他のエラーは日本語見出し（「実行できませんでした」「時間切れ」「混雑しています」「入力が大きすぎます」など）に code と message を控えめに添え、詳細は stderr に出す。未接続は「未接続」。
 - 深さ4以上はクリック不可のプレーンテキスト（`LINK_OFF` アイコンと `provider(args)`）。未解決の間は provider 分割表示と「参照不可」の専用プレースホルダを出す。
 - 埋め込み出現のキャッシュキーは `block.start` ではなく `ordinal:embed_cache_key` を使い、無効な `EmbedView` を剪定する。埋め込み先の一時読込失敗は rev=None でキャッシュし、status 復帰／refresh で再試行する。`refresh_buffer_meta` の失敗時は status を同期する。`prefetch_one` の clone は借用にした（summaries Vec の clone は残る）。
-- ローカル RPC は `wiki-server` の Interpreter v2 橋渡し（`interpreter-list` / `describe` / `watch` / `call` / `cancel`）を使い、`provider_id` + `manifest_digest` をピン留めする。`wiki-server` が 501 `unsupported`（非 node バックエンド）を返す場合だけ旧 `provider_call` にフォールバックする。組み込み Provider は `wiki/backlinks`・`wiki/outline`・`wiki/transclude` で、入力は埋め込み先 ID と `depth: N`（1〜3）だけを解釈する。provider 一覧はバックグラウンドの `interpreter-list` + 20秒 `interpreter-watch` で更新する。手動再実行は該当呼び出しにだけ `no_cache: true` を送る。取得時刻表示・引数フォーム・`query(...)` 変換・TTL ベースの stale 表示・入力ストリーミングは未実装。
+- ローカル RPC は `wiki-server` の Interpreter v2 橋渡し（`interpreter-list` / `describe` / `watch` / `call` / `cancel`）を使い、`provider_id` + `manifest_digest` をピン留めする。`wiki-server` が 501 `unsupported`（非 node バックエンド）を返す場合だけ旧 `provider_call` にフォールバックし、パース済みの `input` 全体を透過する。組み込み Provider は `wiki/links`・`wiki/outline`・`wiki/transclude` に統一した。
+- `![provider(args)]` の `args` は汎用引数パーサで解釈する。空または空白のみは `{}`、`{...}` は JSON オブジェクト、それ以外は `key: value` のカンマ区切り（キーは `[a-zA-Z0-9_-]+` で重複不可、値は JSON リテラルまたは裸識別子、配列要素も同様）として扱う。`id` は引数で明示されていない場合だけ埋め込み先 ID を補完し、明示値は上書きしない。構文不正はノードへ送らず、ブロック上に静かな `invalid_input` を表示する。
+- `wiki/links` は `include`（`outgoing` / `backlinks` / `two_hop`、省略時は全部）と `limit`（1〜200、省略時50）、`wiki/outline` は `id`、`wiki/transclude` は `depth`（1〜3、省略時1）を受け取る。全3種は manifest schema で入力を厳格に検証し、未知キー・型不一致・範囲外を拒否する。provider 一覧はバックグラウンドの `interpreter-list` + 20秒 `interpreter-watch` で更新する。手動再実行は該当呼び出しにだけ `no_cache: true` を送る。取得時刻表示・引数フォーム・`query(...)` 変換・TTL ベースの stale 表示・入力ストリーミングは未実装。
 
 ### 5.6 競合
 

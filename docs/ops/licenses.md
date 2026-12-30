@@ -1,7 +1,8 @@
 # サードパーティライセンス表記
 
-状態: 手順 / 対象: 全配布物のライセンス通知
-最終更新: 2026-12-19
+状態: 手順
+対象: 全配布物のライセンス通知
+最終更新: 2026-12-30
 正となる実装: [scripts/generate-third-party-notices.sh](../../scripts/generate-third-party-notices.sh)、[about.toml](../../about.toml)
 
 依存 OSS のライセンス要件を満たすため、配布物ごとにサードパーティ通知を生成して同梱する。MIT / BSD / Apache-2.0 などの表示義務は、著作権表示とライセンス全文を配布物に含めることで満たす。画面がない配布物はテキストを同梱し、Android は同じデータをライセンス画面に表示する。
@@ -18,6 +19,7 @@
 | `folio-desktop`（`wiki-gui`。デスクトップ） | `apps/wiki-gui/Cargo.toml` | バイナリに埋め込み、`folio-desktop --licenses` / `wiki-gui --licenses` で表示。Nix では `share/licenses/folio-desktop/` にも配置 |
 | `wiki-server` | `apps/wiki-server/Cargo.toml` | Nix の `share/licenses/wiki-server/` |
 | `wiki-lsp` | `apps/wiki-lsp/Cargo.toml` | Nix の `share/licenses/wiki-lsp/` |
+| `harmion-mcp` | `apps/mcp/Cargo.toml` | Nix の `share/licenses/harmion-mcp/` |
 | Harmion node APK | Gradle 依存 + Android ネイティブ Rust | このアプリについて → ライセンス |
 | Mote APK | Gradle 依存 + Android ネイティブ Rust | 設定 → Mote について → ライセンス |
 
@@ -50,6 +52,7 @@ licenses/harmiond/THIRD-PARTY-NOTICES.txt
 licenses/wiki-gui/THIRD-PARTY-NOTICES.txt
 licenses/wiki-server/THIRD-PARTY-NOTICES.txt
 licenses/wiki-lsp/THIRD-PARTY-NOTICES.txt
+licenses/harmion-mcp/THIRD-PARTY-NOTICES.txt
 licenses/mote/THIRD-PARTY-NOTICES.txt
 licenses/mote-hud/THIRD-PARTY-NOTICES.txt
 licenses/notes-import/THIRD-PARTY-NOTICES.txt

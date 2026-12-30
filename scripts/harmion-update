@@ -33,7 +33,7 @@ Options:
   --list            List installed profiles
   --prune           Remove profiles other than current and previous
   --systemd         Install harmion@, harmion-wiki@, harmion-mcp@ and backup units, then run daemon-reload
-  --restart         Restart harmion@<instance>, harmion-wiki@<instance> and harmion-mcp@<instance> after installing
+  --restart         Restart harmion@<instance>, harmion-wiki@<instance> and active or enabled harmion-mcp@ instances after installing
   --dry-run         Print what would be done
   -h, --help        Show this help
 EOF
@@ -304,14 +304,36 @@ if ((restart)); then
         else
             log "harmion-wiki@$instance.service is not installed; skipped restart"
         fi
-        if systemctl --user cat "harmion-mcp@$instance.service" >/dev/null 2>&1; then
-            systemctl --user reset-failed "harmion-mcp@$instance.service" 2>/dev/null || true
-            systemctl --user restart "harmion-mcp@$instance.service"
-        else
-            log "harmion-mcp@$instance.service is not installed; skipped restart"
-        fi
     else
-        log "would restart harmion@$instance.service, harmion-wiki@$instance.service and harmion-mcp@$instance.service"
+        log "would restart harmion@$instance.service, harmion-wiki@$instance.service"
+    fi
+    # harmion-mcp@ requires its 0600 EnvironmentFile. Restart only instances
+    # that are currently active or enabled, so a host that never configured
+    # MCP does not start a failing unit (and multiple instances are covered).
+    mcp_units=()
+    while IFS= read -r unit; do
+        [[ -n "$unit" ]] || continue
+        if systemctl --user is-active --quiet "$unit" 2>/dev/null \
+            || systemctl --user is-enabled --quiet "$unit" 2>/dev/null; then
+            mcp_units+=("$unit")
+        fi
+    done < <(
+        {
+            systemctl --user list-units --all --type=service --no-legend --plain 'harmion-mcp@*.service' 2>/dev/null || true
+            systemctl --user list-unit-files --type=service --no-legend --plain 'harmion-mcp@*.service' 2>/dev/null || true
+        } | awk '$1 ~ /^harmion-mcp@[^@/]+\.service$/ { print $1 }' | sort -u
+    )
+    if ((${#mcp_units[@]} == 0)); then
+        log "no active or enabled harmion-mcp@ instances; skipped restart"
+    elif ((dry_run == 0)); then
+        for unit in "${mcp_units[@]}"; do
+            systemctl --user reset-failed "$unit" 2>/dev/null || true
+            systemctl --user restart "$unit"
+        done
+    else
+        for unit in "${mcp_units[@]}"; do
+            log "would restart $unit"
+        done
     fi
 fi
 

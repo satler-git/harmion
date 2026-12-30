@@ -62,6 +62,33 @@ UNITS = [
             "Install": {"WantedBy": "default.target"},
         },
     },
+    {
+        "path": ROOT / "deploy/systemd/harmion-mcp@.service",
+        "exec": '"%h/.local/bin/harmion-mcp"',
+        "expected": {
+            "Unit": {
+                "Description": "Harmion MCP server (%i)",
+                "Wants": "harmion@%i.service",
+                "After": "harmion@%i.service",
+                "StartLimitIntervalSec": "0",
+            },
+            "Service": {
+                "Type": "simple",
+                "ExecStart": '"%h/.local/bin/harmion-mcp" serve --node "%h/.local/share/harmion/%i"',
+                "EnvironmentFile": "%h/.config/harmion/mcp-%i.env",
+                "UMask": "0077",
+                "Restart": "on-failure",
+                "RestartSec": "5s",
+                "KillSignal": "SIGTERM",
+                "TimeoutStopSec": "30s",
+                "NoNewPrivileges": "yes",
+                "StandardOutput": "journal",
+                "StandardError": "journal",
+                "SyslogIdentifier": "harmion-mcp-%i",
+            },
+            "Install": {"WantedBy": "default.target"},
+        },
+    },
 ]
 
 
@@ -82,8 +109,10 @@ def main():
     texts = {}
     for entry in UNITS:
         texts[entry["path"].name] = validate_text(entry)
-    # Exact allowlists also exclude automatic initialization, credentials in env,
-    # root-only User/DynamicUser, notify/watchdog, and untested namespace policy.
+    # Exact allowlists cover the three template units (including the MCP
+    # EnvironmentFile requirement) and also exclude automatic initialization,
+    # credentials in env, root-only User/DynamicUser, notify/watchdog, and
+    # untested namespace policy.
     print("PASS: user-unit paths, permissions, restart/stop policy, directive allowlist")
 
     analyzer = shutil.which("systemd-analyze")
@@ -103,8 +132,8 @@ def main():
                 "[Unit]\nDescription=Static validation target\nDefaultDependencies=no\n",
                 encoding="utf-8",
             )
-        # The Wiki unit orders itself after the node template. A syntax stub is
-        # enough for verification; no service is started.
+        # The Wiki and MCP units order themselves after the node template. A
+        # syntax stub is enough for verification; no service is started.
         node_stub = stage / "harmion@.service"
         node_stub.write_text(
             texts["harmion@.service"].replace(

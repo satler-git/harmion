@@ -202,8 +202,10 @@ journalctl --user -u harmion-mcp@main.service -n 100 --no-pager
 ```
 
 `harmion-update --systemd` でほかの unit と一緒に配置され、`harmion-update --restart` で
-`harmion@main.service`・`harmion-wiki@main.service`・`harmion-mcp@main.service` のうち
-導入済みの unit を再起動する（再起動前に `reset-failed` も実行する）。
+`harmion@main.service` と導入済みの `harmion-wiki@main.service` を再起動する。
+`harmion-mcp@` は `EnvironmentFile` が必須のため、未設定ホストでは起動・再起動せず、
+現在稼働中（`is-active`）または有効化済み（`is-enabled`）のインスタンス
+（`harmion-mcp@<instance>.service`、複数可）だけを `reset-failed` のあと再起動する。
 初回は所有者が有効化する。`harmion-mcp@main.service` を有効にすると `Wants=` により
 `harmion@main.service` も起動対象になる。
 接続認可やトークンファイルを直したあと `failed` が残る場合は
