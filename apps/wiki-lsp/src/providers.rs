@@ -36,6 +36,13 @@ pub struct ProviderInfo {
 }
 
 impl ProviderInfo {
+    /// Only `approved` registrations can be called. `interpreter-list` also
+    /// returns the caller's own `pending` / `revoked` / `unregistered` /
+    /// `superseded` history, which must not be offered as usable Providers.
+    pub fn is_approved(&self) -> bool {
+        self.status == "approved"
+    }
+
     pub fn from_value(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
         let name = object.get("name")?.as_str()?.trim();
@@ -185,7 +192,9 @@ impl ProviderCatalog {
     }
 
     pub fn find(&self, name: &str) -> Option<&ProviderInfo> {
-        self.providers.iter().find(|provider| provider.name == name)
+        self.providers
+            .iter()
+            .find(|provider| provider.name == name && provider.is_approved())
     }
 }
 

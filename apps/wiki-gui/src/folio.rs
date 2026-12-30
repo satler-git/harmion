@@ -1060,6 +1060,10 @@ pub(crate) struct FolioCore {
     /// Calls currently running on the Interpreter worker, keyed by
     /// `invocation_id`, so a result can update its cached embed.
     interpreter_inflight: RefCell<BTreeMap<String, InterpreterInflight>>,
+    /// Title snapshots for background "expanded copy" calls, keyed by
+    /// `invocation_id`. The worker only runs the RPC; the UI rewrites links and
+    /// writes the clipboard when the result arrives.
+    pending_expanded_copies: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
     /// Background Interpreter call executor and its UI-side pump.
     interpreter_runner: Rc<dyn InterpreterRunner>,
     interpreter_pump_scheduled: Cell<bool>,
@@ -1735,6 +1739,7 @@ impl FolioState {
             interpreter_reruns: signal(BTreeMap::new()),
             interpreter_no_cache: RefCell::new(BTreeSet::new()),
             interpreter_inflight: RefCell::new(BTreeMap::new()),
+            pending_expanded_copies: RefCell::new(BTreeMap::new()),
             interpreter_runner,
             interpreter_pump_scheduled: Cell::new(false),
             interpreter_pump_active: Cell::new(false),
@@ -2260,6 +2265,7 @@ impl FolioState {
             *self.last_editor_focus.borrow_mut() = None;
         }
         self.prune_interpreter_reruns(&released);
+        self.cancel_interpreter_invocations_for(&released);
         self.releasing.set(false);
     }
 
@@ -3157,43 +3163,108 @@ impl FolioState {
     }
 
     fn handle_interpreter_event(&self, event: InterpreterEvent) {
-        let InterpreterEvent::Finished {
-            owner_id,
-            key,
-            fingerprint,
-            invocation_id,
-            result,
-        } = event;
-        if self
-            .interpreter_inflight
+        match event {
+            InterpreterEvent::Finished {
+                owner_id,
+                key,
+                fingerprint,
+                invocation_id,
+                result,
+            } => {
+                if self
+                    .interpreter_inflight
+                    .borrow_mut()
+                    .remove(&invocation_id)
+                    .is_none()
+                {
+                    return;
+                }
+                self.status.set(self.source.status());
+                let state = interpreter_embed_state(result);
+                let Some(buffer) = self.buffer(&owner_id) else {
+                    return;
+                };
+                let mut updated = false;
+                buffer.embeds.update(|cache| {
+                    if let Some(entry) = cache.get_mut(&key)
+                        && entry.rev == Some(fingerprint)
+                    {
+                        entry.state = state;
+                        updated = true;
+                    }
+                });
+                if updated {
+                    buffer.redecorate_all();
+                }
+            }
+            InterpreterEvent::ExpandedCopyFinished {
+                invocation_id,
+                result,
+            } => self.handle_expanded_copy_finished(invocation_id, result),
+        }
+    }
+
+    fn handle_expanded_copy_finished(
+        &self,
+        invocation_id: String,
+        result: Result<InterpreterCallResult, InterpreterCallError>,
+    ) {
+        let titles = self
+            .pending_expanded_copies
             .borrow_mut()
             .remove(&invocation_id)
-            .is_none()
-        {
-            return;
-        }
-        self.status.set(self.source.status());
-        let state = interpreter_embed_state(result);
-        let Some(buffer) = self.buffer(&owner_id) else {
-            return;
-        };
-        let mut updated = false;
-        buffer.embeds.update(|cache| {
-            if let Some(entry) = cache.get_mut(&key)
-                && entry.rev == Some(fingerprint)
-            {
-                entry.state = state;
-                updated = true;
+            .unwrap_or_default();
+        match result {
+            Ok(result) => {
+                let expanded = result
+                    .displays
+                    .iter()
+                    .find_map(|display| match display {
+                        InterpreterDisplay::Text { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| result.data.to_string());
+                let text = rewrite_copy_links(&expanded, &titles);
+                set_clipboard(ClipboardKind::Clipboard, text);
+                if self.palette_open.get_untracked() {
+                    self.close_palette();
+                }
+                self.show_rename_toast("展開してコピーしました".to_owned());
             }
-        });
-        if updated {
-            buffer.redecorate_all();
+            Err(error) => {
+                eprintln!("wiki-gui: transclude copy failed: {error:?}");
+                if self.palette_open.get_untracked() {
+                    self.palette_notice.set(Some("展開できません".to_owned()));
+                }
+                self.show_rename_toast("展開できません".to_owned());
+            }
         }
     }
 
     /// Sends `interpreter-cancel` for a running invocation on a worker thread.
     fn cancel_interpreter(&self, invocation_id: &str) {
         self.interpreter_runner.cancel(invocation_id);
+    }
+
+    /// Cancels interpreter calls owned by buffers that are no longer reachable
+    /// (a closed tab or window). Their late results are ignored because the
+    /// invocation is removed from `interpreter_inflight`.
+    fn cancel_interpreter_invocations_for(&self, owners: &[String]) {
+        let invocations: Vec<String> = {
+            let mut inflight = self.interpreter_inflight.borrow_mut();
+            let ids: Vec<String> = inflight
+                .iter()
+                .filter(|(_, entry)| owners.iter().any(|owner| owner == &entry.owner_id))
+                .map(|(invocation_id, _)| invocation_id.clone())
+                .collect();
+            for invocation_id in &ids {
+                inflight.remove(invocation_id);
+            }
+            ids
+        };
+        for invocation_id in invocations {
+            self.interpreter_runner.cancel(&invocation_id);
+        }
     }
 
     fn ensure_interpreter_watch_pump(&self) {
@@ -6924,12 +6995,21 @@ impl FolioState {
                 .set(Some("開いているページがありません".to_owned()));
             return;
         };
+        let titles = self.current_display_titles();
         let request = InterpreterCallRequest {
             invocation_id: crate::write::new_request_id(),
             provider: "wiki/transclude".to_owned(),
             input: interpreter_input(&id, "depth: 3"),
             no_cache: false,
         };
+        if self.interpreter_runner.submit_copy(request.clone()) {
+            self.pending_expanded_copies
+                .borrow_mut()
+                .insert(request.invocation_id.clone(), titles);
+            self.palette_notice.set(Some("展開しています".to_owned()));
+            self.ensure_interpreter_pump();
+            return;
+        }
         let expanded = match self.source.interpreter_call(&request) {
             Ok(result) => result
                 .displays
@@ -6945,7 +7025,7 @@ impl FolioState {
                 return;
             }
         };
-        let text = rewrite_copy_links(&expanded, &self.current_display_titles());
+        let text = rewrite_copy_links(&expanded, &titles);
         set_clipboard(ClipboardKind::Clipboard, text);
         self.close_palette();
     }
@@ -13063,13 +13143,62 @@ fn interpreter_input(owner_id: &str, args: &str) -> Value {
 
 /// Turns a finished Interpreter v2 call into the embed state. `displays` is
 /// rendered in order; an empty array falls back to the pretty `data` JSON.
+const MAX_INTERPRETER_DATA_TEXT_BYTES: usize = 256 * 1024;
+
+struct BoundedJsonWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedJsonWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("interpreter data exceeds limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Pretty-print the fallback `data` only while it fits the display budget.
+/// Probing with a bounded writer avoids allocating a huge compact copy first.
+fn format_interpreter_data(data: &Value) -> String {
+    let mut probe = BoundedJsonWriter {
+        bytes: Vec::new(),
+        limit: MAX_INTERPRETER_DATA_TEXT_BYTES,
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut probe, data).is_err() {
+        if probe.exceeded {
+            return "データが大きすぎます".to_owned();
+        }
+        return data.to_string();
+    }
+    match serde_json::to_string_pretty(data) {
+        Ok(pretty) if pretty.len() <= MAX_INTERPRETER_DATA_TEXT_BYTES => pretty,
+        Ok(_) => "データが大きすぎます".to_owned(),
+        Err(_) => data.to_string(),
+    }
+}
+
 fn interpreter_embed_state(
     result: Result<InterpreterCallResult, InterpreterCallError>,
 ) -> EmbedState {
     match result {
         Ok(result) => {
-            let data_text = serde_json::to_string_pretty(&result.data)
-                .unwrap_or_else(|_| result.data.to_string());
+            // Non-empty displays are all that is rendered; formatting `data`
+            // would be wasted UI-thread work for a value nobody sees.
+            let data_text = if result.displays.is_empty() {
+                format_interpreter_data(&result.data)
+            } else {
+                String::new()
+            };
             EmbedState::Resolved(EmbedContent {
                 id: String::new(),
                 title: String::new(),
@@ -17913,6 +18042,7 @@ mod tests {
     /// until the test pushes a result, so the running/cancel UI is observable.
     struct ManualInterpreterRunner {
         requests: RefCell<Vec<InterpreterWorkerRequest>>,
+        copy_requests: RefCell<Vec<InterpreterCallRequest>>,
         cancels: RefCell<Vec<String>>,
         events: RefCell<VecDeque<InterpreterEvent>>,
     }
@@ -17921,6 +18051,7 @@ mod tests {
         fn new() -> Rc<Self> {
             Rc::new(Self {
                 requests: RefCell::new(Vec::new()),
+                copy_requests: RefCell::new(Vec::new()),
                 cancels: RefCell::new(Vec::new()),
                 events: RefCell::new(VecDeque::new()),
             })
@@ -17948,6 +18079,19 @@ mod tests {
                     result,
                 });
         }
+
+        fn push_copy_finished(
+            &self,
+            invocation_id: &str,
+            result: Result<InterpreterCallResult, InterpreterCallError>,
+        ) {
+            self.events
+                .borrow_mut()
+                .push_back(InterpreterEvent::ExpandedCopyFinished {
+                    invocation_id: invocation_id.to_owned(),
+                    result,
+                });
+        }
     }
 
     impl InterpreterRunner for ManualInterpreterRunner {
@@ -17957,6 +18101,11 @@ mod tests {
 
         fn submit(&self, request: InterpreterWorkerRequest) {
             self.requests.borrow_mut().push(request);
+        }
+
+        fn submit_copy(&self, request: InterpreterCallRequest) -> bool {
+            self.copy_requests.borrow_mut().push(request);
+            true
         }
 
         fn cancel(&self, invocation_id: &str) {
@@ -25455,6 +25604,122 @@ mod tests {
     }
 
     #[test]
+    fn palette_copy_expanded_runs_off_the_ui_thread_and_copies_on_completion() {
+        let source = FakeSource::new(&[
+            ("p1", "Alpha", "# Alpha\n\n![[id:p2]]\n"),
+            ("p2", "Beta", "beta body"),
+        ]);
+        let runner = ManualInterpreterRunner::new();
+        let state = FolioState::new_with_interpreter_runner(source.clone(), true, runner.clone());
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        state.set_palette_query("展開");
+        ui.update();
+        ui.take_requests();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+
+        assert!(
+            source.provider_calls.borrow().is_empty(),
+            "the UI thread must not block on the transclude call"
+        );
+        let requests = runner.copy_requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].provider, "wiki/transclude");
+        assert_eq!(requests[0].input, json!({"id": "p1", "depth": 3}));
+        let invocation_id = requests[0].invocation_id.clone();
+        drop(requests);
+        assert!(state.palette_open.get_untracked());
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("展開しています")
+        );
+        assert!(
+            !ui.take_requests().iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard { .. }
+            )),
+            "nothing is copied before the background call finishes"
+        );
+
+        runner.push_copy_finished(
+            &invocation_id,
+            Ok(InterpreterCallResult {
+                invocation_id: invocation_id.clone(),
+                provider_id: "ab".repeat(32),
+                manifest_digest: "cd".repeat(32),
+                data: json!({"unused": true}),
+                displays: vec![InterpreterDisplay::Text {
+                    media_type: "text/markdown".to_owned(),
+                    text: "# Alpha\n\n[[id:p2|Beta label]]".to_owned(),
+                }],
+                partial: false,
+                watermark: None,
+            }),
+        );
+        state.pump_interpreter_events();
+        ui.update();
+
+        assert!(!state.palette_open.get_untracked());
+        let requests = ui.take_requests();
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard {
+                    kind: anti_webui::core::event::ClipboardKind::Clipboard,
+                    text,
+                } if text == "# Alpha\n\nBeta label"
+            )),
+            "the expanded and rewritten text is copied after completion: {requests:?}"
+        );
+        assert_eq!(
+            state.rename_toast.get_untracked().as_deref(),
+            Some("展開してコピーしました")
+        );
+    }
+
+    #[test]
+    fn palette_copy_expanded_async_failure_reports_without_copying() {
+        let source = FakeSource::new(&[("p1", "Alpha", "body")]);
+        let runner = ManualInterpreterRunner::new();
+        let state = FolioState::new_with_interpreter_runner(source, true, runner.clone());
+        let mut ui = mount(state.clone());
+        shortcut(&mut ui, "k");
+        state.set_palette_query("展開");
+        ui.update();
+        ui.take_requests();
+        press_named(&mut ui, NamedKey::ArrowDown, Modifiers::default());
+        press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+        ui.update();
+        let invocation_id = runner.copy_requests.borrow()[0].invocation_id.clone();
+        runner.push_copy_finished(
+            &invocation_id,
+            Err(InterpreterCallError::Unavailable {
+                code: Some(503),
+                contract_code: "interpreter_unavailable".to_owned(),
+                message: "offline".to_owned(),
+                transport: false,
+            }),
+        );
+        state.pump_interpreter_events();
+        ui.update();
+
+        assert!(state.palette_open.get_untracked());
+        assert_eq!(
+            state.palette_notice.get_untracked().as_deref(),
+            Some("展開できません")
+        );
+        assert!(
+            !ui.take_requests().iter().any(|request| matches!(
+                request,
+                anti_webui::core::platform::PlatformRequest::SetClipboard { .. }
+            )),
+            "nothing is copied when the async expansion fails"
+        );
+    }
+
+    #[test]
     fn palette_search_shows_the_create_row_only_without_an_exact_page() {
         let source = FakeSource::new(&[
             (
@@ -28300,6 +28565,58 @@ mod tests {
     }
 
     #[test]
+    fn interpreter_data_is_only_pretty_printed_for_the_empty_displays_fallback() {
+        let with_displays = interpreter_embed_state(Ok(InterpreterCallResult {
+            invocation_id: "a".repeat(64),
+            provider_id: "ab".repeat(32),
+            manifest_digest: "cd".repeat(32),
+            data: json!({"answer": 42}),
+            displays: vec![InterpreterDisplay::Text {
+                media_type: "text/plain".to_owned(),
+                text: "shown".to_owned(),
+            }],
+            partial: false,
+            watermark: None,
+        }));
+        let EmbedState::Resolved(content) = with_displays else {
+            panic!("expected resolved content");
+        };
+        assert!(
+            content.data_text.is_empty(),
+            "non-empty displays skip formatting data JSON"
+        );
+        assert_eq!(content.displays.len(), 1);
+
+        let empty_displays = interpreter_embed_state(Ok(InterpreterCallResult {
+            invocation_id: "a".repeat(64),
+            provider_id: "ab".repeat(32),
+            manifest_digest: "cd".repeat(32),
+            data: json!({"answer": 42}),
+            displays: Vec::new(),
+            partial: false,
+            watermark: None,
+        }));
+        let EmbedState::Resolved(content) = empty_displays else {
+            panic!("expected resolved content");
+        };
+        assert!(content.data_text.contains("\"answer\": 42"));
+
+        let huge = interpreter_embed_state(Ok(InterpreterCallResult {
+            invocation_id: "a".repeat(64),
+            provider_id: "ab".repeat(32),
+            manifest_digest: "cd".repeat(32),
+            data: json!({"text": "x".repeat(MAX_INTERPRETER_DATA_TEXT_BYTES + 1)}),
+            displays: Vec::new(),
+            partial: false,
+            watermark: None,
+        }));
+        let EmbedState::Resolved(content) = huge else {
+            panic!("expected resolved content");
+        };
+        assert_eq!(content.data_text, "データが大きすぎます");
+    }
+
+    #[test]
     fn an_interpreter_re_resolves_when_another_page_changes_or_is_removed() {
         let source = FakeSource::new(&[
             ("p1", "One", "intro\n\n![wiki/backlinks()]\n"),
@@ -28460,6 +28777,41 @@ mod tests {
         let text = visible_text();
         assert!(text.contains("定義が更新されました"), "{text}");
         assert!(text.contains("再実行してください"), "{text}");
+    }
+
+    #[test]
+    fn closing_a_tab_cancels_its_inflight_interpreter_calls() {
+        let source = FakeSource::new(&[
+            ("p1", "One", "intro\n\n![wiki/backlinks()]\n"),
+            ("p2", "Two", "second"),
+        ]);
+        let runner = ManualInterpreterRunner::new();
+        let state = FolioState::new_with_interpreter_runner(source.clone(), true, runner.clone());
+        let mut ui = mount(state.clone());
+        let invocation_id = runner.requests.borrow()[0].request.invocation_id.clone();
+        assert!(
+            state
+                .interpreter_inflight
+                .borrow()
+                .contains_key(&invocation_id)
+        );
+        state.open_page("p2", "Two", "page");
+        ui.update();
+        state.close_tab_by_id("p1");
+        ui.update();
+
+        assert_eq!(
+            runner.cancels.borrow().as_slice(),
+            std::slice::from_ref(&invocation_id),
+            "closing the tab sends interpreter-cancel for its in-flight call"
+        );
+        assert!(
+            !state
+                .interpreter_inflight
+                .borrow()
+                .contains_key(&invocation_id),
+            "the cancelled invocation is forgotten so a late result is ignored"
+        );
     }
 
     #[test]

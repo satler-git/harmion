@@ -372,6 +372,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                         .catalog
                         .providers
                         .iter()
+                        .filter(|provider| provider.is_approved())
                         .map(|provider| format!("`{}`", provider.name))
                         .collect::<Vec<_>>()
                         .join(", ");

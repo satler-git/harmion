@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use harmion_client::protocol::interpreter::{
     DetachReason, ProviderFailure, ProviderId, ProviderManifest, ProviderStatus,
-    RPC_ALREADY_ATTACHED, RPC_DIGEST_MISMATCH, RPC_NOT_APPROVED, patterns_match,
-    validate_provider_name,
+    RPC_ALREADY_ATTACHED, RPC_DIGEST_MISMATCH, RPC_NOT_APPROVED, compute_manifest_digest,
+    patterns_match, validate_provider_name,
 };
 use harmion_client::protocol::{self, ConnectionInfo};
 use harmion_client::{
@@ -376,6 +376,10 @@ struct ProviderState {
     reconcile_at: Option<Instant>,
     attach_retry_at: Option<Instant>,
     hold_until: Option<Instant>,
+    /// Set when this process must stop serving the Provider until it is
+    /// restarted: its local manifest no longer matches the node's active
+    /// generation, or another session took the Provider over.
+    halted: bool,
     attempts: u32,
 }
 
@@ -390,11 +394,15 @@ impl ProviderState {
             reconcile_at: Some(Instant::now()),
             attach_retry_at: None,
             hold_until: None,
+            halted: false,
             attempts: 0,
         }
     }
 
     fn needs_reconcile(&self, now: Instant) -> bool {
+        if self.halted {
+            return false;
+        }
         if self.hold_until.is_some_and(|until| now < until) {
             return false;
         }
@@ -402,6 +410,9 @@ impl ProviderState {
     }
 
     fn wants_attach(&self, now: Instant) -> Option<(ProviderId, String)> {
+        if self.halted {
+            return None;
+        }
         if self.hold_until.is_some_and(|until| now < until) {
             return None;
         }
@@ -420,6 +431,9 @@ impl ProviderState {
     }
 
     fn next_wake(&self, now: Instant) -> Option<Instant> {
+        if self.halted {
+            return None;
+        }
         let mut next: Option<Instant> = None;
         for candidate in [self.reconcile_at, self.attach_retry_at, self.hold_until]
             .into_iter()
@@ -430,6 +444,19 @@ impl ProviderState {
             }
         }
         next
+    }
+
+    /// Stop reconciling and attaching this Provider until `wiki-server` is
+    /// restarted. Used when re-attaching would misrepresent the local
+    /// implementation or fight the session that already owns the Provider.
+    fn halt(&mut self) {
+        self.halted = true;
+        self.status = None;
+        self.digest = None;
+        self.attached_digest = None;
+        self.reconcile_at = None;
+        self.attach_retry_at = None;
+        self.hold_until = None;
     }
 }
 
@@ -534,6 +561,9 @@ impl ProviderLoop {
                             if matches!(reconnect_error, ClientError::ProviderAttachRejected { .. })
                             {
                                 for provider in &mut providers {
+                                    if provider.halted {
+                                        continue;
+                                    }
                                     provider.attached_digest = None;
                                     provider.status = None;
                                     provider.digest = None;
@@ -563,10 +593,19 @@ impl ProviderLoop {
     /// rotated pair kept in memory after a failed save is preferred by the gate.
     async fn access_token(&self) -> Result<[u8; 32], String> {
         let disk = Credentials::load(&self.dir)?;
+        let now = auth::now_seconds();
+        // Hold the cross-process credential lock only when a refresh may be
+        // needed, so a rotation by another `wiki-server` process is adopted
+        // instead of presenting a consumed refresh token.
+        let _lock = if disk.needs_refresh(now) {
+            Some(auth::lock_credentials(&self.dir)?)
+        } else {
+            None
+        };
         let stored = self.gate.load(self.source.as_ref()).map_err(|_| {
             "cannot load node credentials through the shared refresh gate".to_owned()
         })?;
-        if disk.needs_refresh(auth::now_seconds()) && stored.access_token == disk.access_token {
+        if disk.needs_refresh(now) && stored.access_token == disk.access_token {
             let token_client = Client::anonymous(self.info.clone())
                 .map_err(|error| format!("cannot open the node token endpoint: {error}"))?;
             let outcome = self
@@ -605,6 +644,7 @@ impl ProviderLoop {
                         );
                     }
                     gate_entries += 1;
+                    let _lock = auth::lock_credentials(&self.dir)?;
                     let token_client = Client::anonymous(self.info.clone())
                         .map_err(|error| format!("cannot open the node token endpoint: {error}"))?;
                     let failed = protocol::hex(&access);
@@ -901,13 +941,37 @@ impl ProviderLoop {
             protocol::hex(&provider_id.0),
             reason.as_str()
         );
-        if reason == DetachReason::ManifestUpdated && draining {
+        if reason == DetachReason::ManifestUpdated {
             // The node has already promoted a new generation; fetch its digest
             // and re-attach on this same connection while in-flight calls drain.
+            // Only attach with the digest computed from this process's own
+            // manifest: an outdated implementation must not claim the new
+            // generation's digest.
+            let local_digest = match compute_manifest_digest(&state.manifest) {
+                Ok(digest) => digest,
+                Err(error) => {
+                    eprintln!(
+                        "provider: cannot compute the local manifest digest for {}: {error}; \
+                         stopping this Provider until wiki-server is restarted",
+                        state.manifest.name
+                    );
+                    state.halt();
+                    return;
+                }
+            };
             match app.interpreter_describe_provider(provider_id).await {
+                Ok(description) if description.manifest_digest != local_digest => {
+                    eprintln!(
+                        "provider: refusing to attach {} as manifest_digest {}; this process \
+                         serves local manifest_digest {}; stopping this Provider until \
+                         wiki-server is restarted",
+                        state.manifest.name, description.manifest_digest, local_digest
+                    );
+                    state.halt();
+                }
                 Ok(description) if description.status == ProviderStatus::Approved => {
                     state.status = Some(description.status);
-                    state.digest = Some(description.manifest_digest);
+                    state.digest = Some(local_digest);
                     state.attached_digest = None;
                     state.attempts = 0;
                     state.attach_retry_at = None;
@@ -915,7 +979,7 @@ impl ProviderLoop {
                 }
                 Ok(description) => {
                     state.status = Some(description.status);
-                    state.digest = Some(description.manifest_digest);
+                    state.digest = Some(local_digest);
                     state.attached_digest = None;
                     state.attempts = state.attempts.saturating_add(1);
                     state.reconcile_at = Some(Instant::now() + pending_delay(state.attempts));
@@ -934,10 +998,22 @@ impl ProviderLoop {
             }
             return;
         }
-        // `revoked`, `grant_narrowed`, `unregistered`, `superseded` and
-        // `replaced_by_new_session` must not be answered with an immediate
-        // reconnect loop. Log the reason and wait before rechecking the grant
-        // or tombstone state.
+        if reason == DetachReason::ReplacedByNewSession {
+            // Another session owns the Provider now. Retrying after any delay
+            // would steal the session back from it, so stop until an explicit
+            // restart of this process.
+            eprintln!(
+                "provider: {} ({}) was replaced by a new session; not reattaching until \
+                 wiki-server is restarted",
+                state.manifest.name,
+                protocol::hex(&provider_id.0)
+            );
+            state.halt();
+            return;
+        }
+        // `revoked`, `grant_narrowed`, `unregistered` and `superseded` must not
+        // be answered with an immediate reconnect loop. Log the reason and wait
+        // before rechecking the grant or tombstone state.
         state.status = None;
         state.digest = None;
         state.attached_digest = None;
@@ -1244,5 +1320,64 @@ mod tests {
 
         let _ = stop;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replaced_by_new_session_does_not_reattach_or_reconcile() {
+        let manifest = registration("wiki/outline").unwrap();
+        let digest = compute_manifest_digest(&manifest).unwrap();
+        let provider_id = ProviderId([0x11; 32]);
+        let mut state = ProviderState::new(manifest);
+        state.provider_id = Some(provider_id);
+        state.digest = Some(digest.clone());
+        state.status = Some(ProviderStatus::Approved);
+        state.attached_digest = Some(digest.clone());
+        state.reconcile_at = None;
+
+        let info = ConnectionInfo {
+            version: 2,
+            cluster_id: "aa".repeat(32),
+            node_id: "bb".repeat(32),
+            socket: Some("/nonexistent/harmion.sock".to_owned()),
+            endpoint: None,
+            certificate: None,
+        };
+        let app = Client::anonymous(info.clone()).unwrap();
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let provider = ProviderLoop {
+            dir: PathBuf::new(),
+            info,
+            manifests: Vec::new(),
+            source: auth::credential_source(std::path::Path::new("")),
+            gate: RefreshGate::new(),
+            state: Arc::new(Mutex::new(State::fixture_state())),
+            stop: stop_rx,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut providers = vec![state];
+        runtime.block_on(provider.handle_detached(
+            &app,
+            &mut providers,
+            provider_id,
+            digest,
+            DetachReason::ReplacedByNewSession,
+            true,
+        ));
+        let state = &providers[0];
+        assert!(state.halted);
+        let later = Instant::now() + Duration::from_secs(24 * 3600);
+        assert!(
+            !state.needs_reconcile(later),
+            "a provider replaced by another session must not re-register automatically"
+        );
+        assert!(
+            state.wants_attach(later).is_none(),
+            "a provider replaced by another session must not attach again automatically"
+        );
+
+        let _ = stop;
     }
 }

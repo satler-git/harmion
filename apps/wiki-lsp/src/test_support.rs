@@ -45,6 +45,9 @@ pub struct FakeServer {
     path: PathBuf,
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<FakeState>>,
+    describe_calls: Arc<AtomicU64>,
+    watch_requests: Arc<AtomicU64>,
+    watch_delay: Arc<Mutex<Duration>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -75,6 +78,9 @@ impl FakeServer {
             .expect("set fake listener nonblocking");
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let describe_calls = Arc::new(AtomicU64::new(0));
+        let watch_requests = Arc::new(AtomicU64::new(0));
+        let watch_delay = Arc::new(Mutex::new(Duration::ZERO));
         let state = Arc::new(Mutex::new(FakeState {
             contents,
             providers,
@@ -83,12 +89,26 @@ impl FakeServer {
             unsupported_interpreter: unsupported,
         }));
         let thread_state = Arc::clone(&state);
+        let thread_describe_calls = Arc::clone(&describe_calls);
+        let thread_watch_requests = Arc::clone(&watch_requests);
+        let thread_watch_delay = Arc::clone(&watch_delay);
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let state = Arc::clone(&thread_state);
-                        thread::spawn(move || handle_connection(stream, state));
+                        let describe_calls = Arc::clone(&thread_describe_calls);
+                        let watch_requests = Arc::clone(&thread_watch_requests);
+                        let watch_delay = Arc::clone(&thread_watch_delay);
+                        thread::spawn(move || {
+                            handle_connection(
+                                stream,
+                                state,
+                                describe_calls,
+                                watch_requests,
+                                watch_delay,
+                            )
+                        });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -102,6 +122,9 @@ impl FakeServer {
             path,
             stop,
             state,
+            describe_calls,
+            watch_requests,
+            watch_delay,
             handle: Some(handle),
         }
     }
@@ -118,6 +141,18 @@ impl FakeServer {
 
     pub fn set_watch_epoch(&self, epoch: &str) {
         self.state.lock().expect("fake state lock").watch_epoch = epoch.to_owned();
+    }
+
+    pub fn describe_calls(&self) -> u64 {
+        self.describe_calls.load(Ordering::Relaxed)
+    }
+
+    pub fn watch_requests(&self) -> u64 {
+        self.watch_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn set_watch_delay(&self, delay: Duration) {
+        *self.watch_delay.lock().expect("fake watch delay lock") = delay;
     }
 }
 
@@ -357,7 +392,13 @@ fn content(
     })
 }
 
-fn handle_connection(stream: UnixStream, state: Arc<Mutex<FakeState>>) {
+fn handle_connection(
+    stream: UnixStream,
+    state: Arc<Mutex<FakeState>>,
+    describe_calls: Arc<AtomicU64>,
+    watch_requests: Arc<AtomicU64>,
+    watch_delay: Arc<Mutex<Duration>>,
+) {
     let reader = match stream.try_clone() {
         Ok(stream) => BufReader::new(stream),
         Err(_) => return,
@@ -374,6 +415,17 @@ fn handle_connection(stream: UnixStream, state: Arc<Mutex<FakeState>>) {
         }
         let response = match serde_json::from_str::<Value>(&line) {
             Ok(request) => {
+                let method = request.get("method").and_then(Value::as_str);
+                if method == Some("interpreter-describe") {
+                    describe_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                if method == Some("interpreter-watch") {
+                    watch_requests.fetch_add(1, Ordering::Relaxed);
+                    let delay = *watch_delay.lock().expect("fake watch delay lock");
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
+                }
                 let state = state.lock().expect("fake state lock");
                 dispatch(&request, &state)
             }

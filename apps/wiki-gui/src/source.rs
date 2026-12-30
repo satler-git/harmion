@@ -975,6 +975,20 @@ pub(crate) fn load_summaries() -> Result<Vec<Summary>, String> {
 /// with the embed cache, so an oversized payload falls back to a quiet row
 /// instead of pinning memory.
 const MAX_INTERPRETER_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// The largest total decoded image payload accepted for one call.
+const MAX_INTERPRETER_TOTAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+/// Longest base64 string whose length-based decoded-size estimate stays within
+/// [`MAX_INTERPRETER_IMAGE_BYTES`]. A longer string is rejected before
+/// `base64::decode` allocates anything.
+const MAX_INTERPRETER_BASE64_CHARS: usize = (MAX_INTERPRETER_IMAGE_BYTES / 3) * 4 + 3;
+/// The number of `displays[]` entries processed for one call. Entries past
+/// this cap become an explicit fallback row instead of being dropped quietly.
+pub(crate) const MAX_DISPLAYS: usize = 16;
+/// Per-display prose limits.
+const MAX_INTERPRETER_DISPLAY_TEXT_BYTES: usize = 256 * 1024;
+const MAX_INTERPRETER_DISPLAY_TEXT_LINES: usize = 1_000;
+/// Total prose retained across all displays of one call.
+const MAX_INTERPRETER_TOTAL_TEXT_BYTES: usize = 1024 * 1024;
 
 /// One provider entry from `interpreter-list` or `interpreter-describe`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -1066,86 +1080,162 @@ pub(crate) enum InterpreterDisplay {
     },
 }
 
+/// Retain and account for one server-provided text payload. Oversized text is
+/// rejected before it is copied into the UI model.
+fn reserve_interpreter_text(text: &str, remaining_total: &mut usize) -> Result<(), &'static str> {
+    if text.len() > MAX_INTERPRETER_DISPLAY_TEXT_BYTES {
+        return Err("本文が大きすぎます");
+    }
+    if text.split('\n').count() > MAX_INTERPRETER_DISPLAY_TEXT_LINES {
+        return Err("本文の行数が多すぎます");
+    }
+    if text.len() > *remaining_total {
+        return Err("表示の合計が大きすぎます");
+    }
+    *remaining_total -= text.len();
+    Ok(())
+}
+
 /// Decode a `displays` array. Missing or non-array values mean an empty array
 /// (the caller falls back to `data`). No input can panic or fail the call.
+///
+/// The returned array is bounded: at most [`MAX_DISPLAYS`] server entries are
+/// decoded (plus one explicit fallback row when the server sent more), prose
+/// is limited per entry and in total, and image base64 is size-checked before
+/// decoding. Every rejection becomes a visible fallback instead of a silent
+/// truncation.
 pub(crate) fn parse_interpreter_displays(value: Option<&Value>) -> Vec<InterpreterDisplay> {
+    parse_interpreter_displays_with_limits(
+        value,
+        MAX_INTERPRETER_TOTAL_TEXT_BYTES,
+        MAX_INTERPRETER_TOTAL_IMAGE_BYTES,
+    )
+}
+
+fn parse_interpreter_displays_with_limits(
+    value: Option<&Value>,
+    max_total_text: usize,
+    max_total_image: usize,
+) -> Vec<InterpreterDisplay> {
     let Some(Value::Array(items)) = value else {
         return Vec::new();
     };
-    items
-        .iter()
-        .map(|item| {
-            let media_type = item
-                .get("media_type")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let alt = item
-                .get("alt")
-                .and_then(Value::as_str)
-                .map(|alt| alt.chars().take(256).collect::<String>());
-            match media_type.as_str() {
-                "text/plain" | "text/markdown" => match item.get("text").and_then(Value::as_str) {
-                    Some(text) => InterpreterDisplay::Text {
+    let mut remaining_text = max_total_text;
+    let mut remaining_image = max_total_image;
+    let mut displays: Vec<InterpreterDisplay> =
+        Vec::with_capacity(items.len().min(MAX_DISPLAYS + 1));
+    for item in items.iter().take(MAX_DISPLAYS) {
+        let media_type = item
+            .get("media_type")
+            .and_then(Value::as_str)
+            .map(|media_type| media_type.chars().take(128).collect::<String>())
+            .unwrap_or_default();
+        let alt = item
+            .get("alt")
+            .and_then(Value::as_str)
+            .map(|alt| alt.chars().take(256).collect::<String>());
+        let display = match media_type.as_str() {
+            "text/plain" | "text/markdown" => match item.get("text").and_then(Value::as_str) {
+                Some(text) => match reserve_interpreter_text(text, &mut remaining_text) {
+                    Ok(()) => InterpreterDisplay::Text {
                         media_type,
                         text: text.to_owned(),
                     },
-                    None => InterpreterDisplay::Fallback {
+                    Err(reason) => InterpreterDisplay::Fallback {
                         media_type,
-                        text: "本文がありません".to_owned(),
+                        text: reason.to_owned(),
                     },
                 },
-                "image/png" | "image/jpeg" | "image/webp" => {
-                    if item.get("encoding").and_then(Value::as_str) != Some("base64") {
-                        return InterpreterDisplay::Fallback {
-                            media_type,
-                            text: "画像の形式を解釈できません".to_owned(),
-                        };
+                None => InterpreterDisplay::Fallback {
+                    media_type,
+                    text: "本文がありません".to_owned(),
+                },
+            },
+            "image/png" | "image/jpeg" | "image/webp" => {
+                if item.get("encoding").and_then(Value::as_str) != Some("base64") {
+                    InterpreterDisplay::Fallback {
+                        media_type,
+                        text: "画像の形式を解釈できません".to_owned(),
                     }
-                    let Some(data) = item.get("data").and_then(Value::as_str) else {
-                        return InterpreterDisplay::Fallback {
-                            media_type,
-                            text: "画像がありません".to_owned(),
-                        };
-                    };
-                    use base64::Engine as _;
-                    match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
-                        Ok(bytes)
-                            if !bytes.is_empty() && bytes.len() <= MAX_INTERPRETER_IMAGE_BYTES =>
-                        {
-                            InterpreterDisplay::Image {
-                                media_type,
-                                bytes: Arc::from(bytes),
-                                alt,
-                            }
-                        }
-                        Ok(bytes) if bytes.is_empty() => InterpreterDisplay::Fallback {
-                            media_type,
-                            text: "画像がありません".to_owned(),
-                        },
-                        Ok(_) => InterpreterDisplay::Fallback {
+                } else if let Some(data) = item.get("data").and_then(Value::as_str) {
+                    // Estimate the decoded size from the encoded length
+                    // before calling the decoder. The encoded payload is
+                    // untrusted and may be arbitrarily large.
+                    let estimated_decoded = (data.len() / 4).saturating_mul(3);
+                    // Base64 padding removes at most two bytes, so this is
+                    // a lower bound on the decoded length.
+                    let minimum_decoded = estimated_decoded.saturating_sub(2);
+                    if data.len() > MAX_INTERPRETER_BASE64_CHARS
+                        || minimum_decoded > remaining_image
+                    {
+                        InterpreterDisplay::Fallback {
                             media_type,
                             text: "画像が大きすぎます".to_owned(),
-                        },
-                        Err(_) => InterpreterDisplay::Fallback {
-                            media_type,
-                            text: "画像を表示できません".to_owned(),
-                        },
+                        }
+                    } else {
+                        use base64::Engine as _;
+                        match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
+                            Ok(bytes)
+                                if !bytes.is_empty()
+                                    && bytes.len() <= MAX_INTERPRETER_IMAGE_BYTES
+                                    && bytes.len() <= remaining_image =>
+                            {
+                                remaining_image -= bytes.len();
+                                InterpreterDisplay::Image {
+                                    media_type,
+                                    bytes: Arc::from(bytes),
+                                    alt,
+                                }
+                            }
+                            Ok(bytes) if bytes.is_empty() => InterpreterDisplay::Fallback {
+                                media_type,
+                                text: "画像がありません".to_owned(),
+                            },
+                            Ok(_) => InterpreterDisplay::Fallback {
+                                media_type,
+                                text: "画像が大きすぎます".to_owned(),
+                            },
+                            Err(_) => InterpreterDisplay::Fallback {
+                                media_type,
+                                text: "画像を表示できません".to_owned(),
+                            },
+                        }
+                    }
+                } else {
+                    InterpreterDisplay::Fallback {
+                        media_type,
+                        text: "画像がありません".to_owned(),
                     }
                 }
-                _ => {
-                    // HTML, SVG and any other non-allowlisted type are never
-                    // interpreted as markup: keep the type label and plain text.
-                    let text = item
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| "表示できない形式です".to_owned());
-                    InterpreterDisplay::Fallback { media_type, text }
+            }
+            _ => {
+                // HTML, SVG and any other non-allowlisted type are never
+                // interpreted as markup: keep the type label and plain text.
+                let text = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("表示できない形式です");
+                match reserve_interpreter_text(text, &mut remaining_text) {
+                    Ok(()) => InterpreterDisplay::Fallback {
+                        media_type,
+                        text: text.to_owned(),
+                    },
+                    Err(reason) => InterpreterDisplay::Fallback {
+                        media_type,
+                        text: reason.to_owned(),
+                    },
                 }
             }
-        })
-        .collect()
+        };
+        displays.push(display);
+    }
+    if items.len() > MAX_DISPLAYS {
+        displays.push(InterpreterDisplay::Fallback {
+            media_type: String::new(),
+            text: format!("表示が多すぎます（先頭 {MAX_DISPLAYS} 件のみ表示）"),
+        });
+    }
+    displays
 }
 
 /// One `interpreter-call` request. `invocation_id` is generated by the client
@@ -4042,6 +4132,99 @@ mod tests {
         assert!(matches!(displays[5], InterpreterDisplay::Fallback { .. }));
         assert!(matches!(displays[6], InterpreterDisplay::Fallback { .. }));
         assert!(matches!(displays[7], InterpreterDisplay::Fallback { .. }));
+    }
+
+    #[test]
+    fn displays_are_capped_at_max_displays_with_an_explicit_fallback() {
+        let items: Vec<Value> = (0..(MAX_DISPLAYS + 4))
+            .map(|index| json!({"media_type": "text/plain", "text": format!("row {index}")}))
+            .collect();
+        let displays = parse_interpreter_displays(Some(&Value::Array(items)));
+        assert_eq!(MAX_DISPLAYS, 16);
+        assert_eq!(displays.len(), MAX_DISPLAYS + 1);
+        assert!(
+            displays[..MAX_DISPLAYS]
+                .iter()
+                .all(|display| matches!(display, InterpreterDisplay::Text { .. }))
+        );
+        assert!(matches!(
+            &displays[MAX_DISPLAYS],
+            InterpreterDisplay::Fallback { media_type, text }
+                if media_type.is_empty() && text.contains("16")
+        ));
+    }
+
+    #[test]
+    fn oversized_display_prose_falls_back_instead_of_truncating() {
+        let too_long = "a".repeat(MAX_INTERPRETER_DISPLAY_TEXT_BYTES + 1);
+        let too_many_lines = vec!["line"; MAX_INTERPRETER_DISPLAY_TEXT_LINES + 1].join("\n");
+        let displays = parse_interpreter_displays(Some(&json!([
+            {"media_type": "text/plain", "text": too_long},
+            {"media_type": "text/markdown", "text": too_many_lines},
+            {"media_type": "text/plain", "text": "fine"}
+        ])));
+        assert!(matches!(
+            &displays[0],
+            InterpreterDisplay::Fallback { text, .. } if text == "本文が大きすぎます"
+        ));
+        assert!(matches!(
+            &displays[1],
+            InterpreterDisplay::Fallback { text, .. } if text == "本文の行数が多すぎます"
+        ));
+        assert!(matches!(&displays[2], InterpreterDisplay::Text { text, .. } if text == "fine"));
+    }
+
+    #[test]
+    fn total_display_prose_budget_is_enforced() {
+        let chunk = "b".repeat(MAX_INTERPRETER_DISPLAY_TEXT_BYTES);
+        let items: Vec<Value> = (0..5)
+            .map(|_| json!({"media_type": "text/plain", "text": chunk}))
+            .collect();
+        let displays = parse_interpreter_displays(Some(&Value::Array(items)));
+        assert_eq!(displays.len(), 5);
+        assert!(
+            displays[..4]
+                .iter()
+                .all(|display| matches!(display, InterpreterDisplay::Text { .. }))
+        );
+        assert!(matches!(
+            &displays[4],
+            InterpreterDisplay::Fallback { text, .. } if text == "表示の合計が大きすぎます"
+        ));
+    }
+
+    #[test]
+    fn oversized_base64_image_is_rejected_before_decode() {
+        // Invalid base64, but far past the pre-decode size cap: the fallback
+        // proves the decoder was not asked to interpret the huge string.
+        let huge = "!".repeat(MAX_INTERPRETER_BASE64_CHARS + 1);
+        let displays = parse_interpreter_displays(Some(&json!([
+            {"media_type": "image/png", "encoding": "base64", "data": huge}
+        ])));
+        assert!(matches!(
+            &displays[0],
+            InterpreterDisplay::Fallback { text, .. } if text == "画像が大きすぎます"
+        ));
+    }
+
+    #[test]
+    fn total_decoded_image_budget_rejects_further_images() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGP4z8AARww4OQD1MQv1NXv7ggAAAABJRU5ErkJggg==";
+        use base64::Engine as _;
+        let decoded_len = base64::engine::general_purpose::STANDARD
+            .decode(png)
+            .expect("fixture png")
+            .len();
+        let value = json!([
+            {"media_type": "image/png", "encoding": "base64", "data": png},
+            {"media_type": "image/png", "encoding": "base64", "data": png}
+        ]);
+        let displays = parse_interpreter_displays_with_limits(Some(&value), 1024, decoded_len + 2);
+        assert!(matches!(&displays[0], InterpreterDisplay::Image { .. }));
+        assert!(matches!(
+            &displays[1],
+            InterpreterDisplay::Fallback { text, .. } if text == "画像が大きすぎます"
+        ));
     }
 
     #[test]

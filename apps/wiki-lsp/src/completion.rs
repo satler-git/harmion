@@ -82,7 +82,7 @@ fn provider_items(typed: &str, catalog: &ProviderCatalog) -> Vec<CompletionItem>
     catalog
         .providers
         .iter()
-        .filter(|provider| matches(typed, &provider.name))
+        .filter(|provider| provider.is_approved() && matches(typed, &provider.name))
         .map(|provider| CompletionItem {
             label: provider.name.clone(),
             kind: COMPLETION_FUNCTION,

@@ -146,6 +146,20 @@ fn provider_diagnostics(text: &str, catalog: &ProviderCatalog) -> Vec<Diagnostic
                     }
                     seen.insert(entry.key.as_str());
                     let Some(property) = schema.property(&entry.key) else {
+                        if schema.additional_properties == Some(false) {
+                            let start = spans.args_start + entry.key_start.min(args_text.len());
+                            let end = spans.args_start + entry.key_end.min(args_text.len());
+                            diagnostics.push(Diagnostic {
+                                range: text::range_for_span(text, start, end.max(start)),
+                                severity: SEVERITY_ERROR,
+                                code: "unknown-argument",
+                                source: "wiki",
+                                message: format!(
+                                    "unknown argument `{}` for `{}`",
+                                    entry.key, call.provider
+                                ),
+                            });
+                        }
                         continue;
                     };
                     if property.types.is_empty() {

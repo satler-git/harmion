@@ -22,11 +22,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::{rpc, start_server, temp_root};
 use harmion_client::protocol::interpreter::{
     AttachResult, CONTRACT_VERSION, CallId, CallRequest, CallResponse, CancelNotification,
-    DetachResult, InvokeParams, ListResponse, ProviderDescription, ProviderId, ProviderManifest,
-    ProviderStatus, ProviderSummary, RPC_CANCEL, RPC_INVOKE, RPC_NOT_APPROVED, RegisterResponse,
-    WatchRequest, WatchResponse, decode_attach_params, decode_call_request, decode_cancel_request,
-    decode_describe_request, decode_detach_params, decode_manifest, decode_provider_result,
-    decode_watch_request, rpc_error as rpc_error_json, rpc_notification, rpc_request, rpc_result,
+    DetachReason, DetachResult, DetachedParams, InvokeParams, ListResponse, ProviderDescription,
+    ProviderId, ProviderManifest, ProviderStatus, ProviderSummary, RPC_CANCEL, RPC_DETACHED,
+    RPC_INVOKE, RPC_NOT_APPROVED, RegisterResponse, WatchRequest, WatchResponse,
+    decode_attach_params, decode_call_request, decode_cancel_request, decode_describe_request,
+    decode_detach_params, decode_manifest, decode_provider_result, decode_watch_request,
+    rpc_error as rpc_error_json, rpc_notification, rpc_request, rpc_result,
 };
 use harmion_client::protocol::websocket::{Frame, Opcode, accept_key, encode_frame, parse_frame};
 use serde_json::{Value, json};
@@ -85,6 +86,7 @@ struct NodeState {
     watch_epoch: String,
     sequence: u64,
     ws_connect_count: usize,
+    describe_calls: usize,
     next_ws_id: u64,
     ws_connections: BTreeMap<u64, Arc<WsConnection>>,
     ws_attachments: Vec<(u64, String, String)>,
@@ -112,6 +114,7 @@ impl NodeState {
             watch_epoch: "ab".repeat(32),
             sequence: 1,
             ws_connect_count: 0,
+            describe_calls: 0,
             next_ws_id: 0,
             ws_connections: BTreeMap::new(),
             ws_attachments: Vec::new(),
@@ -226,6 +229,55 @@ impl NodeServer {
     fn set_pending(&self, names: &[&str]) {
         self.state.lock().unwrap().pending_names =
             names.iter().map(|name| (*name).to_owned()).collect();
+    }
+
+    fn set_digest(&self, name: &str, digest: &str) {
+        let mut state = self.state.lock().unwrap();
+        let registration = state
+            .registrations
+            .values_mut()
+            .find(|registration| registration.name == name)
+            .unwrap_or_else(|| panic!("provider {name} is not registered"));
+        registration.digest = digest.to_owned();
+    }
+
+    fn send_detached(&self, name: &str, digest: &str, reason: DetachReason, draining: bool) {
+        let (provider_id, connection) = {
+            let state = self.state.lock().unwrap();
+            let registration = state
+                .registrations
+                .values()
+                .find(|registration| registration.name == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("provider {name} is not registered"));
+            let connection = state
+                .ws_connections
+                .values()
+                .find(|connection| {
+                    connection
+                        .attached
+                        .lock()
+                        .unwrap()
+                        .contains_key(&registration.provider_id)
+                })
+                .cloned()
+                .unwrap_or_else(|| panic!("provider {name} is not attached"));
+            (ProviderId(unhex32(&registration.provider_id)), connection)
+        };
+        let notification = rpc_notification(
+            RPC_DETACHED,
+            serde_json::to_value(DetachedParams {
+                provider_id,
+                manifest_digest: digest.to_owned(),
+                reason,
+                draining,
+            })
+            .unwrap(),
+        );
+        assert!(
+            send_ws_json(&connection, &notification),
+            "could not send the detached notification for {name}"
+        );
     }
 }
 
@@ -560,7 +612,8 @@ fn handle_describe(body: &[u8], state: &Arc<Mutex<NodeState>>) -> (u16, Value) {
             );
         }
     };
-    let guard = state.lock().unwrap();
+    let mut guard = state.lock().unwrap();
+    guard.describe_calls += 1;
     let registration = match (&request.provider_id, &request.name) {
         (Some(provider_id), None) => guard.registrations.get(&hex32(&provider_id.0)),
         (None, Some(name)) => guard
@@ -1485,6 +1538,65 @@ fn interpreter_watch_passes_through_reset_required_and_maps_contract_error_codes
     }
     fake.state.lock().unwrap().forced_call_error = None;
 
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn manifest_updated_with_a_foreign_digest_is_never_attached() {
+    let (root, node, fake) = setup("interp-v2-manifest-mismatch");
+    let server = start_server(&root, &node);
+    let socket = server.socket.clone();
+    wait_provider_connected(&fake, 3);
+    let _ = wait_for_provider_callable(&socket);
+    let (provider_id, old_digest) = {
+        let state = fake.state.lock().unwrap();
+        let registration = state
+            .registrations
+            .values()
+            .find(|registration| registration.name == "wiki/outline")
+            .unwrap();
+        (
+            registration.provider_id.clone(),
+            registration.digest.clone(),
+        )
+    };
+    let new_digest = "ff".repeat(32);
+    fake.set_digest("wiki/outline", &new_digest);
+    fake.send_detached(
+        "wiki/outline",
+        &old_digest,
+        DetachReason::ManifestUpdated,
+        true,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fake.state.lock().unwrap().describe_calls == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the provider did not describe the promoted manifest digest"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Give the loop time to attach if it were going to trust the node digest.
+    thread::sleep(Duration::from_millis(300));
+    let state = fake.state.lock().unwrap();
+    assert!(
+        !state
+            .ws_attachments
+            .iter()
+            .any(|(_, id, digest)| id == &provider_id && digest == &new_digest),
+        "an outdated implementation must not attach the node's new digest"
+    );
+    let registration = state
+        .registrations
+        .values()
+        .find(|registration| registration.name == "wiki/outline")
+        .unwrap();
+    assert_eq!(
+        registration.digest, new_digest,
+        "the stopped provider must not overwrite the node's promoted digest"
+    );
+    drop(state);
     drop(server);
     let _ = std::fs::remove_dir_all(root);
 }

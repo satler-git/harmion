@@ -840,6 +840,10 @@ impl NodeAdapter {
         }
         let info =
             auth::connection_info(&self.dir).map_err(|message| RpcError::new(503, message))?;
+        // Serialize rotation across `serve` and `connect` processes; the gate
+        // still adopts an already-persisted rotation without refreshing again.
+        let _lock =
+            auth::lock_credentials(&self.dir).map_err(|message| RpcError::new(503, message))?;
         let token_client = Client::anonymous(info).map_err(|error| {
             RpcError::new(503, format!("cannot open the node token endpoint: {error}"))
         })?;

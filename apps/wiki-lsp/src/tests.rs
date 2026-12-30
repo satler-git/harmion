@@ -1,13 +1,14 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::LspServer;
-use crate::catalog::{CatalogStore, WatchHandle, fetch_catalog};
+use crate::catalog::{CatalogStore, WatchHandle, fetch_catalog, fetch_catalog_until, retry_delay};
 use crate::completion;
 use crate::diagnostics;
 use crate::framing::{read_message, write_message};
@@ -922,4 +923,191 @@ fn unsupported_interpreter_rpc_degrades_without_false_provider_diagnostics() {
     );
     assert_eq!(response(&frames, 2)["result"]["items"], json!([]));
     assert!(response(&frames, 3)["result"].is_null());
+}
+
+#[test]
+fn watch_retry_delay_backs_off_exponentially_to_a_cap() {
+    assert_eq!(retry_delay(0), Duration::from_millis(250));
+    assert_eq!(retry_delay(1), Duration::from_millis(500));
+    assert_eq!(retry_delay(2), Duration::from_secs(1));
+    assert_eq!(retry_delay(3), Duration::from_secs(2));
+    assert_eq!(retry_delay(4), Duration::from_secs(4));
+    assert_eq!(retry_delay(5), Duration::from_secs(8));
+    assert_eq!(retry_delay(6), Duration::from_secs(16));
+    assert_eq!(retry_delay(7), Duration::from_secs(30));
+    assert_eq!(retry_delay(100), Duration::from_secs(30));
+    assert_eq!(retry_delay(u32::MAX), Duration::from_secs(30));
+}
+
+fn schema_less_provider(name: &str) -> Value {
+    provider_entry(
+        name,
+        name,
+        "No schema.",
+        &["wiki"],
+        Value::Null,
+        Value::Null,
+        json!([]),
+    )
+}
+
+#[test]
+fn catalog_fetch_stops_between_provider_descriptions() {
+    let fake = FakeServer::start_with_providers(vec![
+        schema_less_provider("acme/one"),
+        schema_less_provider("acme/two"),
+        schema_less_provider("acme/three"),
+    ]);
+    let client = ServerClient::new(fake.path());
+
+    let stopped = AtomicBool::new(true);
+    let error = fetch_catalog_until(&client, &stopped).expect_err("stopped fetch is interrupted");
+    assert!(error.message.contains("interrupted"), "{error}");
+    assert_eq!(
+        fake.describe_calls(),
+        0,
+        "a stopped fetch must not describe providers"
+    );
+
+    let running = AtomicBool::new(false);
+    let catalog = fetch_catalog_until(&client, &running).expect("unstopped fetch");
+    assert_eq!(catalog.providers.len(), 3);
+    assert_eq!(fake.describe_calls(), 3);
+}
+
+#[test]
+fn watch_handle_drop_is_bounded_while_watch_is_blocked() {
+    let fake = FakeServer::start_with_providers(vec![named_provider("acme/alpha")]);
+    let client = ServerClient::new(fake.path());
+    let initial = fetch_catalog(&client).expect("initial catalog");
+    let store = Arc::new(CatalogStore::new());
+    store.replace(initial);
+    fake.set_watch_delay(Duration::from_secs(2));
+
+    let watch = WatchHandle::spawn(fake.path().to_path_buf(), Arc::clone(&store))
+        .expect("watch thread starts");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.watch_requests() == 0 {
+        assert!(Instant::now() < deadline, "watch request was not sent");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let started = Instant::now();
+    drop(watch);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "dropping WatchHandle blocked for {elapsed:?}"
+    );
+}
+
+fn provider_with_status(name: &str, status: &str) -> Value {
+    let mut provider = named_provider(name);
+    provider["status"] = json!(status);
+    provider
+}
+
+#[test]
+fn only_approved_providers_are_completed_or_diagnosed_as_callable() {
+    let statuses = ["pending", "revoked", "unregistered", "superseded"];
+    let mut providers = vec![named_provider("acme/approved")];
+    for status in statuses {
+        providers.push(provider_with_status(&format!("acme/{status}"), status));
+    }
+    let fake = FakeServer::start_with_providers(providers);
+    let client = ServerClient::new(fake.path());
+    let index = client.list().expect("list");
+    let catalog = fetch_catalog(&client).expect("catalog");
+
+    assert!(catalog.find("acme/approved").is_some());
+    for status in statuses {
+        let name = format!("acme/{status}");
+        assert!(catalog.find(&name).is_none(), "{name} must not be found");
+        let complete = |document: &str| {
+            completion::complete(
+                document,
+                text::position_at(document, document.len()),
+                &index,
+                &catalog,
+            )
+            .into_iter()
+            .map(|item| item.label)
+            .collect::<Vec<_>>()
+        };
+        let labels = complete("![acme/");
+        assert!(labels.contains(&"acme/approved".to_owned()), "{labels:?}");
+        assert!(
+            !labels.contains(&name),
+            "non-approved {name} was offered for completion: {labels:?}"
+        );
+        assert!(
+            complete(&format!("![{name}(")).is_empty(),
+            "non-approved {name} offered argument completion"
+        );
+        let diagnostics = diagnostics::compute(
+            &format!("![{name}(id: \"p-home\")]"),
+            PAGE_ID,
+            &index,
+            false,
+            Some(&catalog),
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "unknown-provider"
+                    && diagnostic.message.contains(&name)),
+            "non-approved {name} was treated as callable: {diagnostics:#?}"
+        );
+        assert!(
+            !diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic.code,
+                "missing-required-argument" | "invalid-argument-type" | "unknown-argument"
+            )),
+            "non-approved {name} had its arguments validated: {diagnostics:#?}"
+        );
+    }
+
+    let approved = diagnostics::compute(
+        "![acme/approved(id: \"p-home\")]",
+        PAGE_ID,
+        &index,
+        false,
+        Some(&catalog),
+    );
+    assert!(
+        approved.is_empty(),
+        "approved provider should validate normally: {approved:#?}"
+    );
+}
+
+#[test]
+fn diagnostics_report_unknown_arguments_when_schema_forbids_them() {
+    let fake = FakeServer::start_with_providers(vec![acme_provider(), named_provider("acme/open")]);
+    let client = ServerClient::new(fake.path());
+    let index = client.list().expect("list");
+    let catalog = fetch_catalog(&client).expect("catalog");
+    let diagnose =
+        |document: &str| diagnostics::compute(document, PAGE_ID, &index, false, Some(&catalog));
+
+    let unknown = diagnose("![acme/report(content_id: \"p-home\", extra: 1)]");
+    assert!(
+        unknown.iter().any(|diagnostic| {
+            diagnostic.code == "unknown-argument"
+                && diagnostic.message.contains("extra")
+                && diagnostic.message.contains("acme/report")
+        }),
+        "{unknown:#?}"
+    );
+    let unknown_json = diagnose("![acme/report({\"content_id\": \"p-home\", \"extra\": 1})]");
+    assert!(
+        unknown_json.iter().any(|diagnostic| {
+            diagnostic.code == "unknown-argument" && diagnostic.message.contains("extra")
+        }),
+        "{unknown_json:#?}"
+    );
+    let open = diagnose("![acme/open(id: \"p-home\", extra: 1)]");
+    assert!(
+        open.is_empty(),
+        "schemas without additionalProperties: false accept extra keys: {open:#?}"
+    );
 }

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 pub const CREDENTIALS_FILE: &str = "credentials.json";
 pub const CONNECTION_FILE: &str = "connection.json";
+pub(crate) const CREDENTIALS_LOCK: &str = "credentials.lock";
 const CREDENTIALS_VERSION: u32 = 1;
 const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 /// Refresh shortly before the node would reject the access token.
@@ -74,6 +75,31 @@ impl CredentialSource for FileCredentialSource {
 
 pub(crate) fn credential_source(dir: &Path) -> Arc<FileCredentialSource> {
     Arc::new(FileCredentialSource::new(dir))
+}
+
+/// Serialize refresh-token rotation across processes (`serve` and `connect`).
+///
+/// The refresh token rotates on every use, so two processes that both reloaded
+/// the same stale pair would make the loser persist a consumed token. Holding
+/// this lock around the shared refresh gate's load/refresh/save sequence makes
+/// the second process adopt the already-persisted rotation instead. The lock
+/// file is owner-only like the credential file.
+pub(crate) fn lock_credentials(dir: &Path) -> Result<std::fs::File, String> {
+    let path = dir.join(CREDENTIALS_LOCK);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    file.lock()
+        .map_err(|error| format!("cannot lock {}: {error}", path.display()))?;
+    Ok(file)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

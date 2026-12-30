@@ -7119,7 +7119,25 @@ fn interpreter_unresolved_view(provider: &str) -> View {
         .into_view()
 }
 
+/// Above this line count, interpreter prose is drawn as one block text node
+/// instead of one child widget per line.
+const MAX_INTERPRETER_RENDERED_LINES: usize = 200;
+
+fn interpreter_line_count(body: &str) -> usize {
+    body.split('\n').count()
+}
+
 fn push_interpreter_plain_text(mut column: Div, body: &str, font: &str, size: f32) -> Div {
+    if interpreter_line_count(body) > MAX_INTERPRETER_RENDERED_LINES {
+        return column.child(
+            text(body.to_owned())
+                .font_family(font)
+                .text_size(size)
+                .line_height(LineHeight::Relative(LINE_EMBED))
+                .text_color(TEXT_MUTED)
+                .select_text(),
+        );
+    }
     for line in body.split('\n') {
         let line = line.trim_end_matches('\r');
         let shown = if line.is_empty() { " " } else { line };
@@ -7136,6 +7154,10 @@ fn push_interpreter_plain_text(mut column: Div, body: &str, font: &str, size: f3
 }
 
 fn push_interpreter_markdown(mut column: Div, body: &str, titles: &TitleSet) -> Div {
+    if interpreter_line_count(body) > MAX_INTERPRETER_RENDERED_LINES {
+        let (sans, _) = super::fonts();
+        return push_interpreter_plain_text(column, body, sans.as_str(), 14.0_f32);
+    }
     let (sans, _) = super::fonts();
     for line in body.split('\n') {
         let line = line.trim_end_matches('\r');
@@ -15748,6 +15770,50 @@ mod tests {
         assert!(
             texts.iter().any(|text| text.contains("\"id\": \"p2\"")),
             "empty displays fall back to pretty data JSON: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn interpreter_many_lines_render_as_a_single_block_text_node() {
+        let proof = Proof::new();
+        proof.source.set("intro\n\n![demo/long()]\n".to_owned());
+        let last = MAX_INTERPRETER_RENDERED_LINES + 50;
+        let body = (0..=last)
+            .map(|index| format!("row {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        proof.resolver.insert(
+            &interpreter_embed("demo/long", ""),
+            EmbedState::Resolved(EmbedContent {
+                kind: "interpreter".to_owned(),
+                displays: vec![InterpreterDisplay::Text {
+                    media_type: "text/plain".to_owned(),
+                    text: body,
+                }],
+                ..EmbedContent::default()
+            }),
+        );
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+
+        let texts = text_nodes(&proof);
+        let row_nodes: Vec<&String> = texts
+            .iter()
+            .filter(|text| text.starts_with("row "))
+            .collect();
+        assert_eq!(
+            row_nodes.len(),
+            1,
+            "many lines must not become one child widget per line: {}",
+            row_nodes.len()
+        );
+        assert!(row_nodes[0].contains("row 0"), "{:?}", row_nodes[0]);
+        assert!(
+            row_nodes[0].contains(&format!("row {last}")),
+            "the block keeps all lines: {:?}",
+            row_nodes[0]
         );
     }
 
