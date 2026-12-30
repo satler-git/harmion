@@ -1,8 +1,10 @@
 //! Read-only client for `wiki-server`'s Unix-socket JSON-RPC line protocol.
 //!
-//! The LSP only uses `list`, `open`, `search` and `workspace`. There is no
-//! `save` path here on purpose: saving belongs to the Neovim plugin and this
-//! process never writes or handles credentials/tokens.
+//! The LSP only uses `list`, `open`, `search`, `workspace` and the read-only
+//! Interpreter v2 discovery calls (`interpreter-list`, `interpreter-describe`,
+//! `interpreter-watch`). There is no `save` path here on purpose: saving
+//! belongs to the Neovim plugin and this process never writes or handles
+//! credentials/tokens.
 
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
@@ -23,11 +25,31 @@ pub const DEFAULT_SOCKET: &str = harmion_wiki_core::FALLBACK_SOCKET;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
-pub struct ServerError(pub String);
+pub struct ServerError {
+    pub message: String,
+    pub code: Option<i64>,
+    pub data_code: Option<String>,
+}
+
+impl ServerError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+            data_code: None,
+        }
+    }
+
+    /// True when the server answered 501 (for example a standalone
+    /// non-node `wiki-server` that does not expose Interpreter RPCs).
+    pub fn is_unsupported(&self) -> bool {
+        self.code == Some(501) || self.data_code.as_deref() == Some("unsupported")
+    }
+}
 
 impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -106,6 +128,19 @@ fn excerpt(body: &str) -> String {
     }
 }
 
+/// Response of the Interpreter v2 `interpreter-watch` local RPC.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct WatchResponse {
+    #[serde(default)]
+    pub reset_required: bool,
+    #[serde(default)]
+    pub watch_epoch: String,
+    #[serde(default)]
+    pub sequence: String,
+    #[serde(default)]
+    pub changed: bool,
+}
+
 struct Connection {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -146,23 +181,22 @@ impl ServerClient {
         let mut guard = self
             .connection
             .lock()
-            .map_err(|_| ServerError("wiki-server client lock poisoned".to_owned()))?;
+            .map_err(|_| ServerError::new("wiki-server client lock poisoned"))?;
 
         if guard.is_none() {
             let stream = UnixStream::connect(&self.socket).map_err(|error| {
-                ServerError(format!("connect {}: {error}", self.socket.display()))
+                ServerError::new(format!("connect {}: {error}", self.socket.display()))
             })?;
             stream
                 .set_read_timeout(Some(self.timeout))
-                .map_err(|error| ServerError(format!("set read timeout: {error}")))?;
+                .map_err(|error| ServerError::new(format!("set read timeout: {error}")))?;
             stream
                 .set_write_timeout(Some(self.timeout))
-                .map_err(|error| ServerError(format!("set write timeout: {error}")))?;
-            let reader = BufReader::new(
-                stream
-                    .try_clone()
-                    .map_err(|error| ServerError(format!("clone wiki-server socket: {error}")))?,
-            );
+                .map_err(|error| ServerError::new(format!("set write timeout: {error}")))?;
+            let reader =
+                BufReader::new(stream.try_clone().map_err(|error| {
+                    ServerError::new(format!("clone wiki-server socket: {error}"))
+                })?);
             *guard = Some(Connection {
                 reader,
                 writer: stream,
@@ -174,37 +208,46 @@ impl ServerClient {
         let result = (|| -> Result<Value, ServerError> {
             let connection = guard
                 .as_mut()
-                .ok_or_else(|| ServerError("wiki-server connection disappeared".to_owned()))?;
+                .ok_or_else(|| ServerError::new("wiki-server connection disappeared"))?;
 
             let mut body = serde_json::to_vec(&request)
-                .map_err(|error| ServerError(format!("encode request: {error}")))?;
+                .map_err(|error| ServerError::new(format!("encode request: {error}")))?;
             body.push(b'\n');
             connection
                 .writer
                 .write_all(&body)
-                .map_err(|error| ServerError(format!("write request: {error}")))?;
+                .map_err(|error| ServerError::new(format!("write request: {error}")))?;
             connection
                 .writer
                 .flush()
-                .map_err(|error| ServerError(format!("flush request: {error}")))?;
+                .map_err(|error| ServerError::new(format!("flush request: {error}")))?;
 
             let mut line = String::new();
             let read = connection
                 .reader
                 .read_line(&mut line)
-                .map_err(|error| ServerError(format!("read response: {error}")))?;
+                .map_err(|error| ServerError::new(format!("read response: {error}")))?;
             if read == 0 {
-                return Err(ServerError("wiki-server closed the connection".to_owned()));
+                return Err(ServerError::new("wiki-server closed the connection"));
             }
 
             let response: Value = serde_json::from_str(&line)
-                .map_err(|error| ServerError(format!("decode response: {error}")))?;
+                .map_err(|error| ServerError::new(format!("decode response: {error}")))?;
             if let Some(error) = response.get("error") {
+                let code = error.get("code").and_then(Value::as_i64);
                 let message = error
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown wiki-server error");
-                return Err(ServerError(message.to_owned()));
+                let data_code = error
+                    .pointer("/data/code")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                return Err(ServerError {
+                    message: message.to_owned(),
+                    code,
+                    data_code,
+                });
             }
             Ok(response.get("result").cloned().unwrap_or(Value::Null))
         })();
@@ -225,7 +268,7 @@ impl ServerClient {
 
     pub fn open(&self, id: &str) -> Result<Content, ServerError> {
         serde_json::from_value(self.call("open", json!({ "id": id }))?)
-            .map_err(|error| ServerError(format!("decode content: {error}")))
+            .map_err(|error| ServerError::new(format!("decode content: {error}")))
     }
 
     /// Backlinks from `workspace.links.backlinks`.
@@ -234,9 +277,39 @@ impl ServerClient {
         let items = workspace
             .pointer("/links/backlinks")
             .and_then(Value::as_array)
-            .ok_or_else(|| ServerError("workspace response has no links.backlinks".to_owned()))?;
+            .ok_or_else(|| ServerError::new("workspace response has no links.backlinks"))?;
         serde_json::from_value(Value::Array(items.clone()))
-            .map_err(|error| ServerError(format!("decode backlinks: {error}")))
+            .map_err(|error| ServerError::new(format!("decode backlinks: {error}")))
+    }
+
+    /// Interpreter v2 provider snapshot from the local RPC bridge.
+    pub fn interpreter_list(&self) -> Result<Value, ServerError> {
+        self.call("interpreter-list", json!({}))
+    }
+
+    /// Full provider description for a provider name.
+    pub fn interpreter_describe(&self, name: &str) -> Result<Value, ServerError> {
+        self.call("interpreter-describe", json!({ "name": name }))
+    }
+
+    /// Long-poll Interpreter v2 catalog changes. Callers should use a
+    /// dedicated connection whose timeout is larger than `wait_ms`.
+    pub fn interpreter_watch(
+        &self,
+        watch_epoch: &str,
+        since_sequence: &str,
+        wait_ms: u64,
+    ) -> Result<WatchResponse, ServerError> {
+        let value = self.call(
+            "interpreter-watch",
+            json!({
+                "watch_epoch": watch_epoch,
+                "since_sequence": since_sequence,
+                "wait_ms": wait_ms,
+            }),
+        )?;
+        serde_json::from_value(value)
+            .map_err(|error| ServerError::new(format!("decode watch response: {error}")))
     }
 
     /// Resolve a link target by Content id or title through the server.
@@ -282,5 +355,5 @@ fn parse_items(value: Value) -> Result<Vec<ContentSummary>, ServerError> {
     }
     serde_json::from_value::<Items>(value)
         .map(|parsed| parsed.items)
-        .map_err(|error| ServerError(format!("decode list items: {error}")))
+        .map_err(|error| ServerError::new(format!("decode list items: {error}")))
 }

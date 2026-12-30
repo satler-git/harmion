@@ -5,9 +5,15 @@
 //! call succeeded, so a stopped server cannot produce bogus "unresolved"
 //! warnings.
 
-use harmion_wiki_core::{normalize_target, parse_info, parse_links, scan_embedded_blocks};
+use std::collections::BTreeSet;
 
+use harmion_wiki_core::{
+    normalize_target, parse_info, parse_interpreter_calls, parse_links, scan_embedded_blocks,
+};
+
+use crate::args;
 use crate::protocol::{Diagnostic, Position, Range, SEVERITY_ERROR, SEVERITY_WARNING};
+use crate::providers::ProviderCatalog;
 use crate::server::ContentSummary;
 use crate::text;
 
@@ -16,6 +22,7 @@ pub fn compute(
     content_id: &str,
     index: &[ContentSummary],
     server_available: bool,
+    catalog: Option<&ProviderCatalog>,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
@@ -80,6 +87,10 @@ pub fn compute(
         }
     }
 
+    if let Some(catalog) = catalog {
+        diagnostics.extend(provider_diagnostics(text, catalog));
+    }
+
     diagnostics.sort_by(|left, right| {
         left.range
             .cmp(&right.range)
@@ -88,6 +99,103 @@ pub fn compute(
     diagnostics.dedup_by(|left, right| {
         left.range == right.range && left.code == right.code && left.message == right.message
     });
+    diagnostics
+}
+
+fn provider_diagnostics(text: &str, catalog: &ProviderCatalog) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for call in parse_interpreter_calls(text) {
+        let Some(spans) = text::interpreter_spans(text, &call) else {
+            continue;
+        };
+        let Some(provider) = catalog.find(&call.provider) else {
+            diagnostics.push(Diagnostic {
+                range: text::range_for_span(text, spans.provider_start, spans.provider_end),
+                severity: SEVERITY_WARNING,
+                code: "unknown-provider",
+                source: "wiki",
+                message: format!("unknown Interpreter provider `{}`", call.provider),
+            });
+            continue;
+        };
+        if provider.input_schema.is_none() {
+            continue;
+        }
+        let schema = provider.input_schema();
+        let args_text = text.get(spans.args_start..spans.args_end).unwrap_or("");
+        match args::parse_args(args_text) {
+            Err(error) => {
+                let start = spans.args_start + error.start.min(args_text.len());
+                let end = spans.args_start + error.end.min(args_text.len());
+                diagnostics.push(Diagnostic {
+                    range: text::range_for_span(text, start, end.max(start)),
+                    severity: SEVERITY_ERROR,
+                    code: "invalid-arguments",
+                    source: "wiki",
+                    message: format!(
+                        "invalid arguments for `{}`: {}",
+                        call.provider, error.message
+                    ),
+                });
+            }
+            Ok(parsed) => {
+                let mut seen = BTreeSet::new();
+                for entry in &parsed.entries {
+                    if entry.legacy_query {
+                        continue;
+                    }
+                    seen.insert(entry.key.as_str());
+                    let Some(property) = schema.property(&entry.key) else {
+                        continue;
+                    };
+                    if property.types.is_empty() {
+                        continue;
+                    }
+                    if !property
+                        .types
+                        .iter()
+                        .any(|kind| entry.value.matches_type(kind))
+                    {
+                        let start = spans.args_start + entry.value_start.min(args_text.len());
+                        let end = spans.args_start + entry.value_end.min(args_text.len());
+                        diagnostics.push(Diagnostic {
+                            range: text::range_for_span(text, start, end.max(start)),
+                            severity: SEVERITY_ERROR,
+                            code: "invalid-argument-type",
+                            source: "wiki",
+                            message: format!(
+                                "argument `{}` of `{}` expects {}, got {}",
+                                entry.key,
+                                call.provider,
+                                property.type_label(),
+                                entry.value.json_type()
+                            ),
+                        });
+                    }
+                }
+                for property in &schema.properties {
+                    if !property.required || seen.contains(property.name.as_str()) {
+                        continue;
+                    }
+                    let (start, end) = if spans.args_start < spans.args_end {
+                        (spans.args_start, spans.args_end)
+                    } else {
+                        (spans.provider_start, spans.provider_end)
+                    };
+                    diagnostics.push(Diagnostic {
+                        range: text::range_for_span(text, start, end),
+                        severity: SEVERITY_ERROR,
+                        code: "missing-required-argument",
+                        source: "wiki",
+                        message: format!(
+                            "missing required argument `{}` for `{}`",
+                            property.name, call.provider
+                        ),
+                    });
+                }
+            }
+        }
+    }
     diagnostics
 }
 

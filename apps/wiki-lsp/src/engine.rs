@@ -3,16 +3,19 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::args;
+use crate::catalog::{CatalogSnapshot, CatalogStore, WatchHandle, fetch_catalog};
 use crate::completion;
 use crate::diagnostics;
 use crate::framing;
 use crate::hover;
 use crate::protocol::{Location, Position, Range};
-use crate::providers;
+use crate::providers::InputSchema;
 use crate::server::{ContentSummary, ServerClient};
 use crate::text;
 use crate::uri;
@@ -20,6 +23,8 @@ use crate::uri;
 /// Titles and kinds change rarely; avoid a socket round-trip on every
 /// keystroke while still picking up external edits within a couple of seconds.
 const INDEX_TTL: Duration = Duration::from_secs(2);
+const CATALOG_TTL: Duration = Duration::from_secs(2);
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Document {
     wiki: uri::WikiUri,
@@ -31,24 +36,35 @@ pub struct LspServer<R: BufRead, W: Write> {
     reader: R,
     writer: W,
     client: ServerClient,
+    catalog_client: ServerClient,
+    catalog_store: Arc<CatalogStore>,
+    watcher: Option<WatchHandle>,
     documents: BTreeMap<String, Document>,
     index: Vec<ContentSummary>,
     server_available: bool,
     last_index_refresh: Option<Instant>,
+    last_catalog_refresh: Option<Instant>,
+    last_catalog_revision: u64,
     shutdown_requested: bool,
     exit_requested: bool,
 }
 
 impl<R: BufRead, W: Write> LspServer<R, W> {
     pub fn new(reader: R, writer: W, socket: impl Into<PathBuf>) -> Self {
+        let socket = socket.into();
         Self {
             reader,
             writer,
-            client: ServerClient::new(socket),
+            client: ServerClient::new(socket.clone()),
+            catalog_client: ServerClient::with_timeout(socket, CATALOG_TIMEOUT),
+            catalog_store: Arc::new(CatalogStore::new()),
+            watcher: None,
             documents: BTreeMap::new(),
             index: Vec::new(),
             server_available: false,
             last_index_refresh: None,
+            last_catalog_refresh: None,
+            last_catalog_revision: 0,
             shutdown_requested: false,
             exit_requested: false,
         }
@@ -61,6 +77,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             match framing::read_message(&mut self.reader) {
                 Ok(Some(message)) => {
                     self.handle_message(message)?;
+                    self.publish_catalog_updates()?;
                     if self.exit_requested {
                         break;
                     }
@@ -113,6 +130,10 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                 let result = self.hover(&params);
                 self.respond(id, result)
             }
+            "textDocument/signatureHelp" => {
+                let result = self.signature_help(&params);
+                self.respond(id, result)
+            }
             "textDocument/definition" => {
                 let result = self.definition(&params);
                 self.respond(id, result)
@@ -130,6 +151,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         match method {
             "initialized" => {
                 self.ensure_index(true);
+                self.ensure_catalog(true);
                 Ok(())
             }
             "textDocument/didOpen" => self.did_open(&params),
@@ -156,12 +178,19 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             .and_then(Value::as_str)
             && !socket.is_empty()
         {
-            self.client = ServerClient::new(socket);
+            let socket = PathBuf::from(socket);
+            self.client = ServerClient::new(socket.clone());
+            self.catalog_client = ServerClient::with_timeout(socket, CATALOG_TIMEOUT);
+            self.watcher = None;
+            self.catalog_store = Arc::new(CatalogStore::new());
             self.index.clear();
             self.server_available = false;
             self.last_index_refresh = None;
+            self.last_catalog_refresh = None;
+            self.last_catalog_revision = 0;
         }
         self.ensure_index(true);
+        self.ensure_catalog(true);
         json!({
             "capabilities": {
                 "positionEncoding": "utf-16",
@@ -175,6 +204,9 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                     "resolveProvider": false
                 },
                 "hoverProvider": true,
+                "signatureHelpProvider": {
+                    "triggerCharacters": ["(", ",", ":"]
+                },
                 "definitionProvider": true,
                 "referencesProvider": true
             },
@@ -198,6 +230,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             },
         );
         self.ensure_index(true);
+        self.ensure_catalog(false);
         self.publish_diagnostics(&uri)
     }
 
@@ -247,6 +280,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         document.version = version;
 
         self.ensure_index(false);
+        self.ensure_catalog(false);
         self.publish_diagnostics(&uri)
     }
 
@@ -278,11 +312,13 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             return Ok(());
         }
         self.ensure_index(true);
+        self.ensure_catalog(false);
         self.publish_diagnostics(&uri)
     }
 
     fn refresh_and_publish_all(&mut self) -> std::io::Result<()> {
         self.ensure_index(true);
+        self.ensure_catalog(true);
         let uris = self.documents.keys().cloned().collect::<Vec<_>>();
         for uri in uris {
             self.publish_diagnostics(&uri)?;
@@ -295,10 +331,12 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             return empty_completion();
         };
         self.ensure_index(false);
+        self.ensure_catalog(false);
         let Some(document) = self.documents.get(&uri) else {
             return empty_completion();
         };
-        let items = completion::complete(&document.text, position, &self.index);
+        let snapshot = self.catalog_store.snapshot();
+        let items = completion::complete(&document.text, position, &self.index, &snapshot.catalog);
         json!({ "isIncomplete": false, "items": items })
     }
 
@@ -306,6 +344,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         let Some((uri, position)) = document_position(params) else {
             return Value::Null;
         };
+        self.ensure_catalog(false);
         let Some(document) = self.documents.get(&uri) else {
             return Value::Null;
         };
@@ -325,16 +364,32 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
 
         if let Some(call) = text::interpreter_at(&document.text, byte) {
             let range = text::range_for_span(&document.text, call.start, call.end);
-            let markdown = match providers::find(&call.provider) {
+            let snapshot = self.catalog_store.snapshot();
+            let markdown = match snapshot.catalog.find(&call.provider) {
                 Some(provider) => hover::provider_markdown(provider),
-                None => format!(
-                    "### `{}`\n\nUnknown provider. Known providers: {}.",
-                    call.provider,
-                    providers::PROVIDERS
+                None if snapshot.available => {
+                    let names = snapshot
+                        .catalog
+                        .providers
                         .iter()
                         .map(|provider| format!("`{}`", provider.name))
                         .collect::<Vec<_>>()
-                        .join(", ")
+                        .join(", ");
+                    if names.is_empty() {
+                        format!(
+                            "### `{}`\n\nUnknown provider. No providers are registered.",
+                            call.provider
+                        )
+                    } else {
+                        format!(
+                            "### `{}`\n\nUnknown provider. Known providers: {names}.",
+                            call.provider
+                        )
+                    }
+                }
+                None => format!(
+                    "### `{}`\n\nProvider catalog is unavailable.",
+                    call.provider
                 ),
             };
             return hover_response(markdown, range);
@@ -351,6 +406,64 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         }
 
         Value::Null
+    }
+
+    fn signature_help(&mut self, params: &Value) -> Value {
+        let Some((uri, position)) = document_position(params) else {
+            return Value::Null;
+        };
+        self.ensure_catalog(false);
+        let Some(document) = self.documents.get(&uri) else {
+            return Value::Null;
+        };
+        let byte = text::offset_at(&document.text, position);
+        let Some(pending) = text::pending_interpreter_at(&document.text, byte) else {
+            return Value::Null;
+        };
+        let snapshot = self.catalog_store.snapshot();
+        if !snapshot.available {
+            return Value::Null;
+        }
+        let Some(provider) = snapshot.catalog.find(&pending.provider) else {
+            return Value::Null;
+        };
+        let schema = provider.input_schema();
+        if schema.properties.is_empty() {
+            return Value::Null;
+        }
+        let parameters = schema
+            .properties
+            .iter()
+            .map(|property| {
+                json!({
+                    "label": property.signature_label(),
+                    "documentation": property.documentation(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let label = format!(
+            "{}({})",
+            provider.name,
+            schema
+                .properties
+                .iter()
+                .map(|property| property.signature_label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let active = active_parameter(&schema, &pending.args);
+        json!({
+            "signatures": [{
+                "label": label,
+                "documentation": {
+                    "kind": "markdown",
+                    "value": format!("**{}**\n\n{}", provider.title, provider.description),
+                },
+                "parameters": parameters,
+            }],
+            "activeSignature": 0,
+            "activeParameter": active,
+        })
     }
 
     fn definition(&mut self, params: &Value) -> Value {
@@ -438,15 +551,62 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         }
     }
 
+    fn ensure_catalog(&mut self, force: bool) {
+        if !force
+            && let Some(last) = self.last_catalog_refresh
+            && last.elapsed() < CATALOG_TTL
+        {
+            return;
+        }
+        self.last_catalog_refresh = Some(Instant::now());
+        if self.watcher.as_ref().is_some_and(WatchHandle::is_finished) {
+            self.watcher = None;
+        }
+        match fetch_catalog(&self.catalog_client) {
+            Ok(catalog) => {
+                self.catalog_store.replace(catalog);
+                if self.watcher.is_none() {
+                    self.watcher = WatchHandle::spawn(
+                        self.catalog_client.socket().to_path_buf(),
+                        Arc::clone(&self.catalog_store),
+                    );
+                }
+            }
+            Err(_) => {
+                self.catalog_store.mark_unavailable();
+            }
+        }
+    }
+
+    fn catalog_snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.catalog_store.snapshot()
+    }
+
+    fn publish_catalog_updates(&mut self) -> std::io::Result<()> {
+        let revision = self.catalog_store.revision();
+        if revision == self.last_catalog_revision {
+            return Ok(());
+        }
+        self.last_catalog_revision = revision;
+        let uris = self.documents.keys().cloned().collect::<Vec<_>>();
+        for uri in uris {
+            self.publish_diagnostics(&uri)?;
+        }
+        Ok(())
+    }
+
     fn publish_diagnostics(&mut self, uri: &str) -> std::io::Result<()> {
         let Some(document) = self.documents.get(uri) else {
             return Ok(());
         };
+        let snapshot = self.catalog_snapshot();
+        let catalog = snapshot.available.then_some(&snapshot.catalog);
         let diagnostics = diagnostics::compute(
             &document.text,
             &document.wiki.id,
             &self.index,
             self.server_available,
+            catalog,
         );
         let version = document.version;
         self.send(json!({
@@ -486,6 +646,20 @@ fn hover_response(markdown: String, range: Range) -> Value {
 
 fn empty_completion() -> Value {
     json!({ "isIncomplete": false, "items": [] })
+}
+
+fn active_parameter(schema: &InputSchema, args: &str) -> usize {
+    let current = args::current_argument(args);
+    if let Some(index) = schema
+        .properties
+        .iter()
+        .position(|property| property.name == current.key_prefix)
+    {
+        return index;
+    }
+    current
+        .segment_index
+        .min(schema.properties.len().saturating_sub(1))
 }
 
 fn document_open_params(params: &Value) -> Option<(String, uri::WikiUri, String, i64)> {
