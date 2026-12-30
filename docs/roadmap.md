@@ -236,8 +236,8 @@ D-10 の判断は正しい。影響範囲は限られる。
 |---|---|---|---|---|
 | A-1 | LLM バックエンドの抽象化 | M | — | Mote の整形（M-2）、取込の整理（W-2）、Ledger の取込（L-4/L-5）が共有する。**アプリごとに作らない** |
 | A-2 | 非構造 → 構造の取込パイプライン（レシート・メール・スクショ） | M | A-1 | 抽出 → 候補 → 承認 → 保存。承認 UI は C-1 の受信箱と共通化 |
-| A-3 | MCP（読み取り） | M | W-13（Interpreter v2 実装済み） | Harmion MCP サーバーを実装し、W-13 に続いて優先着手する。通常の App API クライアントとして grant を受け、`interpreter-list`/`watch`/`call` を MCP のツール定義へ反映する。廃止済み C-1 には依存しない。管理権限は与えない（[architecture.md](core/architecture.md#8-interpreterとクライアントの分担)） |
-| A-4 | MCP（書き込み・承認付き） | M | A-3, C-2（監査表示済み） | Harmion MCP サーバーの書き込みツールを R2 相当の承認（管理プレーンの challenge と所有者署名）を通して実行する。廃止済み C-1 には依存しない |
+| A-3 | MCP（読み取り） | M | W-13（Interpreter v2 実装済み） | Harmion MCP サーバーを実装し、W-13 に続いて優先着手する。通常の App API クライアントとして grant を受け、`interpreter-list`/`watch`/`call` を MCP のツール定義へ反映する。廃止済み C-1 には依存しない。管理権限は与えない（[architecture.md](core/architecture.md#8-interpreterとクライアントの分担)）。権限境界・トランスポート・ツール契約・カタログ同期の正本は [design.md](apps/mcp/design.md)。既定の書き込み grant は `kind=agent` のみとし、`agent` を持たない既存のユーザー資産への変更・削除・後付け `agent` 化はノードの `Write<Filter>`（作成は After、編集は Before/After、削除は Before）が 403 で拒否する。アプリ側で `wiki` 固定や削除禁止は課さない。A-3 Step 1（設計正本・クレート骨格・`auth`/`connect`/`catalog`/`naming`・CLI 契約）を実装済みで、HTTP サーバーとツール実行は Step 2 |
+| A-4 | MCP（書き込み・承認付き） | M | A-3, C-2（監査表示済み） | Harmion MCP サーバーの書き込みツールを R2 相当の承認（管理プレーンの challenge と所有者署名）を通して実行する。`agent` kind 外のユーザー資産への書き込み経路として A-3 から分離する。廃止済み C-1 には依存しない |
 | A-5 | Android 版 Interpreter 基盤 | M | ユースケース確定待ち（保留） | 保留。Android の Provider 常駐・実行方式と利用ユースケースが確定するまで着手しない。確定後は `client-ffi` の Provider 登録・呼び出し、`android/sdk` の API、`android/folio` の埋め込み表示を接続する。ユースケース未確定の間は実装済みとして扱わない |
 
 ### 4.6 その他

@@ -1917,6 +1917,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmion-mcp"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "harmion-client",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "harmion-net-native"
 version = "0.5.0"
 dependencies = [

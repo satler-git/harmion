@@ -73,6 +73,7 @@
 | [folio/status.md](apps/folio/status.md) | Folio の実装状況（唯一の実装状況） | 実装済み |
 | [folio/text-buffer.md](apps/folio/text-buffer.md) | Desktop の本文バッファとビューの分離・同期・ライフサイクル | 設計 |
 | [folio/core-boundary.md](apps/folio/core-boundary.md) | 文書セマンティクスを core と Kotlin のどちらに置くか | 設計 |
+| [mcp/design.md](apps/mcp/design.md) | Harmion MCP サーバーの設計（権限境界・トランスポート・ツール契約・カタログ同期） | 設計 |
 
 Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書は実装開始時に作る。
 
