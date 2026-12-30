@@ -16,8 +16,9 @@ use std::{
 };
 
 use harmion_client::protocol::interpreter::{
-    DescribeRequest, ListResponse, ManifestExample, ProviderDescription, ProviderId,
-    ProviderStatus, ProviderSummary, WatchRequest, WatchResponse,
+    CallRequest, CallResponse, CancelResponse, DescribeRequest, InvocationId, ListResponse,
+    ManifestExample, ProviderDescription, ProviderId, ProviderStatus, ProviderSummary,
+    WatchRequest, WatchResponse,
 };
 use harmion_client::{Client, Error as ClientError};
 use serde_json::Value;
@@ -41,6 +42,8 @@ pub trait InterpreterApi: Send + Sync {
     fn list(&self) -> ApiFuture<'_, ListResponse>;
     fn describe(&self, provider_id: ProviderId) -> ApiFuture<'_, ProviderDescription>;
     fn watch(&self, request: WatchRequest) -> ApiFuture<'_, WatchResponse>;
+    fn call(&self, request: CallRequest) -> ApiFuture<'_, CallResponse>;
+    fn cancel(&self, invocation_id: InvocationId) -> ApiFuture<'_, CancelResponse>;
 }
 
 impl InterpreterApi for Client {
@@ -60,6 +63,14 @@ impl InterpreterApi for Client {
 
     fn watch(&self, request: WatchRequest) -> ApiFuture<'_, WatchResponse> {
         Box::pin(async move { self.interpreter_watch(&request).await })
+    }
+
+    fn call(&self, request: CallRequest) -> ApiFuture<'_, CallResponse> {
+        Box::pin(async move { self.interpreter_call(&request).await })
+    }
+
+    fn cancel(&self, invocation_id: InvocationId) -> ApiFuture<'_, CancelResponse> {
+        Box::pin(async move { self.interpreter_cancel(invocation_id).await })
     }
 }
 
@@ -673,6 +684,14 @@ mod tests {
                     None => std::future::pending::<Result<WatchResponse, ClientError>>().await,
                 }
             })
+        }
+
+        fn call(&self, _request: CallRequest) -> ApiFuture<'_, CallResponse> {
+            Box::pin(async { Err(ClientError::InvalidRequest) })
+        }
+
+        fn cancel(&self, _invocation_id: InvocationId) -> ApiFuture<'_, CancelResponse> {
+            Box::pin(async { Err(ClientError::InvalidRequest) })
         }
     }
 
