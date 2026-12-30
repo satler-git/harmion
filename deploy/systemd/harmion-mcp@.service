@@ -1,0 +1,29 @@
+[Unit]
+Description=Harmion MCP server (%i)
+Wants=harmion@%i.service
+After=harmion@%i.service
+# The credentials may not exist until the node is running and the owner has
+# approved the app connection. Keep retrying instead of entering
+# start-limit-hit, which otherwise needs a manual reset after connect.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart="%h/.local/bin/harmion-mcp" serve --node "%h/.local/share/harmion/%i"
+# HARMION_MCP_TOKEN comes from a 0600 file owned by the user. The file is
+# required: a missing file fails startup instead of generating a token that
+# would be printed to the journal on every start. The server keeps the default
+# bind 127.0.0.1:8787 and Bearer authentication is not disabled.
+EnvironmentFile=%h/.config/harmion/mcp-%i.env
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=harmion-mcp-%i
+
+[Install]
+WantedBy=default.target

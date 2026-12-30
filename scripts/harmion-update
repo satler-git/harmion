@@ -32,8 +32,8 @@ Options:
   --rollback        Switch back to the previous profile
   --list            List installed profiles
   --prune           Remove profiles other than current and previous
-  --systemd         Install harmion@, harmion-wiki@ and backup units, then run daemon-reload
-  --restart         Restart harmion@<instance> and harmion-wiki@<instance> after installing
+  --systemd         Install harmion@, harmion-wiki@, harmion-mcp@ and backup units, then run daemon-reload
+  --restart         Restart harmion@<instance>, harmion-wiki@<instance> and harmion-mcp@<instance> after installing
   --dry-run         Print what would be done
   -h, --help        Show this help
 EOF
@@ -228,7 +228,7 @@ if ((dry_run == 0)); then
     pointer "$profile" "$state/current"
     # harmion-admin was removed from the native profile; keep it in this list
     # solely so updating removes an old dangling ~/.local/bin/harmion-admin symlink.
-    for name in harmiond harmion mote mote-hud folio-desktop wiki-gui wiki-server wiki-lsp harmion-update notes-import harmion-admin; do
+    for name in harmiond harmion mote mote-hud folio-desktop wiki-gui wiki-server wiki-lsp harmion-mcp harmion-update notes-import harmion-admin; do
         target="$state/current/bin/$name"
         if [[ ! -e "$target" ]]; then
             if [[ -L "$bin/$name" ]]; then
@@ -282,7 +282,7 @@ if ((with_systemd)); then
         install -m 644 "$unit" "$unit_dir/harmion@.service"
         # The backup units ship with harmiond and the Wiki unit with wiki-server;
         # install them when present.
-        for name in harmion-backup@.service harmion-backup@.timer harmion-wiki@.service; do
+        for name in harmion-backup@.service harmion-backup@.timer harmion-wiki@.service harmion-mcp@.service; do
             extra="$state/current/share/systemd/user/$name"
             if [[ -f "$extra" ]]; then
                 install -m 644 "$extra" "$unit_dir/$name"
@@ -304,8 +304,14 @@ if ((restart)); then
         else
             log "harmion-wiki@$instance.service is not installed; skipped restart"
         fi
+        if systemctl --user cat "harmion-mcp@$instance.service" >/dev/null 2>&1; then
+            systemctl --user reset-failed "harmion-mcp@$instance.service" 2>/dev/null || true
+            systemctl --user restart "harmion-mcp@$instance.service"
+        else
+            log "harmion-mcp@$instance.service is not installed; skipped restart"
+        fi
     else
-        log "would restart harmion@$instance.service and harmion-wiki@$instance.service"
+        log "would restart harmion@$instance.service, harmion-wiki@$instance.service and harmion-mcp@$instance.service"
     fi
 fi
 

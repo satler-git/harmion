@@ -126,6 +126,7 @@ let
       "harmion-domain" = "harmion-domain";
       "harmion-folio-ffi" = "harmion-folio-ffi";
       "harmion-local" = "harmion-local";
+      "harmion-mcp" = "harmion-mcp";
       "harmion-net-native" = "harmion-net-native";
       "harmion-node" = "harmion-node";
       "harmion-notes-import" = "harmion-notes-import";
@@ -7438,6 +7439,110 @@ let
         ];
 
       };
+      "harmion-mcp" = rec {
+        crateName = "harmion-mcp";
+        version = "0.5.0";
+        edition = "2024";
+        cargoLints = {
+          rust = {
+            unsafe_code = "forbid";
+          };
+        };
+        crateBin = [
+          {
+            name = "harmion-mcp";
+            path = "src/main.rs";
+            requiredFeatures = [ ];
+          }
+        ];
+        hasLib = true;
+        integrationTestNames = [
+          "e2e_node"
+          "http_security"
+        ];
+        testTargets = [
+          {
+            name = "e2e_node";
+            path = "tests/e2e_node.rs";
+            requiredFeatures = [ ];
+          }
+          {
+            name = "http_security";
+            path = "tests/http_security.rs";
+            requiredFeatures = [ ];
+          }
+        ];
+        examples = [ ];
+        benches = [ ];
+        sourceRoots = [
+          "src/lib.rs"
+          "src/main.rs"
+          "tests/e2e_node.rs"
+          "tests/http_security.rs"
+        ];
+        localCrate = "/apps/mcp";
+        dependencies = [
+          "bytes"
+          {
+            name = "clap";
+            packageId = "clap";
+            features = [ "derive" ];
+          }
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          "harmion-client"
+          "http-body-util"
+          {
+            name = "hyper";
+            packageId = "hyper";
+            features = [
+              "http1"
+              "server"
+              "client"
+            ];
+          }
+          {
+            name = "hyper-util";
+            packageId = "hyper-util";
+            features = [ "tokio" ];
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          "serde_json"
+          "sha2"
+          "subtle"
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "rt-multi-thread"
+              "rt"
+              "macros"
+              "time"
+              "net"
+              "signal"
+              "sync"
+              "io-util"
+            ];
+          }
+          "tracing"
+        ];
+        devDependencies = [
+          "harmion-net-native"
+          "harmion-node"
+          "harmion-protocol"
+          "harmion-store-sqlite"
+          "tempfile"
+        ];
+
+      };
       "harmion-net-native" = rec {
         crateName = "harmion-net-native";
         version = "0.5.0";
@@ -7455,6 +7560,7 @@ let
           "frontier"
           "https_sync"
           "interpreter"
+          "interpreter_client"
           "interpreter_sdk"
           "interpreter_stream"
           "iroh_sync"
@@ -7497,6 +7603,11 @@ let
           {
             name = "interpreter";
             path = "tests/interpreter.rs";
+            requiredFeatures = [ ];
+          }
+          {
+            name = "interpreter_client";
+            path = "tests/interpreter_client.rs";
             requiredFeatures = [ ];
           }
           {
@@ -7589,6 +7700,7 @@ let
           "tests/frontier.rs"
           "tests/https_sync.rs"
           "tests/interpreter.rs"
+          "tests/interpreter_client.rs"
           "tests/interpreter_sdk.rs"
           "tests/interpreter_stream.rs"
           "tests/iroh_sync.rs"
@@ -8408,10 +8520,16 @@ let
         ];
         hasLib = false;
         integrationTestNames = [
+          "interpreter_v2"
           "node_attachments"
           "socket"
         ];
         testTargets = [
+          {
+            name = "interpreter_v2";
+            path = "tests/interpreter_v2.rs";
+            requiredFeatures = [ ];
+          }
           {
             name = "node_attachments";
             path = "tests/node_attachments.rs";
@@ -8427,6 +8545,7 @@ let
         benches = [ ];
         sourceRoots = [
           "src/main.rs"
+          "tests/interpreter_v2.rs"
           "tests/node_attachments.rs"
           "tests/socket.rs"
         ];

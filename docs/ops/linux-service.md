@@ -1,12 +1,13 @@
 # Linux: user service と日常運用
 
-状態: 手順 / 対象: Linux native（harmiond / wiki-server）のユーザーサービスとバックアップ
+状態: 手順 / 対象: Linux native（harmiond / wiki-server / harmion-mcp）のユーザーサービスとバックアップ
 最終更新: 2026-12-30
-正となる実装: [deploy/systemd/harmion@.service](../../deploy/systemd/harmion@.service)、[deploy/systemd/harmion-wiki@.service](../../deploy/systemd/harmion-wiki@.service)、[deploy/backup/harmion-backup.sh](../../deploy/backup/harmion-backup.sh)
+正となる実装: [deploy/systemd/harmion@.service](../../deploy/systemd/harmion@.service)、[deploy/systemd/harmion-wiki@.service](../../deploy/systemd/harmion-wiki@.service)、[deploy/systemd/harmion-mcp@.service](../../deploy/systemd/harmion-mcp@.service)、[deploy/backup/harmion-backup.sh](../../deploy/backup/harmion-backup.sh)
 
 Linux の systemd **ユーザー**サービス用の任意の導入手順。リポジトリの
 [harmion@.service](../../deploy/systemd/harmion@.service) と
-[harmion-wiki@.service](../../deploy/systemd/harmion-wiki@.service) を使う。以下の導入・停止・起動コマンドは
+[harmion-wiki@.service](../../deploy/systemd/harmion-wiki@.service) と
+[harmion-mcp@.service](../../deploy/systemd/harmion-mcp@.service) を使う。以下の導入・停止・起動コマンドは
 **所有者が内容を確認して自分で実行する手順**であり、ビルドや検証スクリプトは実行しない。
 root、システム全体のサービス、独自ログイン基盤は必要ない。
 
@@ -15,8 +16,10 @@ root、システム全体のサービス、独自ログイン基盤は必要な�
 - 実行ファイル: `~/.local/bin/harmiond`、`harmion`（管理TUI/CLIを含む）
 - unit: `~/.config/systemd/user/harmion@.service`
 - Wiki 用 unit: `~/.config/systemd/user/harmion-wiki@.service`
+- MCP 用 unit: `~/.config/systemd/user/harmion-mcp@.service`
+- MCP 用トークン: `~/.config/harmion/mcp-<instance>.env`（`HARMION_MCP_TOKEN`、0600）
 - instance `main` のノード: `~/.local/share/harmion/main`
-- サービス名: `harmion@main.service`、`harmion-wiki@main.service`
+- サービス名: `harmion@main.service`、`harmion-wiki@main.service`、`harmion-mcp@main.service`
 
 instance は `main` や `work` のような単純な英数字・ハイフン・アンダースコアの名前にする。
 `/`、`.`、`..` や任意のパスを instance に渡さない。この template は systemd の `%h`
@@ -154,6 +157,69 @@ journalctl --user -u harmion-wiki@main.service -n 100 --no-pager
 `harmion-wiki@main.service` を有効にすると `Wants=` により `harmion@main.service` も起動対象になる。
 ログアウト後に止めない場合は `loginctl enable-linger "$USER"` も必要。
 `wiki-server status` は既定のソケットに接続し、接続中のノードディレクトリと Content 件数を確認できる。
+
+## MCP server（harmion-mcp）
+
+`harmion-mcp` は通常の Harmion App API クライアントとしてノードに接続し、
+MCP Streamable HTTP のエンドポイントを提供する。権限境界とツール契約は
+[MCP の設計](../apps/mcp/design.md)を参照する。
+
+- unit template: [harmion-mcp@.service](../../deploy/systemd/harmion-mcp@.service)
+- サービス名: `harmion-mcp@main.service`
+- 起動順: `Wants=harmion@%i.service` / `After=harmion@%i.service`
+- bind: 既定の `127.0.0.1:8787` のまま。unit は `--allow-unauthenticated` を付けず、
+  Bearer トークン認証を必須にする
+- トークン: unit は `EnvironmentFile=%h/.config/harmion/mcp-%i.env` を必須で読む。
+  ファイルが無い場合は起動を失敗させる（自動生成したトークンを journal へ出さない）。
+  ファイルは所有者限定の 0600 にし、`HARMION_MCP_TOKEN=<64 桁小文字 hex>` を書く
+- 再起動: `Restart=on-failure`（5秒後、`StartLimitIntervalSec=0` で打ち切らない）。
+  ノード起動前や `connect` の所有者承認前は失敗し続け、接続後は次の再試行で起動する
+
+初回はノードが稼働していることを確認してから `harmion-mcp connect` でアプリ資格情報を取得する。
+`connect` は統合接続フローで要求を出し、所有者が承認するまで待つ。
+
+```sh
+# 0600 の環境ファイルを作る。値は端末やシェル履歴へ表示しない。
+umask 077
+install -d -m 700 "$HOME/.config/harmion"
+install -m 600 /dev/null "$HOME/.config/harmion/mcp-main.env"
+printf 'HARMION_MCP_TOKEN=%s\n' \
+  "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
+  > "$HOME/.config/harmion/mcp-main.env"
+grep -q '^HARMION_MCP_TOKEN=[0-9a-f]\{64\}$' "$HOME/.config/harmion/mcp-main.env"
+
+# 初回、または資格情報の refresh が失効したときの接続認可
+"$HOME/.local/bin/harmion-mcp" connect --node "$HOME/.local/share/harmion/main"
+# 別 terminal で所有者が承認する
+harmion --node "$HOME/.local/share/harmion/main" connect list
+harmion --node "$HOME/.local/share/harmion/main" connect approve CONNECTION_ID
+
+"$HOME/.local/bin/harmion-mcp" status --node "$HOME/.local/share/harmion/main"
+systemctl --user daemon-reload
+systemctl --user enable --now harmion-mcp@main.service
+systemctl --user status harmion-mcp@main.service
+journalctl --user -u harmion-mcp@main.service -n 100 --no-pager
+```
+
+`harmion-update --systemd` でほかの unit と一緒に配置され、`harmion-update --restart` で
+`harmion@main.service`・`harmion-wiki@main.service`・`harmion-mcp@main.service` のうち
+導入済みの unit を再起動する（再起動前に `reset-failed` も実行する）。
+初回は所有者が有効化する。`harmion-mcp@main.service` を有効にすると `Wants=` により
+`harmion@main.service` も起動対象になる。
+接続認可やトークンファイルを直したあと `failed` が残る場合は
+`systemctl --user reset-failed harmion-mcp@main.service` のあとに再起動する。
+
+MCP クライアントからは `http://127.0.0.1:8787/mcp` に接続し、`Authorization: Bearer <token>` を付ける。
+トークンは上の 0600 ファイルから読み、クライアント設定やログへ平文で残さない。
+
+```sh
+token="$(sed -n 's/^HARMION_MCP_TOKEN=//p' "$HOME/.config/harmion/mcp-main.env")"
+curl -sS http://127.0.0.1:8787/mcp \
+  -H "Authorization: Bearer $token" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
+```
 
 ## 暗号化したオフサイトバックアップ
 

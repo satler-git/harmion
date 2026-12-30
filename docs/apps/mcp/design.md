@@ -1,6 +1,6 @@
 # Harmion MCP サーバーの設計
 
-状態: 実装済み（A-3 サーバー本体完了。Nix/systemd 配布は次ステップ）
+状態: 実装済み
 対象: Harmion MCP サーバー（`apps/mcp`、A-3 / A-4）
 最終更新: 2026-12-30
 正となる実装: [apps/mcp](../../../apps/mcp)
@@ -180,7 +180,11 @@ A-3 Step 2b で実装済み:
 - HTTP / セキュリティ結合テストと、一時ローカル Harmion ノードを使った E2E テスト（標準ツール、`agent` kind 境界、動的 Interpreter 露出と SSE 通知、`notifications/cancelled` と切断・`DELETE` のキャンセル伝播、`--read-only`、トークン自動生成・環境変数・無認証 loopback）。
 - ドキュメント同期（この設計文書、roadmap、記録）。
 
-残り:
+A-3 Step 3 で実装済み（配布）:
 
-- A-3 の配布整備（Nix パッケージ・systemd user service・`harmion-update` への追加）は次ステップで行う。
-- A-4 では `agent` kind 外のユーザー資産への書き込みを、R2 相当の承認を伴う別経路として追加する。
+- Nix パッケージ `harmion-mcp`（`flake.nix` の `packages` と `default` 環境）。`Cargo.nix` / `crate-hashes.json` は crate2nix で再生成済み。
+- systemd user service [deploy/systemd/harmion-mcp@.service](../../../deploy/systemd/harmion-mcp@.service)。`EnvironmentFile` で 0600 のトークンファイルを必須にし、既定 bind `127.0.0.1:8787`、Bearer 認証必須のまま起動する。運用手順は [Linux user service](../../ops/linux-service.md#mcp-serverharmion-mcp)。
+- `harmion-mcp` のサードパーティライセンス通知（`scripts/generate-third-party-notices.sh` と `licenses/harmion-mcp/THIRD-PARTY-NOTICES.txt`）を同梱。
+- `harmion-update` のバイナリ symlink、`--systemd` の unit 配置、`--restart` の対象（導入済み unit のみ）に追加。
+
+A-3 は完了。残りは A-4 で、`agent` kind 外のユーザー資産への書き込みを、R2 相当の承認を伴う別経路として追加する。

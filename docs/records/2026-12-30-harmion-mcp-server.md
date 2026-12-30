@@ -68,3 +68,34 @@
 - [roadmap.md](../roadmap.md) — A-3 / A-4
 - [interpreter-v2.md](../../contracts/interpreter-v2.md) — Interpreter v2 契約
 - [app-api.md](../core/app-api.md) — App API の接続・取得・保存契約
+
+## Step 3: 配布整備（2026-12-30 追記）
+
+### 変更
+
+- `Cargo.nix` / `crate-hashes.json`: `nix develop --command crate2nix generate --no-embed-lib --no-crate2nix-lib-default` で再生成し、`harmion-mcp` を workspace member としてビルド可能にした（`Cargo.nix` は +119 行、`crate-hashes.json` は差分なし）。
+- `flake.nix`: `harmion-mcp` パッケージを追加し、`packages` の `inherit` と `default` の `buildEnv` に含めた。`extraInstall` で `share/systemd/user/harmion-mcp@.service` と `share/licenses/harmion-mcp/THIRD-PARTY-NOTICES.txt` を同梱する。
+- `deploy/systemd/harmion-mcp@.service`: 新規作成。`Wants=` / `After=harmion@%i.service`、`EnvironmentFile=%h/.config/harmion/mcp-%i.env`、既定 bind のまま `--allow-unauthenticated` を付けない `ExecStart`、`Restart=on-failure`、`StartLimitIntervalSec=0` を持つ。
+- `scripts/harmion-update`: バイナリ symlink 一覧に `harmion-mcp`、`--systemd` の配置対象に `harmion-mcp@.service`、`--restart` の対象に導入済みの `harmion-mcp@<instance>.service`（`systemctl --user cat` で存在確認し、無ければスキップ）を追加した。
+- `scripts/generate-third-party-notices.sh` / `licenses/harmion-mcp/THIRD-PARTY-NOTICES.txt`: `apps/mcp/Cargo.toml` を生成対象に追加し、`licenses/harmion-mcp` を生成した。
+- `docs/ops/linux-service.md`: MCP の初回 `connect`、0600 のトークン環境ファイル作成、unit の有効化・確認、URL と `Authorization: Bearer` ヘッダを使うクライアント接続例を追加した。
+- `docs/apps/mcp/design.md`: 状態を `実装済み` に更新し、Step 3 の Nix パッケージ・systemd unit・ライセンス同梱・`harmion-update` 統合と運用手順への参照を追記した。
+- `docs/roadmap.md`: A-3 を完了（2026-12-30）に更新した。A-4 は `agent` kind 外の承認付き書き込みとして次期項目に残した。
+- `docs/README.md`: `apps/mcp/design.md` の状態を `実装済み` に更新した。
+
+### 決定
+
+- **トークン環境ファイル**: `%h/.config/harmion/mcp-%i.env` を（instance ごとに）必須の `EnvironmentFile` とする。未配置なら systemd が起動を失敗させ、サーバーが自動生成トークンを journal に出す経路へ落ちない。内容は `HARMION_MCP_TOKEN=<64 桁小文字 hex>`、mode 0600。unit の `ExecStart` に `--token` は書かない。
+- **bind と認証**: unit は `harmion-mcp serve --node "%h/.local/share/harmion/%i"` のみを実行し、既定の `127.0.0.1:8787` と Bearer 認証必須を維持する。`--allow-unauthenticated` は既定で付けない。
+- **再起動条件**: `Restart=on-failure`（5秒後）と `StartLimitIntervalSec=0`。ノード起動前や `connect` 承認前に開始が失敗しても打ち切らず、接続後に起動できる。`harmion-update --restart` では `harmion-wiki@` と同じく `systemctl --user cat` で unit の導入を確認してから `reset-failed` と restart を行うため、未導入・未有効化インスタンスで失敗しない。
+
+### 検証結果
+
+- `nix build .#harmion-mcp --no-link`: 成功（終了コード 0）。出力 `/nix/store/xfi1jbfq19ng6jgw4b1q86jhs7wcjgkj-harmion-mcp-0.5.0` に `bin/harmion-mcp`、`share/systemd/user/harmion-mcp@.service`、`share/licenses/harmion-mcp/THIRD-PARTY-NOTICES.txt` があり、出力バイナリの `--help` が通った。
+- `nix build .#default --no-link`: 成功（終了コード 0）。`default` の `bin/harmion-mcp`、`share/systemd/user/harmion-mcp@.service`、`share/licenses/harmion-mcp` を確認した。
+- `nix develop --command cargo nextest run -p harmion-mcp --locked`: 77 tests run, 77 passed, 0 skipped（終了コード 0）。
+- `nix develop --command cargo clippy -p harmion-mcp --all-targets -- -D warnings`: 成功（警告なし、終了コード 0）。
+- `bash -n scripts/harmion-update`: 構文エラーなし（終了コード 0）。
+- `perl scripts/check-doc-links.pl`: `checked 1037 links in 186 files; broken: 0`（終了コード 0）。
+- `nix develop --command scripts/generate-third-party-notices.sh --check`: `third-party notices are current`（終了コード 0）。
+- `systemd-analyze --user verify`（一時実行ファイルと `harmion@` stub を使い、実行はしない）: 終了コード 0。

@@ -400,6 +400,16 @@
             '';
           };
 
+          harmion-mcp = mkHarmion {
+            pname = "harmion-mcp";
+            package = "harmion-mcp";
+            bins = [ "harmion-mcp" ];
+            extraInstall = ''
+              install -Dm644 ${./deploy/systemd}/harmion-mcp@.service $out/share/systemd/user/harmion-mcp@.service
+              install -Dm644 ${./licenses/harmion-mcp}/THIRD-PARTY-NOTICES.txt $out/share/licenses/harmion-mcp/THIRD-PARTY-NOTICES.txt
+            '';
+          };
+
           harmion-update = pkgs.writeShellScriptBin "harmion-update" (
             builtins.readFile ./scripts/harmion-update
           );
@@ -415,6 +425,7 @@
             folio-desktop
             wiki-server
             wiki-lsp
+            harmion-mcp
             ;
 
           default = pkgs.buildEnv {
@@ -429,6 +440,7 @@
               folio-desktop
               wiki-server
               wiki-lsp
+              harmion-mcp
             ];
           };
 
