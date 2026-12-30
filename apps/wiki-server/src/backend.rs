@@ -33,7 +33,8 @@ use harmion_client::protocol::{
     unhex, unhex_bytes,
 };
 use harmion_client::{
-    ApiErrorCode, Client, Error as ClientError, Subscription, SubscriptionNotification, random_id,
+    ApiErrorCode, Client, CredentialSource, Error as ClientError, RefreshGate, Subscription,
+    SubscriptionNotification, random_id,
 };
 use serde_json::Value as Json;
 use serde_json::json;
@@ -182,6 +183,8 @@ pub struct NodeAdapter {
     info: ConnectionInfo,
     credentials: Credentials,
     client: Client,
+    source: std::sync::Arc<auth::FileCredentialSource>,
+    gate: RefreshGate,
     runtime: std::sync::Arc<tokio::runtime::Runtime>,
 }
 
@@ -197,17 +200,24 @@ impl NodeAdapter {
             .enable_all()
             .build()
             .map_err(|error| format!("cannot build node runtime: {error}"))?;
-        let client = Client::new(info.clone(), credentials.access_bytes()?).map_err(|error| {
-            format!(
-                "cannot build the pinned App API client for {}: {error}",
-                dir.display()
-            )
-        })?;
+        let source = auth::credential_source(&dir);
+        let gate = auth::shared_refresh_gate();
+        let credential_source: std::sync::Arc<dyn CredentialSource> = source.clone();
+        let client = Client::from_source(info.clone(), credential_source, gate.clone()).map_err(
+            |error| {
+                format!(
+                    "cannot build the pinned App API client for {}: {error}",
+                    dir.display()
+                )
+            },
+        )?;
         let mut adapter = Self {
             dir,
             info,
             credentials,
             client,
+            source,
+            gate,
             runtime: std::sync::Arc::new(runtime),
         };
         if adapter.credentials.needs_refresh(auth::now_seconds()) {
@@ -775,58 +785,65 @@ impl NodeAdapter {
     /// Run one App API call. A 401 refreshes the access token once and retries;
     /// every other error is mapped to an explicit JSON-RPC status.
     fn call<T>(&mut self, mut call: impl FnMut(&Client) -> Result<T, ClientError>) -> RpcResult<T> {
-        // A long-running server must refresh before the 10-minute access token
-        // expires, not only after a 401.
-        if self.credentials.needs_refresh(auth::now_seconds()) {
-            self.refresh_credentials()?;
-        }
-        let mut attempt = 0;
-        loop {
-            match call(&self.client) {
-                Ok(value) => return Ok(value),
-                Err(error) if auth::retry_after_unauthorized(attempt, &error) => {
-                    attempt += 1;
-                    self.refresh_credentials()?;
-                }
-                Err(error) => return Err(map_client_error(error, &self.dir)),
-            }
-        }
+        // A long-running server refreshes before the 10-minute access token
+        // expires. The client itself also retries a 401 once through the shared
+        // refresh gate, so both normal RPCs and other components share one
+        // rotation and a failed save keeps the rotated pair in memory.
+        self.ensure_fresh_credentials()?;
+        call(&self.client).map_err(|error| map_client_error(error, &self.dir))
     }
 
-    /// Refresh and persist the rotated token pair before rebuilding the client.
-    /// The refresh token changes on every successful use, so a failure to write
-    /// the new credentials is fatal for this process.
-    fn refresh_credentials(&mut self) -> RpcResult<()> {
-        let _guard = self.runtime.block_on(auth::refresh_gate());
-        // Another adapter may already have rotated the pair. Re-read before
-        // consuming the refresh token, and use the fresh access token directly
-        // when it is still valid.
+    fn ensure_fresh_credentials(&mut self) -> RpcResult<()> {
         self.credentials = Credentials::load(&self.dir).map_err(|error| {
             RpcError::new(503, format!("cannot reload node credentials: {error}"))
         })?;
+        if self.credentials.needs_refresh(auth::now_seconds()) {
+            self.refresh_credentials()?;
+        }
+        Ok(())
+    }
+
+    /// Refresh and persist the rotated token pair before rebuilding the client.
+    /// The shared gate reloads the disk credentials first, so a rotation done by
+    /// another component is adopted without presenting a consumed refresh
+    /// token. A failed save keeps the rotated pair in memory inside the gate.
+    fn refresh_credentials(&mut self) -> RpcResult<()> {
+        let disk = Credentials::load(&self.dir).map_err(|error| {
+            RpcError::new(503, format!("cannot reload node credentials: {error}"))
+        })?;
+        self.credentials = disk;
         if !self.credentials.needs_refresh(auth::now_seconds()) {
-            self.client = Client::new(
-                self.info.clone(),
-                self.credentials
-                    .access_bytes()
-                    .map_err(|message| RpcError::new(500, message))?,
-            )
-            .map_err(|error| {
-                RpcError::new(500, format!("cannot rebuild the node client: {error}"))
-            })?;
+            // Another component rotated the pair while we waited. Adopt the
+            // fresh stored access token without presenting the refresh token.
+            let access = self
+                .credentials
+                .access_bytes()
+                .map_err(|message| RpcError::new(500, message))?;
+            let credential_source: std::sync::Arc<dyn CredentialSource> = self.source.clone();
+            self.client = Client::new(self.info.clone(), access)
+                .map_err(|error| {
+                    RpcError::new(500, format!("cannot rebuild the node client: {error}"))
+                })?
+                .with_shared_refresh(credential_source);
             return Ok(());
         }
         let info =
             auth::connection_info(&self.dir).map_err(|message| RpcError::new(503, message))?;
+        // Serialize rotation across `serve` and `connect` processes; the gate
+        // still adopts an already-persisted rotation without refreshing again.
+        let _lock =
+            auth::lock_credentials(&self.dir).map_err(|message| RpcError::new(503, message))?;
         let token_client = Client::anonymous(info).map_err(|error| {
             RpcError::new(503, format!("cannot open the node token endpoint: {error}"))
         })?;
-        let tokens = self
+        let failed = self.credentials.access_token.clone();
+        let outcome = self
             .runtime
-            .block_on(
-                token_client
-                    .token_refresh(&self.credentials.client_id, &self.credentials.refresh_token),
-            )
+            .block_on(self.gate.resolve_after_unauthorized(
+                &failed,
+                self.source.as_ref(),
+                &token_client,
+            ))
             .map_err(|error| {
                 let message = auth::refresh_failure_message(&self.dir, &error);
                 let code = if matches!(
@@ -840,20 +857,27 @@ impl NodeAdapter {
                 };
                 RpcError::new(code, message)
             })?;
-        self.credentials.apply_refresh(tokens, auth::now_seconds());
-        self.credentials.save(&self.dir).map_err(|message| {
-            RpcError::new(
-                500,
-                format!("the node token was refreshed but could not be saved: {message}"),
-            )
-        })?;
-        self.client = Client::new(
-            self.info.clone(),
-            self.credentials
-                .access_bytes()
-                .map_err(|message| RpcError::new(500, message))?,
-        )
-        .map_err(|error| RpcError::new(500, format!("cannot rebuild the node client: {error}")))?;
+        if outcome.save_error.is_some() {
+            eprintln!(
+                "wiki-server: warning: refreshed node credentials could not be saved; keeping them in memory"
+            );
+        }
+        let access = harmion_client::protocol::unhex::<32>(&outcome.credential.access_token)
+            .map_err(|_| {
+                RpcError::new(500, "node token endpoint returned an invalid access token")
+            })?;
+        let credential_source: std::sync::Arc<dyn CredentialSource> = self.source.clone();
+        self.client = Client::new(self.info.clone(), access)
+            .map_err(|error| {
+                RpcError::new(500, format!("cannot rebuild the node client: {error}"))
+            })?
+            .with_shared_refresh(credential_source);
+        if let Ok(updated) = Credentials::load(&self.dir) {
+            self.credentials = updated;
+        } else {
+            self.credentials.access_token = outcome.credential.access_token;
+            self.credentials.refresh_token = outcome.credential.refresh_token;
+        }
         Ok(())
     }
 }
@@ -1548,6 +1572,219 @@ fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
         })),
         other => node_protocol_error(format!("node App API call failed: {other}")),
     }
+}
+
+/// One runtime/client pair for a local Interpreter bridge request. Every call
+/// builds its own client from the shared credential source and process-wide
+/// refresh gate, so a long-running `interpreter-watch` or `interpreter-call`
+/// never blocks `interpreter-cancel` on another local connection.
+fn interpreter_client(dir: &Path) -> RpcResult<(tokio::runtime::Runtime, Client)> {
+    Credentials::load(dir).map_err(|message| RpcError::new(503, message))?;
+    let info = auth::connection_info(dir).map_err(|message| RpcError::new(503, message))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            RpcError::internal(format!("cannot build interpreter runtime: {error}"))
+        })?;
+    let source: std::sync::Arc<dyn CredentialSource> = auth::credential_source(dir);
+    let client = Client::from_source(info, source, auth::shared_refresh_gate())
+        .map_err(|error| map_interpreter_error(error, dir))?;
+    Ok((runtime, client))
+}
+
+fn interpreter_rpc_error(status: u16, code: &str, message: impl Into<String>) -> RpcError {
+    let transient = matches!(status, 429 | 503 | 504);
+    RpcError::new(status, message).with_data(json!({
+        "code": code,
+        "status": status,
+        "retryable": transient,
+        "transient": transient,
+    }))
+}
+
+fn interpreter_invalid_request(message: impl Into<String>) -> RpcError {
+    interpreter_rpc_error(400, "invalid_request", message)
+}
+
+/// Map a node App API failure to the local JSON-RPC error shape while
+/// preserving the Interpreter v2 contract code (for example 409
+/// `interpreter_mismatch` or 503 `interpreter_buffer_exhausted`).
+fn map_interpreter_error(error: ClientError, dir: &Path) -> RpcError {
+    match error {
+        ClientError::Api(api) => {
+            let code = api
+                .code
+                .as_ref()
+                .map(|code| code.as_str().to_owned())
+                .unwrap_or_else(|| {
+                    match api.status {
+                        400 => "invalid_request",
+                        401 => "unauthenticated",
+                        403 => "forbidden",
+                        404 => "not_found",
+                        409 => "conflict",
+                        413 => "interpreter_input_too_large",
+                        429 => "interpreter_capacity",
+                        502 => "interpreter_invalid_response",
+                        503 => "interpreter_unavailable",
+                        504 => "interpreter_timeout",
+                        _ => "interpreter_error",
+                    }
+                    .to_owned()
+                });
+            let message = if api.status == 401 {
+                format!(
+                    "node credentials expired or were revoked; run `wiki-server connect --node {}` again",
+                    dir.display()
+                )
+            } else {
+                api.json()
+                    .and_then(|value| {
+                        value
+                            .get("message")
+                            .and_then(Json::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| format!("{api}"))
+            };
+            interpreter_rpc_error(api.status, &code, message)
+        }
+        ClientError::OAuth(code) if code == "invalid_grant" => interpreter_rpc_error(
+            401,
+            "unauthenticated",
+            format!(
+                "node credentials expired or were revoked; run `wiki-server connect --node {}` again",
+                dir.display()
+            ),
+        ),
+        ClientError::Timeout => interpreter_rpc_error(
+            504,
+            "interpreter_timeout",
+            "the node did not answer the interpreter request in time",
+        ),
+        ClientError::Transport | ClientError::Io(_) => {
+            interpreter_rpc_error(503, "interpreter_unavailable", "the node is unreachable")
+        }
+        ClientError::InvalidResponse
+        | ClientError::InvalidDiscovery
+        | ClientError::InvalidRequest => interpreter_rpc_error(
+            502,
+            "interpreter_invalid_response",
+            format!("the node returned an invalid interpreter response: {error}"),
+        ),
+        other => interpreter_rpc_error(
+            502,
+            "interpreter_invalid_response",
+            format!("node interpreter request failed: {other}"),
+        ),
+    }
+}
+
+/// Bridge the node's Interpreter v2 `interpreter-list` to local clients. Each
+/// provider entry is enriched with the `describe` fields (schemas, examples,
+/// runtime, approved_at) when available.
+pub(crate) fn interpreter_list(dir: &Path) -> RpcResult<Json> {
+    let (runtime, client) = interpreter_client(dir)?;
+    let list = runtime
+        .block_on(client.interpreter_list())
+        .map_err(|error| map_interpreter_error(error, dir))?;
+    let mut providers = Vec::with_capacity(list.providers.len());
+    for summary in list.providers {
+        let value =
+            match runtime.block_on(client.interpreter_describe_provider(summary.provider_id)) {
+                Ok(description) => serde_json::to_value(description),
+                Err(_) => serde_json::to_value(&summary),
+            }
+            .map_err(|error| RpcError::internal(format!("cannot encode provider: {error}")))?;
+        providers.push(value);
+    }
+    Ok(json!({
+        "watch_epoch": list.watch_epoch,
+        "sequence": list.sequence,
+        "providers": providers,
+    }))
+}
+
+pub(crate) fn interpreter_describe(dir: &Path, params: &Json) -> RpcResult<Json> {
+    use harmion_client::protocol::interpreter::{
+        DescribeRequest, ProviderId, validate_describe_request,
+    };
+    let request = if let Some(name) = params.as_str() {
+        match harmion_client::protocol::unhex::<32>(name) {
+            Ok(bytes) => DescribeRequest {
+                provider_id: Some(ProviderId(bytes)),
+                name: None,
+            },
+            Err(_) => DescribeRequest {
+                provider_id: None,
+                name: Some(name.to_owned()),
+            },
+        }
+    } else {
+        serde_json::from_value(params.clone()).map_err(|error| {
+            interpreter_invalid_request(format!("invalid interpreter-describe request: {error}"))
+        })?
+    };
+    validate_describe_request(&request).map_err(|error| {
+        interpreter_invalid_request(format!("invalid interpreter-describe request: {error}"))
+    })?;
+    let (runtime, client) = interpreter_client(dir)?;
+    let description = runtime
+        .block_on(client.interpreter_describe(&request))
+        .map_err(|error| map_interpreter_error(error, dir))?;
+    serde_json::to_value(description)
+        .map_err(|error| RpcError::internal(format!("cannot encode provider description: {error}")))
+}
+
+pub(crate) fn interpreter_watch(dir: &Path, params: &Json) -> RpcResult<Json> {
+    use harmion_client::protocol::interpreter::{WatchRequest, validate_watch_request};
+    let request: WatchRequest = serde_json::from_value(params.clone()).map_err(|error| {
+        interpreter_invalid_request(format!("invalid interpreter-watch request: {error}"))
+    })?;
+    validate_watch_request(&request).map_err(|error| {
+        interpreter_invalid_request(format!("invalid interpreter-watch request: {error}"))
+    })?;
+    let (runtime, client) = interpreter_client(dir)?;
+    let response = runtime
+        .block_on(client.interpreter_watch(&request))
+        .map_err(|error| map_interpreter_error(error, dir))?;
+    serde_json::to_value(response)
+        .map_err(|error| RpcError::internal(format!("cannot encode watch response: {error}")))
+}
+
+pub(crate) fn interpreter_call(dir: &Path, params: &Json) -> RpcResult<Json> {
+    use harmion_client::protocol::interpreter::{CallRequest, validate_call_request};
+    let request: CallRequest = serde_json::from_value(params.clone()).map_err(|error| {
+        interpreter_invalid_request(format!("invalid interpreter-call request: {error}"))
+    })?;
+    validate_call_request(&request).map_err(|error| {
+        interpreter_invalid_request(format!("invalid interpreter-call request: {error}"))
+    })?;
+    let (runtime, client) = interpreter_client(dir)?;
+    let response = runtime
+        .block_on(client.interpreter_call(&request))
+        .map_err(|error| map_interpreter_error(error, dir))?;
+    serde_json::to_value(response)
+        .map_err(|error| RpcError::internal(format!("cannot encode call response: {error}")))
+}
+
+pub(crate) fn interpreter_cancel(dir: &Path, params: &Json) -> RpcResult<Json> {
+    use harmion_client::protocol::interpreter::{InvocationId, decode_cancel_request};
+    let bytes = serde_json::to_vec(params).map_err(|error| {
+        interpreter_invalid_request(format!("invalid interpreter-cancel request: {error}"))
+    })?;
+    let request = decode_cancel_request(&bytes).map_err(|error| {
+        interpreter_invalid_request(format!("invalid interpreter-cancel request: {error}"))
+    })?;
+    let invocation = harmion_client::protocol::unhex::<32>(&request.invocation_id)
+        .map_err(|_| interpreter_invalid_request("invocation_id must be 32-byte lowercase hex"))?;
+    let (runtime, client) = interpreter_client(dir)?;
+    let response = runtime
+        .block_on(client.interpreter_cancel(InvocationId(invocation)))
+        .map_err(|error| map_interpreter_error(error, dir))?;
+    serde_json::to_value(response)
+        .map_err(|error| RpcError::internal(format!("cannot encode cancel response: {error}")))
 }
 
 pub(crate) fn batch_saved_operations(

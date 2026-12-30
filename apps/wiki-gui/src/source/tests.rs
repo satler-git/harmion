@@ -353,6 +353,7 @@ fn test_local_source(socket: &str) -> LocalSource {
         attachment_cache: RefCell::new(BTreeMap::new()),
         attachment_clock: Cell::new(0),
         attachment_failures: RefCell::new(BTreeMap::new()),
+        interpreter: Arc::new(RpcInterpreterTransport::new(socket.to_owned())),
         socket: socket.to_owned(),
         status: Cell::new(Source::Server),
     }
@@ -674,47 +675,613 @@ fn attachment_failures_respect_the_servers_transient_flag() {
     }
 }
 
+fn mock_interpreter_server(
+    name: &str,
+    connections: usize,
+    handler: impl Fn(usize, &Value) -> Value + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let path = std::env::temp_dir().join(format!(
+        "wiki-gui-interpreter-{}-{name}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).expect("bind mock socket");
+    let socket = path.to_string_lossy().into_owned();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let handle = std::thread::spawn(move || {
+        for index in 0..connections {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone stream"))
+                .read_line(&mut line)
+                .expect("read request");
+            let request: Value = serde_json::from_str(&line).expect("request json");
+            recorded.lock().unwrap().push(request.clone());
+            let response = handler(index, &request);
+            let mut bytes = serde_json::to_vec(&response).expect("response serializes");
+            bytes.push(b'\n');
+            stream.write_all(&bytes).expect("write response");
+        }
+    });
+    (socket, requests, handle)
+}
+
+fn provider_description(name: &str, digest: &str) -> Value {
+    json!({
+        "provider_id": "ab".repeat(32),
+        "owner_app_id": "00".repeat(32),
+        "owner_app_name": "wiki-server",
+        "name": name,
+        "contract_version": 2,
+        "title": "Wiki Backlinks",
+        "description": "Return backlinks",
+        "reads": ["wiki"],
+        "manifest_digest": digest,
+        "status": "approved",
+        "connected": true,
+        "max_concurrency": 8,
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+        "examples": [],
+        "runtime": {"kind": "external_process"},
+        "approved_at": "2026-12-30T00:00:00Z"
+    })
+}
+
+fn ok_call_response(invocation_id: &str, digest: &str, displays: Value) -> Value {
+    json!({
+        "invocation_id": invocation_id,
+        "provider_id": "ab".repeat(32),
+        "manifest_digest": digest,
+        "status": "ok",
+        "data": {"pages": []},
+        "displays": displays,
+        "partial": true,
+        "watermark": "w1"
+    })
+}
+
+fn rpc_error(code: i64, contract_code: &str, transient: bool) -> Value {
+    json!({
+        "id": 1,
+        "error": {
+            "code": code,
+            "message": format!("{contract_code} message"),
+            "data": {
+                "code": contract_code,
+                "status": code,
+                "retryable": transient,
+                "transient": transient
+            }
+        }
+    })
+}
+
 #[test]
-fn provider_calls_distinguish_permanent_and_transient_rpc_errors() {
-    let (socket, handle) = mock_error_server_with_data(
-        "provider-permanent",
-        502,
-        "provider protocol failure",
-        Some(json!({"transient": false})),
+fn interpreter_call_pins_provider_and_sends_displays() {
+    use base64::Engine as _;
+
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGP4z8AARww4OQD1MQv1NXv7ggAAAABJRU5ErkJggg==";
+    let digest = "cd".repeat(32);
+    let invocation_id = "ef".repeat(32);
+    let digest_for_handler = digest.clone();
+    let invocation_for_handler = invocation_id.clone();
+    let response_displays = json!([
+        {"media_type": "text/plain", "text": "plain"},
+        {"media_type": "text/markdown", "text": "- [[Page A]]"},
+        {
+            "media_type": "image/png",
+            "encoding": "base64",
+            "data": png,
+            "alt": "graph"
+        }
+    ]);
+    let (socket, requests, handle) = mock_interpreter_server(
+        "call-pins",
+        2,
+        move |index, request| match index {
+            0 => {
+                assert_eq!(request["method"], "interpreter-describe");
+                assert_eq!(request["params"]["name"], "wiki/backlinks");
+                json!({"id": 1, "result": provider_description("wiki/backlinks", &digest_for_handler)})
+            }
+            _ => {
+                assert_eq!(request["method"], "interpreter-call");
+                assert_eq!(request["params"]["provider"], "wiki/backlinks");
+                assert_eq!(request["params"]["provider_id"], "ab".repeat(32));
+                assert_eq!(request["params"]["manifest_digest"], digest_for_handler);
+                assert_eq!(request["params"]["invocation_id"], invocation_for_handler);
+                assert_eq!(request["params"]["input"], json!({"id": "p1"}));
+                assert_eq!(request["params"]["no_cache"], true);
+                json!({
+                    "id": 1,
+                    "result": ok_call_response(
+                        &invocation_for_handler,
+                        &digest_for_handler,
+                        response_displays.clone()
+                    )
+                })
+            }
+        },
     );
     let source = test_local_source(&socket);
+    let result = source
+        .interpreter_call(&InterpreterCallRequest {
+            invocation_id: invocation_id.clone(),
+            provider: "wiki/backlinks".to_owned(),
+            input: json!({"id": "p1"}),
+            no_cache: true,
+        })
+        .expect("call succeeds");
+    assert_eq!(result.invocation_id, invocation_id);
+    assert_eq!(result.provider_id, "ab".repeat(32));
+    assert_eq!(result.manifest_digest, digest);
+    assert!(result.partial);
+    assert_eq!(result.watermark.as_deref(), Some("w1"));
+    assert_eq!(result.data, json!({"pages": []}));
+    assert_eq!(result.displays.len(), 3, "{:?}", result.displays);
+    assert!(matches!(
+        &result.displays[0],
+        InterpreterDisplay::Text { media_type, text }
+            if media_type == "text/plain" && text == "plain"
+    ));
+    assert!(matches!(
+        &result.displays[1],
+        InterpreterDisplay::Text { media_type, text }
+            if media_type == "text/markdown" && text == "- [[Page A]]"
+    ));
+    match &result.displays[2] {
+        InterpreterDisplay::Image {
+            media_type,
+            bytes,
+            alt,
+        } => {
+            assert_eq!(media_type, "image/png");
+            assert_eq!(
+                bytes.as_ref(),
+                base64::engine::general_purpose::STANDARD
+                    .decode(png)
+                    .unwrap()
+                    .as_slice()
+            );
+            assert_eq!(alt.as_deref(), Some("graph"));
+        }
+        other => panic!("expected decoded image, got {other:?}"),
+    }
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    handle.join().expect("mock server");
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn interpreter_call_with_empty_displays_keeps_data_for_the_fallback() {
+    let digest = "cd".repeat(32);
+    let (socket, _requests, handle) = mock_interpreter_server(
+        "call-empty-displays",
+        2,
+        move |index, _request| match index {
+            0 => json!({"id": 1, "result": provider_description("wiki/backlinks", &digest)}),
+            _ => json!({
+                "id": 1,
+                "result": {
+                    "invocation_id": "ef".repeat(32),
+                    "provider_id": "ab".repeat(32),
+                    "manifest_digest": digest,
+                    "status": "ok",
+                    "data": {"pages": [{"id": "p2"}]},
+                    "displays": []
+                }
+            }),
+        },
+    );
+    let source = test_local_source(&socket);
+    let result = source
+        .interpreter_call(&InterpreterCallRequest {
+            invocation_id: "ef".repeat(32),
+            provider: "wiki/backlinks".to_owned(),
+            input: json!({"id": "p1"}),
+            no_cache: false,
+        })
+        .expect("call succeeds");
+    assert!(result.displays.is_empty());
+    assert_eq!(result.data, json!({"pages": [{"id": "p2"}]}));
+    assert!(!result.partial);
+    assert!(result.watermark.is_none());
+    handle.join().expect("mock server");
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn interpreter_mismatch_refreshes_describe_and_uses_the_new_digest() {
+    let old_digest = "11".repeat(32);
+    let new_digest = "22".repeat(32);
+    let old_digest_for_handler = old_digest.clone();
+    let new_digest_for_handler = new_digest.clone();
+    let (socket, requests, handle) = mock_interpreter_server(
+        "mismatch",
+        4,
+        move |index, request| match index {
+            0 => {
+                assert_eq!(request["method"], "interpreter-describe");
+                json!({"id": 1, "result": provider_description("wiki/backlinks", &old_digest_for_handler)})
+            }
+            1 => {
+                assert_eq!(request["method"], "interpreter-call");
+                assert_eq!(request["params"]["manifest_digest"], old_digest_for_handler);
+                rpc_error(409, "interpreter_mismatch", false)
+            }
+            2 => {
+                assert_eq!(request["method"], "interpreter-describe");
+                json!({"id": 1, "result": provider_description("wiki/backlinks", &new_digest_for_handler)})
+            }
+            _ => {
+                assert_eq!(request["method"], "interpreter-call");
+                assert_eq!(request["params"]["manifest_digest"], new_digest_for_handler);
+                json!({
+                    "id": 1,
+                    "result": ok_call_response(
+                        &"ef".repeat(32),
+                        &new_digest_for_handler,
+                        json!([{"media_type": "text/plain", "text": "fresh"}])
+                    )
+                })
+            }
+        },
+    );
+    let source = test_local_source(&socket);
+    let request = InterpreterCallRequest {
+        invocation_id: "ef".repeat(32),
+        provider: "wiki/backlinks".to_owned(),
+        input: json!({"id": "p1"}),
+        no_cache: false,
+    };
     let error = source
-        .provider_call("demo", "p1", "")
-        .expect_err("permanent provider error");
+        .interpreter_call(&request)
+        .expect_err("the first call is a mismatch");
     assert!(
         matches!(
             error,
-            ProviderCallError::Failed {
-                code: Some(502),
+            InterpreterCallError::Mismatch {
+                code: Some(409),
                 ..
             }
         ),
         "{error:?}"
     );
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        3,
+        "describe is fetched again after the mismatch"
+    );
+    let result = source
+        .interpreter_call(&request)
+        .expect("the next call uses the refreshed digest");
+    assert_eq!(result.manifest_digest, new_digest);
+    assert_eq!(requests.lock().unwrap().len(), 4);
     handle.join().expect("mock server");
     let _ = std::fs::remove_file(socket);
+}
 
-    let (socket, handle) = mock_error_server_with_data(
-        "provider-transient",
-        503,
-        "provider unavailable",
-        Some(json!({"transient": true})),
-    );
+#[test]
+fn interpreter_cancelled_is_natural_and_cancel_uses_another_connection() {
+    let digest = "cd".repeat(32);
+    let invocation_id = "ef".repeat(32);
+    let invocation_for_handler = invocation_id.clone();
+    let (socket, requests, handle) =
+        mock_interpreter_server("cancelled", 3, move |index, request| match index {
+            0 => json!({"id": 1, "result": provider_description("wiki/backlinks", &digest)}),
+            1 => {
+                assert_eq!(request["method"], "interpreter-call");
+                rpc_error(409, "interpreter_cancelled", false)
+            }
+            _ => {
+                assert_eq!(request["method"], "interpreter-cancel");
+                assert_eq!(request["params"]["invocation_id"], invocation_for_handler);
+                json!({"id": 1, "result": {"cancelled": true}})
+            }
+        });
     let source = test_local_source(&socket);
     let error = source
-        .provider_call("demo", "p1", "")
-        .expect_err("transient provider error");
-    assert!(
-        matches!(error, ProviderCallError::Unavailable(_)),
-        "{error:?}"
-    );
+        .interpreter_call(&InterpreterCallRequest {
+            invocation_id: invocation_id.clone(),
+            provider: "wiki/backlinks".to_owned(),
+            input: json!({"id": "p1"}),
+            no_cache: false,
+        })
+        .expect_err("cancelled call");
+    assert_eq!(error, InterpreterCallError::Cancelled);
+    source
+        .interpreter_cancel(&invocation_id)
+        .expect("cancel succeeds");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2]["method"], "interpreter-cancel");
     handle.join().expect("mock server");
     let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn interpreter_call_falls_back_to_local_provider_call_when_unsupported() {
+    let (socket, requests, handle) =
+        mock_interpreter_server("fallback", 2, move |index, request| match index {
+            0 => {
+                assert_eq!(request["method"], "interpreter-describe");
+                json!({
+                    "id": 1,
+                    "error": {
+                        "code": 501,
+                        "message": "Interpreter RPC requires a node-backed wiki-server"
+                    }
+                })
+            }
+            _ => {
+                assert_eq!(request["method"], "provider_call");
+                assert_eq!(request["params"]["name"], "wiki/transclude");
+                assert_eq!(request["params"]["id"], "p1");
+                assert_eq!(request["params"]["depth"], 3);
+                json!({
+                    "id": 1,
+                    "result": {
+                        "status": "ok",
+                        "display": "expanded",
+                        "media_type": "text/markdown",
+                        "displays": [
+                            {"media_type": "text/markdown", "text": "expanded"}
+                        ],
+                        "data": {"body": "expanded"},
+                        "partial": false
+                    }
+                })
+            }
+        });
+    let source = test_local_source(&socket);
+    let result = source
+        .interpreter_call(&InterpreterCallRequest {
+            invocation_id: "ef".repeat(32),
+            provider: "wiki/transclude".to_owned(),
+            input: json!({"id": "p1", "depth": 3}),
+            no_cache: false,
+        })
+        .expect("legacy fallback succeeds");
+    assert_eq!(result.displays.len(), 1);
+    assert!(matches!(
+        &result.displays[0],
+        InterpreterDisplay::Text { media_type, text }
+            if media_type == "text/markdown" && text == "expanded"
+    ));
+    assert_eq!(result.data, json!({"body": "expanded"}));
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    handle.join().expect("mock server");
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn interpreter_list_and_watch_round_trip() {
+    let epoch = "aa".repeat(32);
+    let epoch_for_handler = epoch.clone();
+    let (socket, requests, handle) =
+        mock_interpreter_server("list-watch", 2, move |index, request| match index {
+            0 => {
+                assert_eq!(request["method"], "interpreter-list");
+                json!({
+                    "id": 1,
+                    "result": {
+                        "watch_epoch": epoch_for_handler,
+                        "sequence": "4",
+                        "providers": [provider_description("wiki/backlinks", &"cd".repeat(32))]
+                    }
+                })
+            }
+            _ => {
+                assert_eq!(request["method"], "interpreter-watch");
+                assert_eq!(request["params"]["watch_epoch"], epoch_for_handler);
+                assert_eq!(request["params"]["since_sequence"], "4");
+                assert_eq!(request["params"]["wait_ms"], 20000);
+                json!({
+                    "id": 1,
+                    "result": {
+                        "reset_required": false,
+                        "watch_epoch": epoch_for_handler,
+                        "sequence": "5",
+                        "changed": true
+                    }
+                })
+            }
+        });
+    let source = test_local_source(&socket);
+    let list = source.interpreter_list().expect("list succeeds");
+    assert_eq!(list.watch_epoch, epoch);
+    assert_eq!(list.sequence, "4");
+    assert_eq!(list.providers.len(), 1);
+    assert_eq!(list.providers[0].name, "wiki/backlinks");
+    assert_eq!(list.providers[0].manifest_digest, "cd".repeat(32));
+    assert!(list.providers[0].connected);
+    assert_eq!(
+        list.providers[0].input_schema,
+        Some(json!({"type": "object"}))
+    );
+    let watch = source
+        .interpreter_watch(&InterpreterWatchRequest {
+            watch_epoch: epoch.clone(),
+            since_sequence: "4".to_owned(),
+            wait_ms: Some(20_000),
+        })
+        .expect("watch succeeds");
+    assert!(!watch.reset_required);
+    assert!(watch.changed);
+    assert_eq!(watch.sequence, "5");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    handle.join().expect("mock server");
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
+fn malformed_displays_fall_back_without_panicking() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGP4z8AARww4OQD1MQv1NXv7ggAAAABJRU5ErkJggg==";
+    let displays = parse_interpreter_displays(Some(&json!([
+        {"media_type": "text/plain", "text": "plain"},
+        {"media_type": "text/markdown", "text": "# md"},
+        {"media_type": "image/png", "encoding": "base64", "data": png, "alt": "ok"},
+        {"media_type": "image/png", "encoding": "base64", "data": "!!!not base64!!!"},
+        {"media_type": "text/html", "text": "<script>alert(1)</script>"},
+        {"media_type": "text/plain"},
+        {"media_type": "image/webp", "encoding": "raw", "data": "abc"},
+        {"media_type": "image/jpeg", "encoding": "base64", "data": ""}
+    ])));
+    assert_eq!(displays.len(), 8);
+    assert!(matches!(displays[0], InterpreterDisplay::Text { .. }));
+    assert!(matches!(displays[1], InterpreterDisplay::Text { .. }));
+    assert!(matches!(displays[2], InterpreterDisplay::Image { .. }));
+    assert!(matches!(displays[3], InterpreterDisplay::Fallback { .. }));
+    assert!(matches!(
+        &displays[4],
+        InterpreterDisplay::Fallback { media_type, text }
+            if media_type == "text/html" && text == "<script>alert(1)</script>"
+    ));
+    assert!(matches!(displays[5], InterpreterDisplay::Fallback { .. }));
+    assert!(matches!(displays[6], InterpreterDisplay::Fallback { .. }));
+    assert!(matches!(displays[7], InterpreterDisplay::Fallback { .. }));
+}
+
+#[test]
+fn displays_are_capped_at_max_displays_with_an_explicit_fallback() {
+    let items: Vec<Value> = (0..(MAX_DISPLAYS + 4))
+        .map(|index| json!({"media_type": "text/plain", "text": format!("row {index}")}))
+        .collect();
+    let displays = parse_interpreter_displays(Some(&Value::Array(items)));
+    assert_eq!(MAX_DISPLAYS, 16);
+    assert_eq!(displays.len(), MAX_DISPLAYS + 1);
+    assert!(
+        displays[..MAX_DISPLAYS]
+            .iter()
+            .all(|display| matches!(display, InterpreterDisplay::Text { .. }))
+    );
+    assert!(matches!(
+        &displays[MAX_DISPLAYS],
+        InterpreterDisplay::Fallback { media_type, text }
+            if media_type.is_empty() && text.contains("16")
+    ));
+}
+
+#[test]
+fn oversized_display_prose_falls_back_instead_of_truncating() {
+    let too_long = "a".repeat(MAX_INTERPRETER_DISPLAY_TEXT_BYTES + 1);
+    let too_many_lines = vec!["line"; MAX_INTERPRETER_DISPLAY_TEXT_LINES + 1].join("\n");
+    let displays = parse_interpreter_displays(Some(&json!([
+        {"media_type": "text/plain", "text": too_long},
+        {"media_type": "text/markdown", "text": too_many_lines},
+        {"media_type": "text/plain", "text": "fine"}
+    ])));
+    assert!(matches!(
+        &displays[0],
+        InterpreterDisplay::Fallback { text, .. } if text == "本文が大きすぎます"
+    ));
+    assert!(matches!(
+        &displays[1],
+        InterpreterDisplay::Fallback { text, .. } if text == "本文の行数が多すぎます"
+    ));
+    assert!(matches!(&displays[2], InterpreterDisplay::Text { text, .. } if text == "fine"));
+}
+
+#[test]
+fn total_display_prose_budget_is_enforced() {
+    let chunk = "b".repeat(MAX_INTERPRETER_DISPLAY_TEXT_BYTES);
+    let items: Vec<Value> = (0..5)
+        .map(|_| json!({"media_type": "text/plain", "text": chunk}))
+        .collect();
+    let displays = parse_interpreter_displays(Some(&Value::Array(items)));
+    assert_eq!(displays.len(), 5);
+    assert!(
+        displays[..4]
+            .iter()
+            .all(|display| matches!(display, InterpreterDisplay::Text { .. }))
+    );
+    assert!(matches!(
+        &displays[4],
+        InterpreterDisplay::Fallback { text, .. } if text == "表示の合計が大きすぎます"
+    ));
+}
+
+#[test]
+fn oversized_base64_image_is_rejected_before_decode() {
+    // Invalid base64, but far past the pre-decode size cap: the fallback
+    // proves the decoder was not asked to interpret the huge string.
+    let huge = "!".repeat(MAX_INTERPRETER_BASE64_CHARS + 1);
+    let displays = parse_interpreter_displays(Some(&json!([
+        {"media_type": "image/png", "encoding": "base64", "data": huge}
+    ])));
+    assert!(matches!(
+        &displays[0],
+        InterpreterDisplay::Fallback { text, .. } if text == "画像が大きすぎます"
+    ));
+}
+
+#[test]
+fn total_decoded_image_budget_rejects_further_images() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGP4z8AARww4OQD1MQv1NXv7ggAAAABJRU5ErkJggg==";
+    use base64::Engine as _;
+    let decoded_len = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .expect("fixture png")
+        .len();
+    let value = json!([
+        {"media_type": "image/png", "encoding": "base64", "data": png},
+        {"media_type": "image/png", "encoding": "base64", "data": png}
+    ]);
+    let displays = parse_interpreter_displays_with_limits(Some(&value), 1024, decoded_len + 2);
+    assert!(matches!(&displays[0], InterpreterDisplay::Image { .. }));
+    assert!(matches!(
+        &displays[1],
+        InterpreterDisplay::Fallback { text, .. } if text == "画像が大きすぎます"
+    ));
+}
+
+#[test]
+fn contract_error_codes_map_to_distinct_states() {
+    let rpc = |code: i64, contract_code: &str, affects_status: bool| InterpreterRpcError {
+        code: Some(code),
+        contract_code: contract_code.to_owned(),
+        message: "message".to_owned(),
+        affects_status,
+    };
+    assert!(matches!(
+        InterpreterCallError::from_rpc(rpc(503, "interpreter_unavailable", false)),
+        InterpreterCallError::Unavailable {
+            transport: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        InterpreterCallError::from_rpc(rpc(503, "interpreter_buffer_exhausted", false)),
+        InterpreterCallError::Failed { code: Some(503), contract_code, .. }
+            if contract_code == "interpreter_buffer_exhausted"
+    ));
+    assert!(matches!(
+        InterpreterCallError::from_rpc(rpc(502, "interpreter_invalid_response", false)),
+        InterpreterCallError::Failed { code: Some(502), contract_code, .. }
+            if contract_code == "interpreter_invalid_response"
+    ));
+    assert!(matches!(
+        InterpreterCallError::from_rpc(rpc(429, "interpreter_capacity", false)),
+        InterpreterCallError::Failed { code: Some(429), contract_code, .. }
+            if contract_code == "interpreter_capacity"
+    ));
+    assert!(matches!(
+        InterpreterCallError::from_rpc(rpc(504, "interpreter_timeout", false)),
+        InterpreterCallError::Failed { code: Some(504), contract_code, .. }
+            if contract_code == "interpreter_timeout"
+    ));
+    assert!(matches!(
+        InterpreterCallError::from_rpc(rpc(0, "interpreter_error", true)),
+        InterpreterCallError::Unavailable {
+            transport: true,
+            ..
+        }
+    ));
 }
 
 #[test]

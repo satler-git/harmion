@@ -261,6 +261,7 @@ async fn dispatch_inner<S: Store + Send + 'static>(
                 "interpreter-list",
                 "interpreter-describe",
                 "interpreter-approve",
+                "interpreter-revoke",
                 "get",
                 "query",
                 "search",
@@ -468,7 +469,10 @@ async fn dispatch_inner<S: Store + Send + 'static>(
         "connect-list" | "connect-approve" => {
             return crate::connect::handle_admin(store, operation, body).await;
         }
-        "interpreter-list" | "interpreter-describe" | "interpreter-approve" => {
+        "interpreter-list"
+        | "interpreter-describe"
+        | "interpreter-approve"
+        | "interpreter-revoke" => {
             return store.interpreter.manage(store, operation, body).await;
         }
         "change-grants" => {
@@ -483,24 +487,9 @@ async fn dispatch_inner<S: Store + Send + 'static>(
                 .map(str::parse::<i64>)
                 .transpose()
                 .map_err(|_| invalid())?;
-            let internal = store
-                .run(move |s| {
-                    s.transaction(|tx| {
-                        Ok(tx
-                            .app_by_id(app)?
-                            .is_some_and(|app| app.grants.manage_apps || app.grants.manage_nodes))
-                    })
-                })
-                .await?;
-            if internal {
-                // Startup migration revokes legacy admin apps and clears
-                // their grants. Refuse edits while an unmigrated row still
-                // carries the retired management marker so it cannot be
-                // mutated into an ordinary app.
-                return Err(harmion_node::Error::Forbidden.into());
-            }
+            let before = crate::interpreter::Service::snapshot_registrations(store).await?;
             let grants_for_db = grants.clone();
-            store
+            let detached = store
                 .run(move |s| {
                     application::change_grants(
                         s,
@@ -513,7 +502,22 @@ async fn dispatch_inner<S: Store + Send + 'static>(
                     )
                 })
                 .await?;
-            store.notify_app_changed(app, &grants, revoked).await?;
+            let after = crate::interpreter::Service::snapshot_registrations(store).await;
+            if let Ok(after) = &after {
+                store.interpreter.record_registry_diff(&before, after).await;
+            }
+            store.interpreter.record_app_grants_change(app);
+            store
+                .interpreter
+                .apply_detach_targets(store, &detached)
+                .await;
+            store
+                .interpreter
+                .app_changed(store, app, &grants, revoked)
+                .await;
+            if let Err(error) = after {
+                tracing::warn!(%error, "failed to snapshot interpreter registrations");
+            }
             store.changes.send_replace(());
             Ok(json!({"changed": true}))
         }
@@ -670,9 +674,8 @@ async fn dispatch_inner<S: Store + Send + 'static>(
                 let client = store
                     .run(move |s| s.transaction(|tx| tx.oauth_client(app.id)))
                     .await?;
-                // Only legacy rows (or test seeding) can carry the retired
-                // management flags; a started daemon has migrated them away.
-                let internal = app.grants.manage_apps || app.grants.manage_nodes;
+                // Legacy administrator rows are migrated away at startup.
+                let internal = false;
                 output.push(json!({
                     "app_id": hex(&app.id.0),
                     "expires_at": app.expires_at.to_string(),

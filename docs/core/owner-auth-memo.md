@@ -97,5 +97,5 @@ rootまたはadmissionに、次のようなポリシーを署名付きで持つ�
 ## 参照
 
 - [App APIのOAuth契約](app-api.md#6-oauthとローカル構成)
-- [Interpreter v1契約](../../contracts/interpreter-v1.md)
+- [Interpreter v2契約](../../contracts/interpreter-v2.md)
 - [実装全体レビュー](../records/implementation-review.md)

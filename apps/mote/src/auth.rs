@@ -9,8 +9,7 @@ use harmion_client::{
     protocol::{
         ConnectionInfo, FilterSpec, GrantSpec,
         connect::{
-            CONNECTION_VERSION, ConnectionCompleteRequest, ConnectionOffer,
-            ConnectionStatusRequest, validate_offer,
+            ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest, validate_offer,
         },
     },
 };
@@ -283,16 +282,14 @@ pub fn offer(name: &str) -> Result<ConnectionOffer> {
         write: Some(FilterSpec::Kinds {
             kinds: vec!["capture".into(), "capture-copy".into()],
         }),
-        call: false,
-        provide: false,
-        provide_names: Vec::new(),
+        provide_patterns: Vec::new(),
+        call_patterns: Vec::new(),
     };
     let offer = ConnectionOffer {
-        version: CONNECTION_VERSION,
+        version: 3,
         name: name.to_owned(),
         client_id: None,
         grants,
-        provider: None,
         providers: Vec::new(),
         provider_replace: false,
     };
@@ -337,11 +334,12 @@ mod tests {
     }
 
     #[test]
-    fn offer_allows_reading_photos() {
+    fn offer_is_v3_and_allows_reading_photos() {
         let offer = offer("Mote").unwrap();
         let capture = FilterSpec::Kinds {
             kinds: vec!["capture".into(), "capture-copy".into()],
         };
+        assert_eq!(offer.version, 3);
         assert_eq!(
             offer.grants.read,
             Some(FilterSpec::Kinds {
@@ -349,9 +347,11 @@ mod tests {
             })
         );
         assert_eq!(offer.grants.write, Some(capture));
-        assert!(!offer.grants.call);
-        assert!(!offer.grants.provide);
-        assert_eq!(offer.providers.len(), 0);
+        assert!(offer.grants.provide_patterns.is_empty());
+        assert!(offer.grants.call_patterns.is_empty());
+        assert!(offer.providers.is_empty());
+        assert!(!offer.provider_replace);
+        validate_offer(&offer).unwrap();
     }
 
     #[test]

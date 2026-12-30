@@ -8,7 +8,7 @@ use anti_webui::prelude::*;
 use harmion_wiki_core::{FenceSpec, LinkTarget};
 
 use crate::editor_proof::{LinkOpener, TitleSet, title_set};
-use crate::source::Conflict;
+use crate::source::{Conflict, InterpreterDisplay};
 
 /// One embed, owned so a widget can be built after the parse that found it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +48,12 @@ pub(crate) struct EmbedContent {
     pub(crate) body: String,
     /// An Interpreter answer that only covers part of the requested result.
     pub(crate) partial: bool,
+    /// Interpreter v2 `displays[]`, rendered in order.
+    pub(crate) displays: Vec<InterpreterDisplay>,
+    /// Pretty-printed `data` JSON, shown when `displays` is empty.
+    pub(crate) data_text: String,
+    /// Interpreter v2 opaque watermark, shown quietly when present.
+    pub(crate) watermark: Option<String>,
     /// Attachment metadata and bytes when `kind == "attachment"`.
     pub(crate) attachment: Option<AttachmentContent>,
 }
@@ -84,9 +90,22 @@ pub(crate) enum EmbedState {
     /// An Interpreter provider could not be reached (not connected, transport
     /// failure). Shown as a quiet one-line placeholder, not a danger state.
     InterpreterUnavailable,
+    /// The provider registration changed since it was described. The source
+    /// refreshed its description; the user re-runs with the new schema/digest.
+    InterpreterMismatch {
+        message: String,
+    },
+    /// A running call was cancelled (409 `interpreter_cancelled` or a local
+    /// cancel). Shown as a quiet cancellation state, not an error.
+    InterpreterCancelled,
+    /// A call is in flight on a worker thread; the block offers cancel.
+    InterpreterRunning {
+        invocation_id: String,
+    },
     /// An Interpreter provider answered with an error code and message.
     InterpreterError {
         code: Option<i64>,
+        contract_code: String,
         message: String,
     },
 }
@@ -150,6 +169,9 @@ pub(crate) trait EmbedResolver {
     /// resolver has no provider); the shell invalidates its cache entry and
     /// lets the prefetch effect call the provider again.
     fn rerun(&self, _embed: &EmbedRef) {}
+
+    /// Cancels a running Interpreter invocation through `interpreter-cancel`.
+    fn cancel(&self, _invocation_id: &str) {}
 
     /// Opens an attachment image in the shell's full-screen viewer.
     fn open_attachment(

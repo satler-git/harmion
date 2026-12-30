@@ -1,6 +1,8 @@
+use crate::display;
 use crate::tui::util::{popup_inner_height, popup_inner_width, wrap_text};
 use harmion_client::protocol::{SaveRequest, domain::ContentId};
 use serde_json::Value as Json;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Screen {
@@ -86,12 +88,17 @@ pub(crate) enum RowAction {
         name: String,
         status: String,
         replace: bool,
+        offer_display: String,
+        expected_manifest_digests: BTreeMap<String, String>,
+        tombstoned: bool,
     },
     Provider {
         provider_id: String,
         name: String,
         status: String,
         replace: bool,
+        manifest_digest: String,
+        tombstoned: bool,
     },
     Member {
         node_id: String,
@@ -121,6 +128,7 @@ pub(crate) enum RowAction {
 pub(crate) struct Row {
     pub(crate) title: String,
     pub(crate) subtitle: String,
+    pub(crate) detail: String,
     pub(crate) action: RowAction,
 }
 
@@ -138,10 +146,18 @@ pub(crate) enum Pending {
         connection_id: String,
         allow: bool,
         replace: bool,
+        expected_manifest_digests: BTreeMap<String, String>,
     },
     ApproveProvider {
         provider_id: String,
+        name: String,
+        expected_manifest_digest: String,
         replace: bool,
+        tombstoned: bool,
+    },
+    RevokeProvider {
+        provider_id: String,
+        name: String,
     },
     RetireNode {
         node_id: String,
@@ -314,6 +330,145 @@ impl UiState {
             Some(RowAction::Content { content }) => Some(content),
             _ => None,
         }
+    }
+
+    fn confirm_provider_approve(
+        &mut self,
+        provider_id: String,
+        name: String,
+        status: &str,
+        replace: bool,
+        manifest_digest: String,
+        tombstoned: bool,
+    ) -> Outcome {
+        if status != "pending" {
+            self.message = format!(
+                "Provider は既に {} です",
+                display::sanitize_untrusted(status)
+            );
+            return Outcome::Handled;
+        }
+        let display_name = display::sanitize_untrusted(&name);
+        let display_provider_id = display::sanitize_untrusted(&provider_id);
+        let display_digest = display::sanitize_untrusted(&manifest_digest);
+        let mut summary = format!(
+            "Provider「{display_name}」({display_provider_id}) を承認しますか?\nexpected_manifest_digest: {display_digest}"
+        );
+        if replace {
+            summary.push_str("\n既存の承認済み Provider を置き換えます");
+        }
+        if tombstoned {
+            summary.push('\n');
+            summary.push_str(display::APPROVE_TOMBSTONE_NOTICE);
+        }
+        self.set_confirm(
+            format!("Provider 承認: {display_name}"),
+            summary,
+            "承認",
+            None,
+            Pending::ApproveProvider {
+                provider_id,
+                name,
+                expected_manifest_digest: manifest_digest,
+                replace,
+                tombstoned,
+            },
+            None,
+        );
+        Outcome::Handled
+    }
+
+    fn confirm_provider_revoke(
+        &mut self,
+        provider_id: String,
+        name: String,
+        status: &str,
+    ) -> Outcome {
+        if !matches!(status, "approved" | "pending") {
+            self.message = format!(
+                "Provider は {} のため revoke できません",
+                display::sanitize_untrusted(status)
+            );
+            return Outcome::Handled;
+        }
+        let summary = display::interpreter_revoke_summary(&provider_id, Some(&name));
+        let display_name = display::sanitize_untrusted(&name);
+        self.set_confirm(
+            format!("Provider revoke: {display_name}"),
+            summary,
+            "Revoke",
+            None,
+            Pending::RevokeProvider { provider_id, name },
+            None,
+        );
+        Outcome::Handled
+    }
+
+    fn confirm_connection_approve(&mut self, action: RowAction) -> Outcome {
+        let RowAction::Connection {
+            connection_id,
+            name,
+            status,
+            replace,
+            offer_display,
+            expected_manifest_digests,
+            tombstoned,
+        } = action
+        else {
+            return Outcome::Handled;
+        };
+        if status != "pending" {
+            self.message = format!("接続は既に {} です", display::sanitize_untrusted(&status));
+            return Outcome::Handled;
+        }
+        let display_name = display::sanitize_untrusted(&name);
+        let display_connection_id = display::sanitize_untrusted(&connection_id);
+        let mut summary =
+            format!("アプリ「{display_name}」({display_connection_id}) の接続要求を承認しますか?");
+        if !offer_display.is_empty() {
+            summary.push('\n');
+            summary.push_str(&offer_display);
+        }
+        if replace {
+            summary.push_str("\n既存の承認済み Provider を置き換えます");
+        }
+        if tombstoned {
+            summary.push('\n');
+            summary.push_str(display::APPROVE_TOMBSTONE_NOTICE);
+        }
+        if !expected_manifest_digests.is_empty() {
+            let pairs = expected_manifest_digests
+                .iter()
+                .map(|(name, digest)| {
+                    format!(
+                        "{}={}",
+                        display::sanitize_untrusted(name),
+                        display::sanitize_untrusted(digest)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            summary.push_str(&format!("\nexpected_manifest_digests: {pairs}"));
+        }
+        self.set_confirm(
+            format!("接続要求: {display_name}"),
+            summary,
+            "承認",
+            Some("拒否"),
+            Pending::ConnectDecide {
+                connection_id: connection_id.clone(),
+                allow: true,
+                replace,
+                expected_manifest_digests,
+            },
+            Some(Pending::ConnectDecide {
+                connection_id,
+                allow: false,
+                replace: false,
+                expected_manifest_digests: BTreeMap::new(),
+            }),
+        );
+        Outcome::Handled
     }
 
     fn select_up(&mut self) {
@@ -568,75 +723,40 @@ impl UiState {
         match self.screen {
             Screen::Approvals => match key {
                 Key::Char('r') => Outcome::Reload,
-                Key::Enter => {
-                    match self.selected_action() {
-                        Some(RowAction::Connection {
-                            connection_id,
-                            name,
-                            status,
-                            replace,
-                        }) => {
-                            if status != "pending" {
-                                self.message = format!("接続は既に {status} です");
-                            } else {
-                                self.set_confirm(
-                                        format!("接続要求: {name}"),
-                                        format!(
-                                            "アプリ「{name}」({connection_id}) の接続要求を承認しますか?{}",
-                                            if replace {
-                                                "\n既存の承認済み Provider を置き換えます"
-                                            } else {
-                                                ""
-                                            }
-                                        ),
-                                        "承認",
-                                        Some("拒否"),
-                                        Pending::ConnectDecide {
-                                            connection_id: connection_id.clone(),
-                                            allow: true,
-                                            replace,
-                                        },
-                                        Some(Pending::ConnectDecide {
-                                            connection_id,
-                                            allow: false,
-                                            replace: false,
-                                        }),
-                                    );
-                            }
-                        }
-                        Some(RowAction::Provider {
-                            provider_id,
-                            name,
-                            status,
-                            replace,
-                        }) => {
-                            if status != "pending" {
-                                self.message = format!("Provider は既に {status} です");
-                            } else {
-                                self.set_confirm(
-                                    format!("Provider 承認: {name}"),
-                                    format!(
-                                        "Provider「{name}」({provider_id}) を承認しますか?{}",
-                                        if replace {
-                                            "\n既存の承認済み Provider を置き換えます"
-                                        } else {
-                                            ""
-                                        }
-                                    ),
-                                    "承認",
-                                    None,
-                                    Pending::ApproveProvider {
-                                        provider_id,
-                                        replace,
-                                    },
-                                    None,
-                                );
-                            }
-                        }
-                        _ => {}
+                Key::Char('i') => Outcome::Unhandled,
+                Key::Char('v') => match self.selected_action() {
+                    Some(RowAction::Provider {
+                        provider_id,
+                        name,
+                        status,
+                        ..
+                    }) => self.confirm_provider_revoke(provider_id, name, &status),
+                    _ => {
+                        self.message = "revoke する Provider を選択してください".into();
+                        Outcome::Handled
                     }
-                    Outcome::Handled
-                }
+                },
+                Key::Enter => match self.selected_action() {
+                    Some(action @ RowAction::Connection { .. }) => {
+                        self.confirm_connection_approve(action)
+                    }
+                    Some(RowAction::Provider {
+                        provider_id,
+                        name,
+                        status,
+                        replace,
+                        manifest_digest,
+                        tombstoned,
+                    }) => self.confirm_provider_approve(
+                        provider_id,
+                        name,
+                        &status,
+                        replace,
+                        manifest_digest,
+                        tombstoned,
+                    ),
+                    _ => Outcome::Handled,
+                },
                 _ => Outcome::Handled,
             },
             Screen::Nodes => match key {
@@ -648,7 +768,10 @@ impl UiState {
                             } else {
                                 self.set_confirm(
                                     "ノード退役",
-                                    format!("ノード {node_id} を退役させます。"),
+                                    format!(
+                                        "ノード {} を退役させます。",
+                                        display::sanitize_untrusted(&node_id)
+                                    ),
                                     "退役",
                                     None,
                                     Pending::RetireNode { node_id },
@@ -670,7 +793,10 @@ impl UiState {
                         self.set_confirm(
                             "保留退役の確定/却下",
                             format!(
-                                "証明書 {certificate_id} の対象 {target} (発行者 {issuer}) を確定しますか? n で却下します。"
+                                "証明書 {} の対象 {} (発行者 {}) を確定しますか? n で却下します。",
+                                display::sanitize_untrusted(&certificate_id),
+                                display::sanitize_untrusted(&target),
+                                display::sanitize_untrusted(&issuer),
                             ),
                             "確定",
                             Some("却下"),
@@ -690,6 +816,19 @@ impl UiState {
             },
             Screen::Apps => match key {
                 Key::Char('r') => Outcome::Reload,
+                Key::Char('i') => Outcome::Unhandled,
+                Key::Char('v') => match self.selected_action() {
+                    Some(RowAction::Provider {
+                        provider_id,
+                        name,
+                        status,
+                        ..
+                    }) => self.confirm_provider_revoke(provider_id, name, &status),
+                    _ => {
+                        self.message = "revoke する Provider を選択してください".into();
+                        Outcome::Handled
+                    }
+                },
                 Key::Enter => match self.selected_action() {
                     Some(RowAction::App { .. }) => Outcome::Unhandled,
                     Some(RowAction::Provider {
@@ -697,31 +836,16 @@ impl UiState {
                         name,
                         status,
                         replace,
-                    }) => {
-                        if status == "pending" {
-                            self.set_confirm(
-                                format!("Provider 承認: {name}"),
-                                format!(
-                                    "Provider「{name}」({provider_id}) を承認しますか?{}",
-                                    if replace {
-                                        "\n既存の承認済み Provider を置き換えます"
-                                    } else {
-                                        ""
-                                    }
-                                ),
-                                "承認",
-                                None,
-                                Pending::ApproveProvider {
-                                    provider_id,
-                                    replace,
-                                },
-                                None,
-                            );
-                        } else {
-                            self.message = format!("Provider は既に {status} です");
-                        }
-                        Outcome::Handled
-                    }
+                        manifest_digest,
+                        tombstoned,
+                    }) => self.confirm_provider_approve(
+                        provider_id,
+                        name,
+                        &status,
+                        replace,
+                        manifest_digest,
+                        tombstoned,
+                    ),
                     _ => Outcome::Handled,
                 },
                 _ => Outcome::Handled,
@@ -769,7 +893,11 @@ impl UiState {
                     {
                         self.set_confirm(
                             "所有者鍵失効",
-                            format!("所有者鍵「{label}」({credential_id}) を失効させます。"),
+                            format!(
+                                "所有者鍵「{}」({}) を失効させます。",
+                                display::sanitize_untrusted(&label),
+                                display::sanitize_untrusted(&credential_id),
+                            ),
                             "失効",
                             None,
                             Pending::RevokeOwner { credential_id },
@@ -848,10 +976,12 @@ impl UiState {
 pub(crate) fn help_text(screen: Screen) -> String {
     let specific = match screen {
         Screen::Approvals => {
-            "Enter  接続要求を承認/拒否、Provider を承認\nj / k   選択\nr       再読込"
+            "Enter  接続要求を承認/拒否、Provider を承認\nv      Provider を revoke (tombstone)\ni      Provider 詳細 (describe)\nj / k   選択\nr       再読込"
         }
         Screen::Nodes => "Enter  保留退役を確定/却下\nr      選択メンバーを退役\nj / k  選択",
-        Screen::Apps => "Enter  グラントを編集、Provider を承認\nj / k  選択",
+        Screen::Apps => {
+            "Enter  グラントを編集、Provider を承認\nv      Provider を revoke (tombstone)\ni      Provider 詳細 (describe)\nj / k  選択"
+        }
         Screen::Owner => {
             "Enter  監査詳細\nk      所有者公開鍵を追加\nd      選択鍵を失効\ne      enforce 切替\nr      回復コード再発行\nc      回復コードで回復"
         }
@@ -873,6 +1003,7 @@ mod tests {
         Row {
             title: "row".into(),
             subtitle: "subtitle".into(),
+            detail: String::new(),
             action,
         }
     }
@@ -1109,6 +1240,8 @@ mod tests {
             name: "wiki/outline".into(),
             status: "superseded".into(),
             replace: false,
+            manifest_digest: "ab".repeat(32),
+            tombstoned: false,
         })];
         assert!(matches!(state.handle_key(Key::Enter), Outcome::Handled));
         assert!(matches!(state.mode, Mode::Normal));
@@ -1122,23 +1255,180 @@ mod tests {
     #[test]
     fn connection_approval_carries_the_explicit_replace_choice() {
         let mut state = UiState::new("local".into(), Screen::Approvals, false);
+        let expected = BTreeMap::from([("wiki/outline".to_owned(), "cd".repeat(32))]);
         state.rows = vec![row(RowAction::Connection {
             connection_id: "c".into(),
             name: "Harmion Wiki".into(),
             status: "pending".into(),
             replace: true,
+            offer_display: "grants:\n  call_patterns: wiki/*（ワイルドカード wiki/* は委譲: test）"
+                .into(),
+            expected_manifest_digests: expected.clone(),
+            tombstoned: false,
         })];
         assert!(matches!(state.handle_key(Key::Enter), Outcome::Handled));
         match &state.mode {
-            Mode::Confirm { summary, .. } => assert!(summary.contains("置き換え")),
+            Mode::Confirm { summary, .. } => {
+                assert!(summary.contains("置き換え"), "{summary}");
+                assert!(summary.contains("call_patterns: wiki/*"), "{summary}");
+                assert!(summary.contains("expected_manifest_digests"), "{summary}");
+            }
             _ => panic!("expected confirmation"),
         }
         match state.handle_key(Key::Char('y')) {
-            Outcome::ConfirmYes(Pending::ConnectDecide { allow, replace, .. }) => {
+            Outcome::ConfirmYes(Pending::ConnectDecide {
+                allow,
+                replace,
+                expected_manifest_digests,
+                ..
+            }) => {
                 assert!(allow);
                 assert!(replace);
+                assert_eq!(expected_manifest_digests, expected);
             }
             _ => panic!("expected connection approval"),
+        }
+    }
+
+    #[test]
+    fn connection_approval_warns_on_tombstoned_provider_and_keeps_pending() {
+        let mut state = UiState::new("local".into(), Screen::Approvals, false);
+        state.rows = vec![row(RowAction::Connection {
+            connection_id: "c".into(),
+            name: "Harmion Wiki".into(),
+            status: "pending".into(),
+            replace: false,
+            offer_display: "connection_id: c".into(),
+            expected_manifest_digests: Default::default(),
+            tombstoned: true,
+        })];
+        assert!(matches!(state.handle_key(Key::Enter), Outcome::Handled));
+        match &state.mode {
+            Mode::Confirm { title, summary, .. } => {
+                assert!(
+                    summary.contains(display::APPROVE_TOMBSTONE_NOTICE),
+                    "{summary}"
+                );
+                assert!(title.contains("Harmion Wiki"), "{title}");
+            }
+            _ => panic!("expected confirmation"),
+        }
+        match state.handle_key(Key::Char('y')) {
+            Outcome::ConfirmYes(Pending::ConnectDecide {
+                connection_id,
+                allow,
+                replace,
+                expected_manifest_digests,
+            }) => {
+                assert_eq!(connection_id, "c");
+                assert!(allow);
+                assert!(!replace);
+                assert!(expected_manifest_digests.is_empty());
+            }
+            _ => panic!("expected connection approval"),
+        }
+    }
+
+    #[test]
+    fn connection_confirmation_sanitizes_untrusted_names() {
+        let mut state = UiState::new("local".into(), Screen::Approvals, false);
+        let expected = BTreeMap::from([("wiki/\u{202e}bad\nname".to_owned(), "cd".repeat(32))]);
+        state.rows = vec![row(RowAction::Connection {
+            connection_id: "c\u{1b}[31m".into(),
+            name: "Harmion\u{1b}[31m\u{202e}\nstatus: forged".into(),
+            status: "pending".into(),
+            replace: false,
+            offer_display: "connection_id: c".into(),
+            expected_manifest_digests: expected,
+            tombstoned: true,
+        })];
+        assert!(matches!(state.handle_key(Key::Enter), Outcome::Handled));
+        match &state.mode {
+            Mode::Confirm { title, summary, .. } => {
+                for text in [title, summary] {
+                    assert!(!text.contains('\u{1b}'), "{text:?}");
+                    assert!(!text.contains('\u{202e}'), "{text:?}");
+                }
+                assert!(
+                    !summary.lines().any(|line| line == "status: forged"),
+                    "{summary}"
+                );
+                assert!(
+                    summary.contains(&display::sanitize_untrusted("wiki/\u{202e}bad\nname")),
+                    "{summary}"
+                );
+            }
+            _ => panic!("expected confirmation"),
+        }
+        assert!(matches!(
+            state.handle_key(Key::Char('y')),
+            Outcome::ConfirmYes(Pending::ConnectDecide { .. })
+        ));
+    }
+
+    #[test]
+    fn provider_approval_fixes_the_observed_digest_and_warns_on_tombstone() {
+        let mut state = UiState::new("local".into(), Screen::Approvals, false);
+        let digest = "ef".repeat(32);
+        state.rows = vec![row(RowAction::Provider {
+            provider_id: "p".into(),
+            name: "wiki/outline".into(),
+            status: "pending".into(),
+            replace: true,
+            manifest_digest: digest.clone(),
+            tombstoned: true,
+        })];
+        assert!(matches!(state.handle_key(Key::Enter), Outcome::Handled));
+        match &state.mode {
+            Mode::Confirm { summary, .. } => {
+                assert!(summary.contains(&digest), "{summary}");
+                assert!(summary.contains("tombstone"), "{summary}");
+                assert!(summary.contains("置き換え"), "{summary}");
+            }
+            _ => panic!("expected confirmation"),
+        }
+        match state.handle_key(Key::Char('y')) {
+            Outcome::ConfirmYes(Pending::ApproveProvider {
+                provider_id,
+                expected_manifest_digest,
+                replace,
+                tombstoned,
+                ..
+            }) => {
+                assert_eq!(provider_id, "p");
+                assert_eq!(expected_manifest_digest, digest);
+                assert!(replace);
+                assert!(tombstoned);
+            }
+            _ => panic!("expected provider approval"),
+        }
+    }
+
+    #[test]
+    fn provider_revoke_confirmation_explains_tombstone() {
+        let mut state = UiState::new("local".into(), Screen::Apps, false);
+        state.rows = vec![row(RowAction::Provider {
+            provider_id: "p".into(),
+            name: "wiki/outline".into(),
+            status: "approved".into(),
+            replace: false,
+            manifest_digest: "ab".repeat(32),
+            tombstoned: false,
+        })];
+        assert!(matches!(state.handle_key(Key::Char('v')), Outcome::Handled));
+        match &state.mode {
+            Mode::Confirm { summary, .. } => {
+                assert!(summary.contains("tombstone"), "{summary}");
+                assert!(summary.contains("pending"), "{summary}");
+            }
+            _ => panic!("expected revoke confirmation"),
+        }
+        match state.handle_key(Key::Char('y')) {
+            Outcome::ConfirmYes(Pending::RevokeProvider { provider_id, name }) => {
+                assert_eq!(provider_id, "p");
+                assert_eq!(name, "wiki/outline");
+            }
+            _ => panic!("expected revoke"),
         }
     }
 }

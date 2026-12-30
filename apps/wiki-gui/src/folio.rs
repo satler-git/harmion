@@ -26,10 +26,16 @@ use crate::folio_cards::{
     encode_card_excerpt, grid_width, link_region,
 };
 use crate::folio_theme::*;
+use crate::interpreter_worker::{
+    EmptyInterpreterWatchRunner, ImmediateInterpreterRunner, InterpreterEvent, InterpreterRunner,
+    InterpreterWatchEvent, InterpreterWatchRunner, InterpreterWorkerRequest,
+    ThreadedInterpreterRunner, ThreadedInterpreterWatch,
+};
 use crate::save_worker::{SaveEvent, SaveRunner};
 use crate::source::{
-    AttachmentFailure, Attribute, ConflictField, attribute as source_attribute, attribute_string,
-    excerpt_of,
+    AttachmentFailure, Attribute, ConflictField, InterpreterCallError, InterpreterCallRequest,
+    InterpreterCallResult, InterpreterDisplay, InterpreterProvider, attribute as source_attribute,
+    attribute_string, excerpt_of,
 };
 use crate::subscribe_worker::{
     EmptySubscriptionRunner, SubscriptionChange, SubscriptionCheckpoint, SubscriptionEvent,
@@ -217,6 +223,15 @@ enum BasisIntent {
 struct PendingBasis {
     check_id: u64,
     intent: BasisIntent,
+}
+
+/// One Interpreter call in flight on the background worker. The result is
+/// applied only if the embed still shows the same fingerprint.
+#[derive(Clone, Debug)]
+struct InterpreterInflight {
+    owner_id: String,
+    key: String,
+    fingerprint: u64,
 }
 
 const PALETTE_SEARCH_DEBOUNCE_MS: u64 = 120;
@@ -1029,6 +1044,24 @@ pub(crate) struct FolioCore {
     /// Per-(owner page, embed key) rerun counters. The prefetch effect tracks
     /// this map; a rerun bumps its key so the interpreter is called again.
     interpreter_reruns: Signal<BTreeMap<String, u64>>,
+    /// Keys whose next Interpreter call must pass `no_cache: true` (explicit
+    /// rerun). Consumed when the call is submitted.
+    interpreter_no_cache: RefCell<BTreeSet<String>>,
+    /// Calls currently running on the Interpreter worker, keyed by
+    /// `invocation_id`, so a result can update its cached embed.
+    interpreter_inflight: RefCell<BTreeMap<String, InterpreterInflight>>,
+    /// Title snapshots for background "expanded copy" calls, keyed by
+    /// `invocation_id`. The worker only runs the RPC; the UI rewrites links and
+    /// writes the clipboard when the result arrives.
+    pending_expanded_copies: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
+    /// Background Interpreter call executor and its UI-side pump.
+    interpreter_runner: Rc<dyn InterpreterRunner>,
+    interpreter_pump_scheduled: Cell<bool>,
+    interpreter_pump_active: Cell<bool>,
+    /// Background provider list watcher (`interpreter-list` + watch).
+    interpreter_watch_runner: Rc<dyn InterpreterWatchRunner>,
+    interpreter_watch_pump_scheduled: Cell<bool>,
+    interpreter_providers: Signal<Vec<InterpreterProvider>>,
     titles: TitleSet,
     /// Frecency per `ContentId` (D-54), kept in memory and written to the cache.
     frecency: Signal<Vec<FrecencyEntry>>,
@@ -1503,7 +1536,15 @@ impl Deref for FolioState {
 
 impl FolioState {
     pub(crate) fn new(source: Rc<dyn WikiSource>, snapshot: bool) -> Self {
-        Self::new_with_now_clock_and_runners(source, snapshot, Rc::new(local_now), None, None)
+        Self::new_with_now_clock_and_runners(
+            source,
+            snapshot,
+            Rc::new(local_now),
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -1517,6 +1558,8 @@ impl FolioState {
             snapshot,
             Rc::new(local_now),
             Some(runner),
+            None,
+            None,
             None,
         )
     }
@@ -1533,6 +1576,8 @@ impl FolioState {
             Rc::new(local_now),
             None,
             Some(subscription),
+            None,
+            None,
         )
     }
 
@@ -1549,13 +1594,32 @@ impl FolioState {
             Rc::new(local_now),
             Some(save),
             Some(subscription),
+            None,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_interpreter_runner(
+        source: Rc<dyn WikiSource>,
+        snapshot: bool,
+        interpreter: Rc<dyn InterpreterRunner>,
+    ) -> Self {
+        Self::new_with_now_clock_and_runners(
+            source,
+            snapshot,
+            Rc::new(local_now),
+            None,
+            None,
+            Some(interpreter),
+            None,
         )
     }
 
     #[cfg(test)]
     fn new_with_clock(source: Rc<dyn WikiSource>, snapshot: bool, clock: TodayClock) -> Self {
         let now_clock: NowClock = Rc::new(move || date_at_noon(clock()));
-        Self::new_with_now_clock_and_runners(source, snapshot, now_clock, None, None)
+        Self::new_with_now_clock_and_runners(source, snapshot, now_clock, None, None, None, None)
     }
 
     fn new_with_now_clock_and_runners(
@@ -1564,6 +1628,8 @@ impl FolioState {
         clock: NowClock,
         runner: Option<Rc<dyn SaveRunner>>,
         subscription_runner: Option<Rc<dyn SubscriptionRunner>>,
+        interpreter_runner: Option<Rc<dyn InterpreterRunner>>,
+        interpreter_watch_runner: Option<Rc<dyn InterpreterWatchRunner>>,
     ) -> Self {
         let summaries = source.summaries();
         let frecency = source.frecency();
@@ -1654,6 +1720,16 @@ impl FolioState {
             } else {
                 (Rc::new(EmptySubscriptionRunner), true)
             };
+        let interpreter_runner: Rc<dyn InterpreterRunner> =
+            interpreter_runner.unwrap_or_else(|| match source.interpreter_transport() {
+                Some(transport) => Rc::new(ThreadedInterpreterRunner::new(transport)),
+                None => Rc::new(ImmediateInterpreterRunner),
+            });
+        let interpreter_watch_runner: Rc<dyn InterpreterWatchRunner> = interpreter_watch_runner
+            .unwrap_or_else(|| match source.interpreter_transport() {
+                Some(transport) => Rc::new(ThreadedInterpreterWatch::new(transport)),
+                None => Rc::new(EmptyInterpreterWatchRunner),
+            });
         let core = Rc::new(FolioCore {
             source,
             snapshot,
@@ -1663,6 +1739,15 @@ impl FolioState {
             embed_revs: signal(BTreeMap::new()),
             prefetch_pass: signal(0),
             interpreter_reruns: signal(BTreeMap::new()),
+            interpreter_no_cache: RefCell::new(BTreeSet::new()),
+            interpreter_inflight: RefCell::new(BTreeMap::new()),
+            pending_expanded_copies: RefCell::new(BTreeMap::new()),
+            interpreter_runner,
+            interpreter_pump_scheduled: Cell::new(false),
+            interpreter_pump_active: Cell::new(false),
+            interpreter_watch_runner,
+            interpreter_watch_pump_scheduled: Cell::new(false),
+            interpreter_providers: signal(Vec::new()),
             titles,
             frecency: signal(frecency),
             today: signal(today),
@@ -1705,6 +1790,7 @@ impl FolioState {
         } else {
             state.ensure_subscription_pump();
         }
+        state.ensure_interpreter_watch_pump();
         state
     }
 
@@ -2188,6 +2274,7 @@ impl FolioState {
             *self.last_editor_focus.borrow_mut() = None;
         }
         self.prune_interpreter_reruns(&released);
+        self.cancel_interpreter_invocations_for(&released);
         self.releasing.set(false);
     }
 
@@ -2364,6 +2451,7 @@ impl FolioState {
     /// the same provider/args in another page is not re-run by accident.
     fn rerun_interpreter(&self, owner_id: &str, embed: &EmbedRef) {
         let key = interpreter_rerun_key(owner_id, embed);
+        self.interpreter_no_cache.borrow_mut().insert(key.clone());
         self.interpreter_reruns.update(|reruns| {
             *reruns.entry(key).or_insert(0) += 1;
         });
@@ -2378,6 +2466,9 @@ impl FolioState {
         self.interpreter_reruns.update(|reruns| {
             reruns.retain(|key, _| !ids.iter().any(|id| key.starts_with(&format!("{id}\0"))));
         });
+        self.interpreter_no_cache
+            .borrow_mut()
+            .retain(|key| !ids.iter().any(|id| key.starts_with(&format!("{id}\0"))));
     }
 
     /// Defers the metadata refresh to the next loop turn so a list refresh does
@@ -3050,6 +3141,176 @@ impl FolioState {
             .values()
             .any(|pending| pending.in_flight)
             || !self.pending_basis.borrow().is_empty()
+    }
+
+    // ------------------------------------------------------------------
+    // Interpreter v2 worker: plain events on the UI thread
+    // ------------------------------------------------------------------
+
+    fn ensure_interpreter_pump(&self) {
+        if self.interpreter_pump_scheduled.get() {
+            return;
+        }
+        self.interpreter_pump_scheduled.set(true);
+        let state = self.clone();
+        set_timeout(Duration::from_millis(20), move || {
+            state.interpreter_pump_scheduled.set(false);
+            state.pump_interpreter_events();
+        });
+    }
+
+    /// Drains Interpreter call results on the UI thread. Tests call this
+    /// directly, like `pump_save_events`.
+    pub(crate) fn pump_interpreter_events(&self) {
+        if self.interpreter_pump_active.replace(true) {
+            return;
+        }
+        while let Some(event) = self.interpreter_runner.try_take() {
+            self.handle_interpreter_event(event);
+        }
+        self.interpreter_pump_active.set(false);
+        if !self.interpreter_inflight.borrow().is_empty() {
+            self.ensure_interpreter_pump();
+        }
+    }
+
+    fn handle_interpreter_event(&self, event: InterpreterEvent) {
+        match event {
+            InterpreterEvent::Finished {
+                owner_id,
+                key,
+                fingerprint,
+                invocation_id,
+                result,
+            } => {
+                if self
+                    .interpreter_inflight
+                    .borrow_mut()
+                    .remove(&invocation_id)
+                    .is_none()
+                {
+                    return;
+                }
+                self.status.set(self.source.status());
+                let state = interpreter_embed_state(result);
+                let Some(buffer) = self.buffer(&owner_id) else {
+                    return;
+                };
+                let mut updated = false;
+                buffer.embeds.update(|cache| {
+                    if let Some(entry) = cache.get_mut(&key)
+                        && entry.rev == Some(fingerprint)
+                    {
+                        entry.state = state;
+                        updated = true;
+                    }
+                });
+                if updated {
+                    buffer.redecorate_all();
+                }
+            }
+            InterpreterEvent::ExpandedCopyFinished {
+                invocation_id,
+                result,
+            } => self.handle_expanded_copy_finished(invocation_id, result),
+        }
+    }
+
+    fn handle_expanded_copy_finished(
+        &self,
+        invocation_id: String,
+        result: Result<InterpreterCallResult, InterpreterCallError>,
+    ) {
+        let titles = self
+            .pending_expanded_copies
+            .borrow_mut()
+            .remove(&invocation_id)
+            .unwrap_or_default();
+        match result {
+            Ok(result) => {
+                let expanded = result
+                    .displays
+                    .iter()
+                    .find_map(|display| match display {
+                        InterpreterDisplay::Text { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| result.data.to_string());
+                let text = rewrite_copy_links(&expanded, &titles);
+                set_clipboard(ClipboardKind::Clipboard, text);
+                if self.palette_open.get_untracked() {
+                    self.close_palette();
+                }
+                self.show_rename_toast("展開してコピーしました".to_owned());
+            }
+            Err(error) => {
+                eprintln!("wiki-gui: transclude copy failed: {error:?}");
+                if self.palette_open.get_untracked() {
+                    self.palette_notice.set(Some("展開できません".to_owned()));
+                }
+                self.show_rename_toast("展開できません".to_owned());
+            }
+        }
+    }
+
+    /// Sends `interpreter-cancel` for a running invocation on a worker thread.
+    fn cancel_interpreter(&self, invocation_id: &str) {
+        self.interpreter_runner.cancel(invocation_id);
+    }
+
+    /// Cancels interpreter calls owned by buffers that are no longer reachable
+    /// (a closed tab or window). Their late results are ignored because the
+    /// invocation is removed from `interpreter_inflight`.
+    fn cancel_interpreter_invocations_for(&self, owners: &[String]) {
+        let invocations: Vec<String> = {
+            let mut inflight = self.interpreter_inflight.borrow_mut();
+            let ids: Vec<String> = inflight
+                .iter()
+                .filter(|(_, entry)| owners.iter().any(|owner| owner == &entry.owner_id))
+                .map(|(invocation_id, _)| invocation_id.clone())
+                .collect();
+            for invocation_id in &ids {
+                inflight.remove(invocation_id);
+            }
+            ids
+        };
+        for invocation_id in invocations {
+            self.interpreter_runner.cancel(&invocation_id);
+        }
+    }
+
+    fn ensure_interpreter_watch_pump(&self) {
+        if !self.interpreter_watch_runner.is_active() || self.interpreter_watch_pump_scheduled.get()
+        {
+            return;
+        }
+        self.interpreter_watch_pump_scheduled.set(true);
+        let state = self.clone();
+        set_timeout(Duration::from_millis(100), move || {
+            state.interpreter_watch_pump_scheduled.set(false);
+            state.pump_interpreter_watch_events();
+        });
+    }
+
+    /// Drains `interpreter-list`/`interpreter-watch` events on the UI thread.
+    /// The long poll itself runs on a dedicated worker thread.
+    pub(crate) fn pump_interpreter_watch_events(&self) {
+        while let Some(event) = self.interpreter_watch_runner.try_take() {
+            match event {
+                InterpreterWatchEvent::Providers(list) => {
+                    self.interpreter_providers.set(list.providers);
+                    self.prefetch_pass
+                        .update(|pass| *pass = pass.wrapping_add(1));
+                }
+                InterpreterWatchEvent::Unsupported => {}
+                InterpreterWatchEvent::Failed(message) => {
+                    eprintln!("wiki-gui: interpreter-watch failed: {message}");
+                }
+            }
+        }
+        if self.interpreter_watch_runner.is_active() {
+            self.ensure_interpreter_watch_pump();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -6855,18 +7116,37 @@ impl FolioState {
                 .set(Some("開いているページがありません".to_owned()));
             return;
         };
-        let expanded = match self
-            .source
-            .provider_call("wiki/transclude", &id, "depth: 3")
-        {
-            Ok(result) => result.display,
+        let titles = self.current_display_titles();
+        let request = InterpreterCallRequest {
+            invocation_id: crate::write::new_request_id(),
+            provider: "wiki/transclude".to_owned(),
+            input: interpreter_input(&id, "depth: 3"),
+            no_cache: false,
+        };
+        if self.interpreter_runner.submit_copy(request.clone()) {
+            self.pending_expanded_copies
+                .borrow_mut()
+                .insert(request.invocation_id.clone(), titles);
+            self.palette_notice.set(Some("展開しています".to_owned()));
+            self.ensure_interpreter_pump();
+            return;
+        }
+        let expanded = match self.source.interpreter_call(&request) {
+            Ok(result) => result
+                .displays
+                .iter()
+                .find_map(|display| match display {
+                    InterpreterDisplay::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| result.data.to_string()),
             Err(error) => {
                 eprintln!("wiki-gui: transclude copy failed: {error:?}");
                 self.palette_notice.set(Some("展開できません".to_owned()));
                 return;
             }
         };
-        let text = rewrite_copy_links(&expanded, &self.current_display_titles());
+        let text = rewrite_copy_links(&expanded, &titles);
         set_clipboard(ClipboardKind::Clipboard, text);
         self.close_palette();
     }
@@ -12355,6 +12635,10 @@ impl EmbedResolver for FolioEmbedResolver {
         self.state.rerun_interpreter(&self.owner_id, embed);
     }
 
+    fn cancel(&self, invocation_id: &str) {
+        self.state.cancel_interpreter(invocation_id);
+    }
+
     fn open_attachment(
         &self,
         name: &str,
@@ -12601,7 +12885,52 @@ fn prefetch_one(
                         continue;
                     }
                     *budget -= 1;
-                    resolve_interpreter(state, owner_id, provider, args)
+                    if state.interpreter_runner.is_async() {
+                        let existing = state
+                            .interpreter_inflight
+                            .borrow()
+                            .iter()
+                            .find(|(_, inflight)| {
+                                inflight.owner_id == owner_id
+                                    && inflight.key == key
+                                    && inflight.fingerprint == fingerprint
+                            })
+                            .map(|(invocation_id, _)| invocation_id.clone());
+                        if let Some(invocation_id) = existing {
+                            EmbedState::InterpreterRunning { invocation_id }
+                        } else {
+                            let rerun_key = interpreter_rerun_key(owner_id, &embed);
+                            let no_cache =
+                                state.interpreter_no_cache.borrow_mut().remove(&rerun_key);
+                            let invocation_id = crate::write::new_request_id();
+                            let request = InterpreterCallRequest {
+                                invocation_id: invocation_id.clone(),
+                                provider: provider.clone(),
+                                input: interpreter_input(owner_id, args),
+                                no_cache,
+                            };
+                            state.interpreter_inflight.borrow_mut().insert(
+                                invocation_id.clone(),
+                                InterpreterInflight {
+                                    owner_id: owner_id.to_owned(),
+                                    key: key.clone(),
+                                    fingerprint,
+                                },
+                            );
+                            state.interpreter_runner.submit(InterpreterWorkerRequest {
+                                owner_id: owner_id.to_owned(),
+                                key: key.clone(),
+                                fingerprint,
+                                request,
+                            });
+                            state.ensure_interpreter_pump();
+                            EmbedState::InterpreterRunning { invocation_id }
+                        }
+                    } else {
+                        let rerun_key = interpreter_rerun_key(owner_id, &embed);
+                        let no_cache = state.interpreter_no_cache.borrow_mut().remove(&rerun_key);
+                        resolve_interpreter(state, owner_id, provider, args, no_cache)
+                    }
                 }
             };
             cache.insert(
@@ -12961,6 +13290,125 @@ fn interpreter_fingerprint(
     hash_of(&material)
 }
 
+fn interpreter_input(owner_id: &str, args: &str) -> Value {
+    let mut input = serde_json::json!({ "id": owner_id });
+    if let Some(depth) = crate::source::interpreter_depth(args) {
+        input["depth"] = serde_json::json!(depth);
+    }
+    input
+}
+
+/// Turns a finished Interpreter v2 call into the embed state. `displays` is
+/// rendered in order; an empty array falls back to the pretty `data` JSON.
+const MAX_INTERPRETER_DATA_TEXT_BYTES: usize = 256 * 1024;
+
+struct BoundedJsonWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedJsonWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("interpreter data exceeds limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Pretty-print the fallback `data` only while it fits the display budget.
+/// Probing with a bounded writer avoids allocating a huge compact copy first.
+fn format_interpreter_data(data: &Value) -> String {
+    let mut probe = BoundedJsonWriter {
+        bytes: Vec::new(),
+        limit: MAX_INTERPRETER_DATA_TEXT_BYTES,
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut probe, data).is_err() {
+        if probe.exceeded {
+            return "データが大きすぎます".to_owned();
+        }
+        return data.to_string();
+    }
+    match serde_json::to_string_pretty(data) {
+        Ok(pretty) if pretty.len() <= MAX_INTERPRETER_DATA_TEXT_BYTES => pretty,
+        Ok(_) => "データが大きすぎます".to_owned(),
+        Err(_) => data.to_string(),
+    }
+}
+
+fn interpreter_embed_state(
+    result: Result<InterpreterCallResult, InterpreterCallError>,
+) -> EmbedState {
+    match result {
+        Ok(result) => {
+            // Non-empty displays are all that is rendered; formatting `data`
+            // would be wasted UI-thread work for a value nobody sees.
+            let data_text = if result.displays.is_empty() {
+                format_interpreter_data(&result.data)
+            } else {
+                String::new()
+            };
+            EmbedState::Resolved(EmbedContent {
+                id: String::new(),
+                title: String::new(),
+                kind: "interpreter".to_owned(),
+                language: String::new(),
+                body: String::new(),
+                partial: result.partial,
+                displays: result.displays,
+                data_text,
+                watermark: result.watermark,
+                attachment: None,
+            })
+        }
+        Err(InterpreterCallError::Unavailable {
+            code,
+            contract_code,
+            message,
+            ..
+        }) => {
+            if contract_code == "interpreter_timeout"
+                || code == Some(504)
+                || (contract_code != "interpreter_unavailable" && code != Some(503))
+            {
+                EmbedState::InterpreterError {
+                    code,
+                    contract_code,
+                    message,
+                }
+            } else {
+                EmbedState::InterpreterUnavailable
+            }
+        }
+        Err(InterpreterCallError::Mismatch { message, .. }) => {
+            EmbedState::InterpreterMismatch { message }
+        }
+        Err(InterpreterCallError::Cancelled) => EmbedState::InterpreterCancelled,
+        Err(InterpreterCallError::Provider { code, message }) => EmbedState::InterpreterError {
+            code: None,
+            contract_code: String::new(),
+            message: format!("{code} {message}"),
+        },
+        Err(InterpreterCallError::Failed {
+            code,
+            contract_code,
+            message,
+        }) => EmbedState::InterpreterError {
+            code,
+            contract_code,
+            message,
+        },
+    }
+}
+
 /// Calls one Interpreter provider for `owner_id` and turns its result into the
 /// embed cache state. Runs from the prefetch effect only; the decorator reads
 /// the cache.
@@ -12969,27 +13417,20 @@ fn resolve_interpreter(
     owner_id: &str,
     provider: &str,
     args: &str,
+    no_cache: bool,
 ) -> EmbedState {
-    let result = state.source.provider_call(provider, owner_id, args);
+    let request = InterpreterCallRequest {
+        invocation_id: crate::write::new_request_id(),
+        provider: provider.to_owned(),
+        input: interpreter_input(owner_id, args),
+        no_cache,
+    };
+    let result = state.source.interpreter_call(&request);
     // A provider call can reconnect the source (mark_connected on success) or
     // leave it untouched on a transport failure; keep the shell's status
     // signal in step with whatever the source now reports.
     state.status.set(state.source.status());
-    match result {
-        Ok(result) => EmbedState::Resolved(EmbedContent {
-            id: String::new(),
-            title: provider.to_owned(),
-            kind: "interpreter".to_owned(),
-            language: result.media_type,
-            body: result.display,
-            partial: result.partial,
-            attachment: None,
-        }),
-        Err(ProviderCallError::Unavailable(_)) => EmbedState::InterpreterUnavailable,
-        Err(ProviderCallError::Failed { code, message }) => {
-            EmbedState::InterpreterError { code, message }
-        }
-    }
+    interpreter_embed_state(result)
 }
 
 /// Reads one embed through the source. Runs from the prefetch effect only.
@@ -13117,6 +13558,7 @@ fn embed_content(page: &Content) -> EmbedContent {
         body: page.body.clone(),
         partial: false,
         attachment,
+        ..EmbedContent::default()
     }
 }
 

@@ -248,6 +248,11 @@ pub(crate) enum ConnectCommand {
         deny: bool,
         #[arg(long)]
         replace: bool,
+        /// Expected current manifest digest for a replaced approved Provider,
+        /// as NAME=DIGEST. Repeatable. When omitted with --replace, the CLI
+        /// captures the current approved digests before approval.
+        #[arg(long = "expected-manifest-digest", value_name = "NAME=DIGEST")]
+        expected_manifest_digests: Vec<String>,
     },
 }
 
@@ -259,18 +264,28 @@ pub(crate) enum AppCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum InterpreterCommand {
-    /// List Interpreter providers visible to this app.
+    /// List all Interpreter providers and tombstones (owner only).
     List,
-    /// Describe an Interpreter provider by ID.
-    Describe { id: String },
+    /// Describe an Interpreter provider by ID (64 hex) or hierarchical name.
+    Describe {
+        /// Provider ID (64 hex) or hierarchical name such as wiki/2hop.
+        target: String,
+    },
     /// Register or update this app's interpreter manifest from a JSON file.
     Register { path: String },
+    /// Unregister one of this app's Interpreter providers.
+    Unregister { id: String },
     /// Approve a pending Interpreter provider (owner only).
     Approve {
         id: String,
+        /// Current manifest digest shown by `interpreter list`/`describe`.
+        #[arg(long = "expected-manifest-digest", value_name = "DIGEST")]
+        expected_manifest_digest: String,
         #[arg(long)]
         replace: bool,
     },
+    /// Revoke an Interpreter provider and tombstone its name (owner only).
+    Revoke { id: String },
     /// Call an Interpreter using a JSON request file.
     Call { request: String },
     /// Cancel one of this app's interpreter invocations.
@@ -404,6 +419,7 @@ impl Command {
             self,
             Self::Interpreter {
                 command: InterpreterCommand::Register { .. }
+                    | InterpreterCommand::Unregister { .. }
                     | InterpreterCommand::Call { .. }
                     | InterpreterCommand::Cancel { .. }
             }
@@ -474,7 +490,9 @@ impl InterpreterCommand {
             Self::List => "interpreter-list",
             Self::Describe { .. } => "interpreter-describe",
             Self::Register { .. } => "interpreter-register",
+            Self::Unregister { .. } => "interpreter-unregister",
             Self::Approve { .. } => "interpreter-approve",
+            Self::Revoke { .. } => "interpreter-revoke",
             Self::Call { .. } => "interpreter-call",
             Self::Cancel { .. } => "interpreter-cancel",
         }
@@ -720,17 +738,27 @@ mod tests {
                 command: ConnectCommand::List
             }
         ));
+        let cli = parse(&[
+            "connect",
+            "approve",
+            "id",
+            "--deny",
+            "--replace",
+            "--expected-manifest-digest",
+            "wiki/outline=abcd",
+        ])
+        .unwrap();
         assert!(matches!(
-            parse(&["connect", "approve", "id", "--deny", "--replace"])
-                .unwrap()
-                .command,
+            cli.command,
             Command::Connect {
                 command: ConnectCommand::Approve {
                     ref id,
                     deny: true,
                     replace: true,
+                    ref expected_manifest_digests,
                 }
             } if id == "id"
+                && expected_manifest_digests == &["wiki/outline=abcd".to_owned()]
         ));
         assert!(matches!(
             parse(&["app", "grants", "grants.json"]).unwrap().command,
@@ -750,19 +778,32 @@ mod tests {
             parse(&["interpreter", "list"]).unwrap().command.operation(),
             "interpreter-list"
         );
-        let cli = parse(&["interpreter", "describe", "id"]).unwrap();
+        let cli = parse(&["interpreter", "describe", "wiki/2hop"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Interpreter {
-                command: InterpreterCommand::Describe { ref id }
-            } if id == "id"
+                command: InterpreterCommand::Describe { ref target }
+            } if target == "wiki/2hop"
         ));
-        let cli = parse(&["interpreter", "approve", "id", "--replace"]).unwrap();
+        assert!(parse(&["interpreter", "approve", "id"]).is_err());
+        let cli = parse(&[
+            "interpreter",
+            "approve",
+            "id",
+            "--expected-manifest-digest",
+            "abcd",
+            "--replace",
+        ])
+        .unwrap();
         assert!(matches!(
             cli.command,
             Command::Interpreter {
-                command: InterpreterCommand::Approve { ref id, replace: true }
-            } if id == "id"
+                command: InterpreterCommand::Approve {
+                    ref id,
+                    ref expected_manifest_digest,
+                    replace: true,
+                }
+            } if id == "id" && expected_manifest_digest == "abcd"
         ));
         let cli = parse(&["interpreter", "register", "manifest.json"]).unwrap();
         assert!(matches!(
@@ -772,6 +813,24 @@ mod tests {
             } if path == "manifest.json"
         ));
         assert!(cli.command.is_app_only());
+        let cli = parse(&["interpreter", "unregister", "id"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Interpreter {
+                command: InterpreterCommand::Unregister { ref id }
+            } if id == "id"
+        ));
+        assert_eq!(cli.command.operation(), "interpreter-unregister");
+        assert!(cli.command.is_app_only());
+        let cli = parse(&["interpreter", "revoke", "id"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Interpreter {
+                command: InterpreterCommand::Revoke { ref id }
+            } if id == "id"
+        ));
+        assert_eq!(cli.command.operation(), "interpreter-revoke");
+        assert!(!cli.command.is_app_only());
         let cli = parse(&["interpreter", "call", "call.json"]).unwrap();
         assert!(matches!(
             cli.command,

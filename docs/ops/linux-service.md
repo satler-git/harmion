@@ -1,7 +1,7 @@
 # Linux: user service と日常運用
 
 状態: 手順 / 対象: Linux native（harmiond / wiki-server）のユーザーサービスとバックアップ
-最終更新: 2026-12-27
+最終更新: 2026-12-30
 正となる実装: [deploy/systemd/harmion@.service](../../deploy/systemd/harmion@.service)、[deploy/systemd/harmion-wiki@.service](../../deploy/systemd/harmion-wiki@.service)、[deploy/backup/harmion-backup.sh](../../deploy/backup/harmion-backup.sh)
 
 Linux の systemd **ユーザー**サービス用の任意の導入手順。リポジトリの
@@ -128,13 +128,14 @@ attach はすべて通常のアプリ grant で行い、管理ソケットは使
 `harmion@main.service` と `harmion-wiki@main.service` を再起動する（再起動前に `reset-failed` も実行する）。
 初回は所有者が有効化する。
 管理 TUI の承認受信箱からも承認できる。同名の承認済み Provider がある場合は確認画面に
-置き換えが明示され、`replace: true` で送られる。`wiki-server connect` は Ctrl-C や
+置き換えが明示され、`replace: true` と `expected_manifest_digests` で置換対象の現在 digest を固定して送られる。`wiki-server connect` は Ctrl-C や
 タイムアウトで保留中の要求を取り下げ、接続が成立すると前のアプリの grant を失効させる。
 
 ```sh
 # 初回、または refresh が失効したときの接続認可
 wiki-server connect --node "$HOME/.local/share/harmion/main"
-# 別 terminal で所有者が承認する。既存 Provider を置き換える再接続では --replace を付ける。
+# 別 terminal で所有者が承認する。既存 Provider を置き換える再接続では --replace を付ける
+# （CLI は現在の承認済み digest を取得する。固定する場合は --expected-manifest-digest NAME=DIGEST）。
 harmion --node "$HOME/.local/share/harmion/main" connect list
 harmion --node "$HOME/.local/share/harmion/main" connect approve CONNECTION_ID --replace
 

@@ -1,3 +1,4 @@
+use crate::display;
 use crate::tui::state::{Mode, Screen, UiState, help_text};
 use crate::tui::util::wrap_text;
 use ratatui::{
@@ -36,6 +37,12 @@ fn detail_text(state: &UiState) -> String {
     let mut text = String::new();
     if let Some(row) = state.rows.get(state.selected) {
         text.push_str(&row.subtitle);
+        if !row.detail.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&row.detail);
+        }
     }
     if !state.detail.is_empty() {
         if !text.is_empty() {
@@ -67,7 +74,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &UiState) {
         ),
         Span::raw(format!(
             " ({})  —  {}  enforce={}",
-            state.cli_label,
+            display::sanitize_untrusted(&state.cli_label),
             state.screen.title(),
             if state.enforce { "有効" } else { "無効" }
         )),
@@ -111,7 +118,11 @@ fn render_list(frame: &mut Frame, area: Rect, state: &UiState) {
         .take(height)
         .map(|(index, row)| {
             let marker = if index == state.selected { "> " } else { "  " };
-            let text = format!("{marker}{}  {}", row.title, row.subtitle);
+            let text = format!(
+                "{marker}{}  {}",
+                display::sanitize_untrusted(&row.title),
+                display::sanitize_untrusted(&row.subtitle)
+            );
             if index == state.selected {
                 Line::from(Span::styled(
                     text,
@@ -353,21 +364,28 @@ mod tests {
             crate::tui::state::Row {
                 title: "未承認の接続".into(),
                 subtitle: "アプリ A".into(),
+                detail: String::new(),
                 action: RowAction::Connection {
                     connection_id: "c1".into(),
                     name: "app-a".into(),
                     status: "pending".into(),
                     replace: false,
+                    offer_display: String::new(),
+                    expected_manifest_digests: Default::default(),
+                    tombstoned: false,
                 },
             },
             crate::tui::state::Row {
                 title: "未承認のProvider".into(),
                 subtitle: "Provider B".into(),
+                detail: String::new(),
                 action: RowAction::Provider {
                     provider_id: "p1".into(),
                     name: "prov-b".into(),
                     status: "pending".into(),
                     replace: false,
+                    manifest_digest: "ab".repeat(32),
+                    tombstoned: false,
                 },
             },
         ];
@@ -406,6 +424,16 @@ mod tests {
         assert!(popup.contains("とても長いエラー"), "{popup}");
         assert!(popup.contains("確認するため"), "{popup}");
         assert!(popup.contains("文字列です"), "{popup}");
+    }
+
+    #[test]
+    fn selected_row_detail_is_rendered_in_the_detail_pane() {
+        let mut state = state_with_rows();
+        state.rows[0].detail =
+            "grants:\n  call_patterns: wiki/*（ワイルドカード wiki/* は委譲: test）".into();
+        let screen = render(&mut state, 100, 24);
+        assert!(screen.contains("call_patterns: wiki/*"), "{screen}");
+        assert!(screen.contains("ワイルドカード"), "{screen}");
     }
 
     #[test]
@@ -485,6 +513,7 @@ mod tests {
             .map(|index| crate::tui::state::Row {
                 title: format!("content-{index}"),
                 subtitle: format!("subtitle-{index}"),
+                detail: String::new(),
                 action: RowAction::Content {
                     content: ContentId([index as u8; 32]),
                 },
@@ -510,5 +539,58 @@ mod tests {
         assert_eq!(wrap_text("ab\ncd", 10), vec!["ab", "cd"]);
         assert_eq!(wrap_text("abcdef", 3), vec!["abc", "def"]);
         assert_eq!(wrap_text("日本語", 4), vec!["日本", "語"]);
+    }
+
+    #[test]
+    fn untrusted_terminal_controls_never_reach_the_buffer() {
+        let mut state = state_with_rows();
+        state.cli_label = "local\u{1b}[31m\u{202e}".into();
+        state.rows[0].title = "row\u{1b}[31m\nforged\u{202e}".into();
+        state.rows[0].subtitle = "subtitle\u{1b}]0;evil\u{7}\u{2066}".into();
+        state.rows[0].detail = "detail\u{1b}[2J\nnext\u{200e}".into();
+        state.detail = "banner\u{1b}[31m\u{061c}".into();
+        state.message = "message\u{1b}[31m\u{2028}".into();
+        let screen = render(&mut state, 100, 24);
+        assert!(screen.contains("row"), "{screen}");
+        assert!(!screen.contains('\u{1b}'), "{screen:?}");
+        assert!(!screen.contains('\u{7}'), "{screen:?}");
+        assert!(
+            screen.chars().all(|ch| {
+                ch == '\n'
+                    || !(ch.is_control()
+                        || matches!(
+                            ch,
+                            '\u{061C}'
+                                | '\u{200E}'
+                                | '\u{200F}'
+                                | '\u{2028}'
+                                | '\u{2029}'
+                                | '\u{202A}'..='\u{202E}'
+                                | '\u{2066}'..='\u{2069}'
+                        ))
+            }),
+            "{screen:?}"
+        );
+        assert!(
+            !screen.lines().any(|line| line == "forged"),
+            "injected newline created a line: {screen:?}"
+        );
+
+        state.set_error("error\u{1b}[31m\u{202e}\nnext");
+        let errored = render(&mut state, 80, 24);
+        assert!(!errored.contains('\u{1b}'), "{errored:?}");
+        assert!(!errored.contains('\u{202e}'), "{errored:?}");
+
+        state.set_confirm(
+            "title\u{1b}[31m",
+            "summary\u{1b}[31m\u{202e}\nforged".into(),
+            "yes",
+            None,
+            crate::tui::state::Pending::RotateRecovery,
+            None,
+        );
+        let confirmed = render(&mut state, 80, 24);
+        assert!(!confirmed.contains('\u{1b}'), "{confirmed:?}");
+        assert!(!confirmed.contains('\u{202e}'), "{confirmed:?}");
     }
 }

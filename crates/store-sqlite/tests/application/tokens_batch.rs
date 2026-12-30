@@ -193,7 +193,7 @@ fn v22_receipts_survive_the_fk_rebuild() {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
     let key_len: i64 = db
         .query_row(
             "SELECT length(key) FROM edit_token_key WHERE singleton=1",

@@ -11,6 +11,7 @@ pub const SEVERITY_WARNING: u8 = 2;
 
 pub const COMPLETION_TEXT: u8 = 1;
 pub const COMPLETION_FUNCTION: u8 = 3;
+pub const COMPLETION_PROPERTY: u8 = 10;
 pub const COMPLETION_KEYWORD: u8 = 14;
 pub const COMPLETION_REFERENCE: u8 = 18;
 pub const COMPLETION_ENUM_MEMBER: u8 = 20;
@@ -68,5 +69,7 @@ pub struct CompletionItem {
     pub label: String,
     pub kind: u8,
     pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<String>,
     pub insert_text: String,
 }

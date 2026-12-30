@@ -46,6 +46,7 @@ pub(crate) fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
     for raw in text.split('\n') {
+        let raw = crate::display::sanitize_terminal_text(raw);
         if raw.is_empty() {
             lines.push(String::new());
             continue;
@@ -448,9 +449,12 @@ pub(crate) fn search_row(item: &protocol::search::SearchItem) -> Row {
         .filter_map(|entry| {
             let label = match &entry.field {
                 SearchField::Body => "本文".to_owned(),
-                SearchField::Attribute { namespace, key } => format!("{namespace}.{key}"),
+                SearchField::Attribute { namespace, key } => {
+                    crate::display::sanitize_untrusted(&format!("{namespace}.{key}"))
+                }
             };
-            let excerpt = entry.excerpt.as_deref().unwrap_or("");
+            let excerpt =
+                crate::display::sanitize_untrusted(entry.excerpt.as_deref().unwrap_or(""));
             (!excerpt.is_empty()).then(|| format!("{label}: {excerpt}"))
         })
         .collect::<Vec<_>>()
@@ -462,6 +466,7 @@ pub(crate) fn search_row(item: &protocol::search::SearchItem) -> Row {
         } else {
             snippets
         },
+        detail: String::new(),
         action: RowAction::Content { content: item.id },
     }
 }

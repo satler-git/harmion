@@ -1,7 +1,7 @@
 # native 複数ノード同期の実行
 
 状態: 手順 / 対象: native（harmiond・harmion CLI/TUI）
-最終更新: 2026-12-24
+最終更新: 2026-12-30
 正となる実装: [apps/daemon](../../apps/daemon)、[apps/cli](../../apps/cli)
 
 Unix用のnative管理CLIで、署名付き参加・退役・却下証明をノード間で伝播する。Query/Subscribeはアプリ向け App API が提供し、管理プレーンの購読・進捗通知・キャンセルは CLI/TUI と管理プロトコルが扱う。ブラウザ OAuth・管理 Web・`admin.secret` は廃止した。Interpreterはnativeで登録・承認・Provider WebSocket・呼び出し仲介を実装する。Worker/DOはローカルworkerdで実装・検証し、2026-11-26にhub.satler.devへ初回デプロイ済み。CLI/TUI は OS 認証（UDS peer credential / 遠隔は SSH stdio ブリッジ）で管理プレーンへ接続し、通常アプリの App API はローカルでは HTTP over UDS を使う。
@@ -255,36 +255,43 @@ target/debug/harmiond run ./restored-node
 
 ## Interpreter
 
-Interpreterはノード内の登録・承認・呼び出し仲介だけを行い、計算は別プロセスのProviderが行う。契約と上限は[Interpreter v1](../../contracts/interpreter-v1.md)を参照する。
+Interpreterはノード内の登録・承認・呼び出し仲介だけを行い、計算は別プロセスのProviderが行う。呼び出し元はContentや編集トークンを押し込まず、Providerは登録元アプリ自身の権限とmanifestの`reads`の範囲でデータを読むか、明示`input`で計算する。契約と上限は[Interpreter v2](../../contracts/interpreter-v2.md)を参照する。
 
-1. Providerアプリは`provide`（と任意の`provide_names`）、呼び出し元アプリは`call`（と必要な`read`）を持つよう、所有者が`issue-app`または`change-grants`で付与する。`provide_names`は許可するProvider名だけを列挙し、空なら全名前を許可する。
-2. Providerアプリは`POST /app/v1/interpreter-register`へmanifestを送る。grantが名前を事前許可していれば`approved`、そうでなければ`pending`。
-3. 所有者が `harmion --node NODE_DIR interpreter list` で確認し、必要なら `harmion --node NODE_DIR interpreter approve PROVIDER_ID` で承認する。同名の承認済み Provider を置き換えるときだけ `--replace` を付ける。統合接続では手順1〜3が管理プレーン（TUI/CLI、Android は in-process）の接続承認にまとまる。
-4. ProviderはRust SDKの`ProviderClient::connect`で`/provider/v1/connect`へ接続し、`next()`で`interpreter.invoke`を受けて`succeed`/`fail`を返す。`next()`が`Closed`を返した後は`reconnect`または`reconnect_with_retry`で再接続できる。ノードは20秒ごとにPingを送る。ブラウザProvider用の`interpreter-ticket`/OAuth originは廃止した。
-5. 呼び出し元は`interpreter-call`へ、Provider名・明示入力・`get`/`query`で得たContent IDと編集トークン・timeoutを渡す。CLI は一覧・定義・承認を管理プレーンで行い、アプリ固有の登録・呼び出し・キャンセルには通常の App API access token を `--app-token-file FILE`（0600）で渡す。
+1. Providerアプリは`provide_patterns`（例: `wiki/*`）、呼び出し元アプリは`call_patterns`（例: `wiki/*`）を持つよう、所有者が`issue-app`または`change-grants`で付与する。Providerの`reads`は登録元アプリの`Read<Filter>`の部分集合でなければならない。ワイルドカードは将来追加・更新される名前への委譲としてCLI/TUIとAndroidの承認画面に明示される。
+2. Providerアプリは`POST /app/v1/interpreter-register`へv2 manifest（`contract_version: 2`、階層名、`title`、`description`、`reads`、入出力JSON Schema、任意の`examples`/`max_concurrency`/`runtime`）を送る。未占有・自己更新なら`approved`、他アプリ占有名や有効なtombstone名なら`pending`。`ProviderManifest`に`default_timeout_ms`はなく、timeoutは呼び出しごとに指定する。
+3. 所有者が `harmion --node NODE_DIR interpreter list` で確認し、`harmion --node NODE_DIR interpreter approve PROVIDER_ID --expected-manifest-digest DIGEST [--replace]` で承認する。`--replace` は同名の承認済みProviderを置き換えるときだけ使い、`expected_manifest_digest` は必須。`harmion --node NODE_DIR interpreter revoke PROVIDER_ID` は登録を`revoked`にし、名前のtombstoneを立てて即時detachする（R2）。統合接続では手順1〜3がversion 3 offerと管理プレーン（TUI/CLI、Androidはin-process）の接続承認にまとまる。
+4. Providerは`/provider/v2/connect`へアプリ資格情報付きのWebSocketを開き、`interpreter.attach`に`provider_id`と`manifest_digest`を付けて接続する。1本のWSで複数のProviderを多重化でき、Rust SDKの`ProviderClient`は`attach`・`detach`・`next()`・`succeed`/`fail`を提供する。ノードは20秒ごとにPingを送り、10秒以内にPongが返らないセッションを閉じる。ブラウザProvider用の`interpreter-ticket`/OAuth originは持たない。
+5. 呼び出し元は`interpreter-call`へ`provider`名、任意の`provider_id`と`manifest_digest`（クライアントは取得済みの両方をピン留めする）、`input`、`timeout_ms`、`no_cache`、任意の`invocation_id`を渡す。CLIは一覧・定義・承認・失効を管理プレーンで行い、アプリ固有の登録・解除・呼び出し・キャンセルには通常のApp API access tokenを`--app-token-file FILE`（0600）で渡す。
 
 ```sh
 harmion --node NODE_DIR interpreter list
-harmion --node NODE_DIR interpreter describe PROVIDER_ID
+harmion --node NODE_DIR interpreter describe PROVIDER_ID_OR_NAME
+harmion --node NODE_DIR interpreter approve PROVIDER_ID --expected-manifest-digest DIGEST
+harmion --node NODE_DIR interpreter approve PROVIDER_ID --expected-manifest-digest DIGEST --replace
+harmion --node NODE_DIR interpreter revoke PROVIDER_ID
 harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter register manifest.json
+harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter unregister PROVIDER_ID
 harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter call call.json
 harmion --node NODE_DIR --app-token-file TOKEN_FILE interpreter cancel INVOCATION_ID
 ```
 
-`call.json`の例。`TOKEN`は呼び出し元が取得した編集トークンで、Providerへは渡らない。`timeout_ms`は100〜30000。
+統合接続の承認では `harmion --node NODE_DIR connect approve CONNECTION_ID --replace` とし、置換対象のdigestを固定する場合は `--expected-manifest-digest NAME=DIGEST` を反復指定する。省略時はCLIが現在の承認済みdigestを取得する。`change-grants` や接続承認の内容表示では、ワイルドカードの `provide_patterns` / `call_patterns` が何を委譲するか明示される。
+
+`call.json`の例。`provider_id`と`manifest_digest`は`interpreter-list`/`describe`から取得した値をピン留めする。省略もできるが、登録が変わると409 `interpreter_mismatch`になるため、クライアントは取得した両方を渡す。
 
 ```json
 {
-  "provider": "ledger/balance",
-  "input": {"currency": "JPY"},
-  "contents": [{"id": "CONTENT_ID", "token": "TOKEN"}],
-  "timeout_ms": 5000
+  "provider": "wiki/transclude",
+  "provider_id": "PROVIDER_ID_HEX32",
+  "manifest_digest": "MANIFEST_DIGEST_HEX32",
+  "input": {"id": "CONTENT_ID", "depth": 2},
+  "timeout_ms": 5000,
+  "no_cache": false,
+  "invocation_id": "INVOCATION_ID_HEX32"
 }
 ```
 
-`contents`の件数上限はなく、64件超も1回の`interpreter-call`で送れる（1 MiB本文と2 MiB Providerフレームの範囲）。それを超える入力は`interpreter-call-stream`へ`{"frame":"start"}`、`{"frame":"chunk","seq":0,...}`、`{"frame":"end"}`を順に送る。論理上限は128 MiB、アップロード期限は60秒で、超過・順序違反・期限切れは部分状態付きの明示エラーになる。Provider SDKの`next()`はchunkを自動で蓄積して完全な`InvokeParams`を返す。
-
-Providerが未接続なら503、timeoutなら504、明示cancelなら409を返す。callは冪等ではない。TUI/CLI 管理プレーンは一覧・定義表示・承認と承認受信箱を提供し、callの入力組み立ては行わない。
+`input`は256 KiB・深さ128・要素合計32,768以下、App本文は320 KiB以下、`timeout_ms`は100〜120,000 ms（既定10,000 ms）。入力ストリーミングは廃止した。成功応答は必須の`data`と任意の`displays[]`（最大16件。`text/plain`・`text/markdown`、または`encoding:"base64"`の`image/png`・`image/jpeg`・`image/webp`、任意の`partial`・`watermark`）を返す。Providerが未接続なら503 `interpreter_unavailable`、timeoutなら504 `interpreter_timeout`、明示cancelなら409 `interpreter_cancelled`、容量超過なら429 `interpreter_capacity`、入力超過なら413 `interpreter_input_too_large`、不正応答なら502 `interpreter_invalid_response`、ノードの応答組立バッファ超過なら503 `interpreter_buffer_exhausted`を返す。callは冪等ではなく、request receiptはない。TUI/CLI管理プレーンは一覧・定義表示・承認・失効と承認受信箱を提供し、callの入力組み立ては行わない。
 ## Export
 
 新しい出力ディレクトリを指定して管理者用 CLI から実行する。

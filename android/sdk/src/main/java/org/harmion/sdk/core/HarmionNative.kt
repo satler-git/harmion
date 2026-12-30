@@ -129,9 +129,17 @@ internal inline fun <T> nativeReply(raw: String, parse: (JSONObject) -> T): T {
         throw HarmionException(
             error?.optString("code").orEmpty().ifEmpty { "unknown" },
             error?.optString("message").orEmpty(),
+            apiCode = error?.stringOrNull("api_code"),
+            httpStatus = error?.intOrNull("http_status"),
         )
     }
     return parse(json)
 }
+
+private fun JSONObject.stringOrNull(name: String): String? =
+    if (has(name) && !isNull(name)) optString(name).takeIf { it.isNotEmpty() } else null
+
+private fun JSONObject.intOrNull(name: String): Int? =
+    if (has(name) && !isNull(name)) optInt(name) else null
 
 internal fun bridgeErrorCode(error: HarmionException): String = error.code

@@ -1,7 +1,7 @@
 # Harmion for Android — 要件定義・実装指針
 
-状態: 要件（2026-12-24 管理プレーン/in-process JNI、SDKデータプレーンの暫定pinned loopback HTTPSを反映） / 対象: Harmion for Android（ノードアプリ・管理画面・SDK）
-最終更新: 2026-12-19
+状態: 要件（2026-12-30 Interpreter v2・接続 v3・SDK API変更を反映） / 対象: Harmion for Android（ノードアプリ・管理画面・SDK）
+最終更新: 2026-12-30
 正となる実装: [android/app](../../../android/app)、[android/sdk](../../../android/sdk)、[crates/android](../../../crates/android)、[crates/runtime](../../../crates/runtime)
 
 ## 1. 目的
@@ -91,7 +91,7 @@ flowchart TD
 | FFI | JNIまたはUniFFI |
 | サービス接続 | Bound Service / Binder |
 | データ通信 | 既存HTTPS App API |
-| Interpreter通信 | 既存Provider WebSocket |
+| Interpreter通信 | Provider WebSocket v2（単一 WS 多重化、`provider_id` + `manifest_digest`） |
 | バックグラウンド同期 | WorkManager等 |
 | 鍵管理 | Android Keystore |
 | 所有者認証 | BiometricPrompt |
@@ -251,10 +251,10 @@ Android独自の認可モデルを新設するのではなく、既存の統合�
 
 1. 利用アプリがHarmion Serviceへbindする。
 2. App APIの接続先と証明書情報を取得する（SDKアプリはpinned loopback HTTPS、ノードアプリ内は管理プレーン）。
-3. 必要なgrantを指定して`connect-start`で統合接続要求を作成する（要求secretは保持し、URL・ログへ出さない）。
+3. 必要なgrant（`read`/`write`/`provide_patterns`/`call_patterns`）と任意のProvider manifest（`providers`最大16件）を version 3 offer として`connect-start`で統合接続要求を作成する（要求secretは保持し、URL・ログへ出さない）。SDKの`AuthorizationRequest`はこの形に対応する。
 4. IntentによってHarmionの承認Activityを起動する。
 5. ユーザーが要求元アプリ、権限、有効期間を確認する。
-6. 必要な所有者認証（Keystoreで包んだ所有者鍵のSSHSIG）をin-process管理プレーンで行い、承認または拒否する。
+6. 必要な所有者認証（Keystoreで包んだ所有者鍵のSSHSIG）をin-process管理プレーンで行い、承認または拒否する。既存の同名Providerを置換する場合は`replace: true`と、置換対象の現在のdigestを`expected_manifest_digests`で送る。
 7. 利用アプリが要求secretで`connect-complete`を呼び、得た単回codeを`POST /app/v1/oauth-token`でAccess TokenとRefresh Tokenに交換する。
 8. 以後、App APIを通常のアプリ資格情報で利用する。`admin.secret`は使わない。
 
@@ -388,7 +388,7 @@ Androidの生体認証を重要な管理操作に利用する。
 - ノード参加承認。
 - ノード退役などの重要な管理操作。
 - アプリ認可・grantの変更。
-- Interpreter提供元の承認。
+- Interpreter提供元の承認・失効、および置換を伴う接続承認。
 - 所有者credentialの変更。
 - 全量Export。
 
@@ -410,7 +410,7 @@ PC版管理ツールとの機能的な同等性を可能な限り維持する。
 - QRコードを利用したノード参加・承認。
 - アプリケーション一覧。
 - アプリケーションのgrant・認可期限・失効管理。
-- Interpreterの登録・承認・接続状態の管理。
+- Interpreterの登録・承認・失効・接続状態の管理（5状態と名前単位のtombstone表示を含む）。
 - 同期ポリシーの設定。
 - 手動同期。
 - 同期状況・履歴・エラーの表示。
@@ -554,11 +554,16 @@ ShizukuなどをデザインおよびUXの参考とする。
 
 ## 16. Interpreter
 
-既存のInterpreter仕様を維持する。
+Interpreterは [Interpreter v2契約](../../../contracts/interpreter-v2.md) に従う。Androidノードは `/provider/v2/connect` の Provider WebSocket を提供し、1本の接続で複数の `provider_id` を `interpreter.attach` / `detach` により多重化する。attach は `manifest_digest` を照合し、`provide_patterns`・`reads ⊆ Read<Filter>`・承認状態を検査する。呼び出しは `provider_id` / `manifest_digest` のピン留め、`no_cache`、`timeout_ms`、`displays[]`、キャンセル、409 `interpreter_mismatch` を扱う。
 
-Interpreterは原則として別アプリケーションまたは別プロセスから既存Provider APIを通じて接続する。
+Androidでは未起動のInterpreterの自動起動や常時利用可能性を保証しない。
 
-Android版v1では、未起動のInterpreterの自動起動や常時利用可能性を保証する必要はない。
+### SDK と管理画面（B8）
+
+- `AuthorizationRequest` は version 3 offer を作る破壊的変更を行う。旧 `call` / `providerNames` は削除し、`providePatterns` / `callPatterns` / `providers`（最大16件の manifest）と `providerReplace` を持つ。`providers` の名前重複と `providePatterns` 不一致は送信前に拒否する。`Authorization.grants` は OAuth scope の `read` / `write` と `call:<base64url(pattern)>` / `provide:<base64url(pattern)>` を `GrantSpec` として解釈する。
+- `HarmionException` は v2 App API の `apiCode` と `httpStatus` を追加する。ネイティブブリッジが返す `api_code` / `http_status` を保持し、既存の `code`（例: `http_401`）による判定との互換を維持する。
+- 管理画面の Interpreter 一覧は `pending` / `approved` / `superseded` / `unregistered` / `revoked` の5状態、名前単位の tombstone、`owner_app_name == null` の場合は `owner_app_id` 短縮表示へのフォールバックを扱う。
+- 承認は `expected_manifest_digest` を必須にし、同名の承認済み Provider がある場合は `replace` を送る。失効は R2 の `interpreter-revoke` を `target` に Provider ID を指定して呼び、名前の tombstone を作る。`connect-approve` で置換する場合は、対象名ごとの現在の digest を `expected_manifest_digests` として送る。
 
 ### 将来の拡張候補
 

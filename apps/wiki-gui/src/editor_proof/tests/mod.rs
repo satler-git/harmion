@@ -1,4 +1,6 @@
+use super::interpreter::MAX_INTERPRETER_RENDERED_LINES;
 use super::*;
+use crate::source::InterpreterDisplay;
 use anti_webui::core::Ui;
 use anti_webui::core::event::*;
 use anti_webui::core::geometry::{PointF, RectI, Scale, SizeI};
@@ -4105,6 +4107,7 @@ fn resolved(id: &str, title: &str, body: &str) -> EmbedState {
         body: body.to_owned(),
         partial: false,
         attachment: None,
+        ..EmbedContent::default()
     })
 }
 
@@ -4126,6 +4129,7 @@ fn attachment_embed(id: &str, name: &str, bytes: Option<Vec<u8>>) -> EmbedState 
             bytes: bytes.map(|bytes| Arc::from(bytes.into_boxed_slice())),
             failure: None,
         }),
+        ..EmbedContent::default()
     })
 }
 
@@ -4301,6 +4305,7 @@ fn a_canonical_fence_embed_shows_its_label_and_body_and_a_page_embed_shows_no_la
             body: "2026-11-16 買い物".to_owned(),
             partial: false,
             attachment: None,
+            ..EmbedContent::default()
         }),
     );
     let mut ui = mount(proof.clone());
@@ -4487,6 +4492,7 @@ fn a_page_transclusion_of_a_snippet_shows_its_language_label_and_line_numbers() 
             body: "2026-11-16 買い物".to_owned(),
             partial: false,
             attachment: None,
+            ..EmbedContent::default()
         }),
     );
     let mut ui = mount(proof.clone());
@@ -4520,6 +4526,7 @@ fn a_multi_digit_snippet_preview_keeps_line_numbers_aligned() {
             body,
             partial: false,
             attachment: None,
+            ..EmbedContent::default()
         }),
     );
     let mut ui = mount(proof.clone());
@@ -4746,6 +4753,7 @@ fn opening_embed_menus_does_not_move_the_more_button() {
             body: "let x = 1;".to_owned(),
             partial: false,
             attachment: None,
+            ..EmbedContent::default()
         }),
     );
     assert_more_button_does_not_move(snippet, "ページで開く");
@@ -4764,6 +4772,7 @@ fn opening_embed_menus_does_not_move_the_more_button() {
             body: "linked pages".to_owned(),
             partial: false,
             attachment: None,
+            ..EmbedContent::default()
         }),
     );
     assert_more_button_does_not_move(interpreter, "参照をコピー");
@@ -5187,6 +5196,7 @@ fn unlinking_an_interpreter_deletes_its_line_and_one_undo_restores_it() {
             body: "linked pages".to_owned(),
             partial: false,
             attachment: None,
+            ..EmbedContent::default()
         }),
     );
     let mut ui = mount(proof.clone());
@@ -5585,6 +5595,7 @@ fn an_interpreter_block_has_a_rounded_bottom_body() {
             body: "linked pages".to_owned(),
             partial: false,
             attachment: None,
+            ..EmbedContent::default()
         }),
     );
     let mut ui = mount(proof.clone());
@@ -5616,6 +5627,7 @@ fn an_interpreter_result_folds_from_the_cap_and_keeps_rerun_and_menu() {
             body: "linked pages".to_owned(),
             partial: false,
             attachment: None,
+            ..EmbedContent::default()
         }),
     );
     let mut ui = mount(proof.clone());
@@ -5692,6 +5704,7 @@ fn interpreter_error_and_unavailable_lines_have_no_fold_chevron() {
         &interpreter_embed("wiki/error", ""),
         EmbedState::InterpreterError {
             code: Some(500),
+            contract_code: "interpreter_error".to_owned(),
             message: "provider failed".to_owned(),
         },
     );
@@ -5716,6 +5729,214 @@ fn interpreter_error_and_unavailable_lines_have_no_fold_chevron() {
                 || *text == icons::CHEVRON_RIGHT.ch.to_string()
         }),
         "one-line error and unavailable rows have no fold chevron: {texts:?}"
+    );
+}
+
+#[test]
+fn interpreter_displays_render_text_markdown_and_images_in_order() {
+    let proof = Proof::new();
+    proof.source.set("intro\n\n![demo/mixed()]\n".to_owned());
+    proof.resolver.insert(
+        &interpreter_embed("demo/mixed", ""),
+        EmbedState::Resolved(EmbedContent {
+            kind: "interpreter".to_owned(),
+            displays: vec![
+                InterpreterDisplay::Text {
+                    media_type: "text/plain".to_owned(),
+                    text: "plain line".to_owned(),
+                },
+                InterpreterDisplay::Text {
+                    media_type: "text/markdown".to_owned(),
+                    text: "## heading\n\n**bold** item".to_owned(),
+                },
+                InterpreterDisplay::Image {
+                    media_type: "image/png".to_owned(),
+                    bytes: Arc::from(tiny_png().into_boxed_slice()),
+                    alt: Some("graph".to_owned()),
+                },
+                InterpreterDisplay::Fallback {
+                    media_type: "text/html".to_owned(),
+                    text: "<b>raw</b>".to_owned(),
+                },
+            ],
+            data_text: "{}".to_owned(),
+            partial: true,
+            watermark: Some("w1".to_owned()),
+            ..EmbedContent::default()
+        }),
+    );
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+
+    let texts = text_nodes(&proof);
+    assert!(texts.iter().any(|text| text == "plain line"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text.contains("heading")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text.contains("bold")), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "text/html"),
+        "the unknown media type keeps its label: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "<b>raw</b>"),
+        "unknown media type text is never interpreted as markup: {texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "一部"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "w1"), "{texts:?}");
+    assert!(image_node(&proof).is_some(), "the base64 image is drawn");
+}
+
+#[test]
+fn interpreter_empty_displays_render_the_data_json_fallback() {
+    let proof = Proof::new();
+    proof.source.set("intro\n\n![demo/data()]\n".to_owned());
+    let data = serde_json::to_string_pretty(&serde_json::json!({
+        "pages": [{"id": "p2"}]
+    }))
+    .expect("json");
+    proof.resolver.insert(
+        &interpreter_embed("demo/data", ""),
+        EmbedState::Resolved(EmbedContent {
+            kind: "interpreter".to_owned(),
+            data_text: data,
+            ..EmbedContent::default()
+        }),
+    );
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+
+    let texts = text_nodes(&proof);
+    assert!(
+        texts.iter().any(|text| text.contains("\"id\": \"p2\"")),
+        "empty displays fall back to pretty data JSON: {texts:?}"
+    );
+}
+
+#[test]
+fn interpreter_many_lines_render_as_a_single_block_text_node() {
+    let proof = Proof::new();
+    proof.source.set("intro\n\n![demo/long()]\n".to_owned());
+    let last = MAX_INTERPRETER_RENDERED_LINES + 50;
+    let body = (0..=last)
+        .map(|index| format!("row {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    proof.resolver.insert(
+        &interpreter_embed("demo/long", ""),
+        EmbedState::Resolved(EmbedContent {
+            kind: "interpreter".to_owned(),
+            displays: vec![InterpreterDisplay::Text {
+                media_type: "text/plain".to_owned(),
+                text: body,
+            }],
+            ..EmbedContent::default()
+        }),
+    );
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+
+    let texts = text_nodes(&proof);
+    let row_nodes: Vec<&String> = texts
+        .iter()
+        .filter(|text| text.starts_with("row "))
+        .collect();
+    assert_eq!(
+        row_nodes.len(),
+        1,
+        "many lines must not become one child widget per line: {}",
+        row_nodes.len()
+    );
+    assert!(row_nodes[0].contains("row 0"), "{:?}", row_nodes[0]);
+    assert!(
+        row_nodes[0].contains(&format!("row {last}")),
+        "the block keeps all lines: {:?}",
+        row_nodes[0]
+    );
+}
+
+#[test]
+fn interpreter_running_block_offers_cancel_and_reports_it() {
+    let proof = Proof::new();
+    proof
+        .source
+        .set("intro\n\n![wiki/backlinks()]\n".to_owned());
+    let invocation_id = "ef".repeat(32);
+    proof.resolver.insert(
+        &interpreter_embed("wiki/backlinks", ""),
+        EmbedState::InterpreterRunning {
+            invocation_id: invocation_id.clone(),
+        },
+    );
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+
+    let texts = text_nodes(&proof);
+    assert!(texts.iter().any(|text| text == "実行中"), "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|text| *text == icons::CLOSE.ch.to_string()),
+        "the running block offers cancel: {texts:?}"
+    );
+    click_text_node(&mut ui, &proof, &icons::CLOSE.ch.to_string());
+    assert_eq!(proof.resolver.cancels(), vec![invocation_id]);
+}
+
+#[test]
+fn interpreter_mismatch_and_cancelled_states_are_quiet_and_rerunnable() {
+    let proof = Proof::new();
+    proof
+        .source
+        .set("intro\n\n![wiki/mismatch()]\n\n![wiki/cancelled()]\n".to_owned());
+    proof.resolver.insert(
+        &interpreter_embed("wiki/mismatch", ""),
+        EmbedState::InterpreterMismatch {
+            message: "manifest changed".to_owned(),
+        },
+    );
+    proof.resolver.insert(
+        &interpreter_embed("wiki/cancelled", ""),
+        EmbedState::InterpreterCancelled,
+    );
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+
+    let texts = text_nodes(&proof);
+    assert!(
+        texts.iter().any(|text| text == "定義が更新されました"),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "再実行してください"),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "キャンセルしました"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| *text == icons::REFRESH.ch.to_string()),
+        "both states keep the rerun control: {texts:?}"
+    );
+    click_text_node(&mut ui, &proof, &icons::REFRESH.ch.to_string());
+    assert_eq!(
+        proof.resolver.reruns().len(),
+        1,
+        "the rerun control asks the resolver to re-run the embed"
     );
 }
 

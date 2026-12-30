@@ -5,7 +5,10 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import org.harmion.android.core.NativeFailure
 import org.harmion.android.core.SyncBlockCode
+import org.harmion.sdk.HarmionException
+import org.json.JSONArray
 import org.json.JSONObject
 
 // Harmion always renders clock times as 24-hour values. Explicit patterns keep
@@ -133,7 +136,29 @@ internal fun syncErrorLabel(raw: String?): String? {
  * status as `Http(403)`; showing that verbatim tells the user nothing.
  */
 internal fun errorLabel(error: Throwable?): String {
-    val raw = error?.message?.trim().orEmpty()
+    val apiCode =
+        (error as? HarmionException)?.apiCode ?: (error as? NativeFailure)?.apiCode
+    apiCodeLabel(apiCode)?.let { return it }
+    val code = (error as? HarmionException)?.code ?: (error as? NativeFailure)?.code
+    val status =
+        (error as? HarmionException)?.httpStatus
+            ?: (error as? NativeFailure)?.httpStatus
+            ?: code?.takeIf { it.startsWith("http_") }?.removePrefix("http_")?.toIntOrNull()
+    status?.let {
+        return when (it) {
+            400 -> "要求を処理できませんでした。もう一度お試しください。"
+            401 -> "認証に失敗しました。ノードを開き直してください。"
+            403 -> "この端末に必要な管理権限がありません。"
+            404 -> "対象が見つかりません。画面を更新してください。"
+            in 500..599 -> "ノードで一時的なエラーが発生しました。時間をおいて再試行してください。"
+            else -> errorLabelFromMessage(error?.message)
+        }
+    }
+    return errorLabelFromMessage(error?.message)
+}
+
+private fun errorLabelFromMessage(message: String?): String {
+    val raw = message?.trim().orEmpty()
     if (raw.isEmpty()) return "不明なエラーが発生しました。"
     return when {
         raw.contains("Http(400)") -> "要求を処理できませんでした。もう一度お試しください。"
@@ -157,22 +182,126 @@ internal fun errorLabel(error: Throwable?): String {
     }
 }
 
+/** User-facing guidance for the Interpreter v2 App API error codes. */
+internal fun apiCodeLabel(apiCode: String?): String? =
+    when (apiCode) {
+        "interpreter_mismatch" ->
+            "対象の manifest_digest が現在の登録と一致しません。一覧を取り直してください。"
+        "interpreter_not_approved" -> "承認対象は pending の Provider のみです。"
+        "interpreter_name_conflict" ->
+            "同名の承認済み Provider があります。置き換える場合は置換を指定してください。"
+        "invocation_id_conflict" -> "同じ invocation_id の呼び出しが実行中です。"
+        "interpreter_cancelled" -> "呼び出しはキャンセルされました。"
+        "interpreter_buffer_exhausted" ->
+            "ノード全体の応答バッファ上限に達しました。時間をおいて再試行してください。"
+        "interpreter_input_too_large" -> "呼び出し入力または本文が上限を超えています。"
+        "interpreter_capacity" ->
+            "同時実行数または登録件数の上限に達しました。時間をおいて再試行してください。"
+        "interpreter_invalid_response" -> "Provider 応答が契約に違反しています。"
+        "interpreter_unavailable" -> "Provider が未接続または利用できません。"
+        "interpreter_timeout" -> "呼び出しがタイムアウトしました。"
+        "forbidden" ->
+            "権限がありません（provide_patterns / call_patterns または Read<Filter> を確認してください）。"
+        "not_found" -> "対象が見つからないか、可視範囲外です。"
+        else -> null
+    }
+
+internal const val NO_PERMISSION = "権限なし（不可）"
+internal const val PROVIDE_WILDCARD_DELEGATION =
+    "この名前空間に将来追加・更新される Provider を追加承認なしで提供可能にする"
+internal const val CALL_WILDCARD_DELEGATION =
+    "この名前空間に将来追加される Provider を含め、各 Provider の登録元アプリが持つ `Read<Filter>` の範囲から算出された出力の受け取りを許可する"
+internal const val APPROVE_TOMBSTONE_NOTICE =
+    "過去に revoke された名前の再許可: 承認すると名前の tombstone が解除され、この Provider が approved になります"
+
+/**
+ * Removes terminal control sequences, line breaks and bidi overrides from
+ * server/app-supplied text before it is shown. The string is trimmed and
+ * bounded so an untrusted name cannot cover the rest of the screen.
+ */
+internal fun sanitizeUntrusted(raw: String): String {
+    val cleaned =
+        raw.filterNot { char ->
+            char.isISOControl() ||
+                char == '\u2028' ||
+                char == '\u2029' ||
+                char in '\u202A'..'\u202E' ||
+                char in '\u2066'..'\u2069' ||
+                char in '\u200E'..'\u200F' ||
+                char == '\u061C'
+        }.trim()
+    return if (cleaned.length > 120) "${cleaned.take(120)}…" else cleaned
+}
+
+internal fun isWildcardPattern(pattern: String): Boolean =
+    pattern == "*" || pattern.endsWith("/*")
+
+internal fun formatPatternList(patterns: List<String>, delegation: String): String {
+    if (patterns.isEmpty()) return NO_PERMISSION
+    val cleaned = patterns.map(::sanitizeUntrusted)
+    val joined = cleaned.joinToString(", ")
+    val wildcards = cleaned.filter(::isWildcardPattern)
+    return if (wildcards.isEmpty()) {
+        joined
+    } else {
+        "$joined（ワイルドカード ${wildcards.joinToString(", ")} は委譲: $delegation）"
+    }
+}
+
+internal fun stringArray(array: JSONArray?): List<String> =
+    array?.let { values ->
+        (0 until values.length()).mapNotNull { index ->
+            values.optString(index).takeIf { it.isNotEmpty() }
+        }
+    } ?: emptyList()
+
 internal fun grantSummary(grants: JSONObject?): List<String> {
     if (grants == null) return emptyList()
     val summary = mutableListOf<String>()
     grants.optJSONObject("read")?.let { summary += "データの読み取り (${filterLabel(it)})" }
     grants.optJSONObject("write")?.let { summary += "データの書き込み (${filterLabel(it)})" }
-    if (grants.optBoolean("call")) summary += "Interpreterの呼び出し"
-    if (grants.optBoolean("provide")) summary += "Interpreterの提供"
+    val provide = stringArray(grants.optJSONArray("provide_patterns"))
+    val call = stringArray(grants.optJSONArray("call_patterns"))
+    summary += "Interpreterの提供 (provide_patterns): ${formatPatternList(provide, PROVIDE_WILDCARD_DELEGATION)}"
+    summary += "Interpreterの呼び出し (call_patterns): ${formatPatternList(call, CALL_WILDCARD_DELEGATION)}"
     return summary
 }
+
+/** Builds a v2 GrantSpec body, dropping the retired `call` / `provide` fields. */
+internal fun grantSpecJson(
+    existing: JSONObject?,
+    providePatterns: List<String>,
+    callPatterns: List<String>,
+): JSONObject {
+    val out = JSONObject()
+    existing?.optJSONObject("read")?.let { out.put("read", it) }
+    existing?.optJSONObject("write")?.let { out.put("write", it) }
+    out.put("provide_patterns", JSONArray(providePatterns))
+    out.put("call_patterns", JSONArray(callPatterns))
+    return out
+}
+
+internal fun sanitizeGrants(grants: JSONObject?): JSONObject =
+    grantSpecJson(
+        grants,
+        stringArray(grants?.optJSONArray("provide_patterns")),
+        stringArray(grants?.optJSONArray("call_patterns")),
+    )
+
+internal fun parsePatternText(text: String): List<String> =
+    text.split(',', '\n', '\r', ' ', '\t')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
 
 private fun filterLabel(filter: JSONObject): String =
     when (filter.optString("type")) {
         "all" -> "すべて"
         "kinds" ->
             filter.optJSONArray("kinds")?.let { array ->
-                (0 until array.length()).joinToString(", ") { array.getString(it) }
+                (0 until array.length()).joinToString(", ") {
+                    sanitizeUntrusted(array.getString(it))
+                }
             } ?: "指定した種類"
         else -> "不明"
     }

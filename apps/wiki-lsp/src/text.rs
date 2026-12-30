@@ -195,6 +195,92 @@ pub fn pending_provider_at(text: &str, byte: usize) -> Option<PendingProvider> {
     })
 }
 
+/// An interpreter call whose argument list contains the cursor. The call may
+/// still be open while the user is typing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingInterpreter {
+    pub provider: String,
+    pub provider_start: usize,
+    pub provider_end: usize,
+    pub args_start: usize,
+    pub args_end: usize,
+    /// Argument text from `(` up to the cursor.
+    pub args: String,
+}
+
+/// Detect the interpreter call arguments around `byte`.
+///
+/// Returns `None` for `![[` embeds, calls without an argument list, and calls
+/// whose closing `)]` is already before the cursor.
+pub fn pending_interpreter_at(text: &str, byte: usize) -> Option<PendingInterpreter> {
+    let byte = byte.min(text.len());
+    let line_start = text[..byte].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let prefix = &text[line_start..byte];
+    let open_relative = prefix.rfind("![")?;
+    if prefix[open_relative + 2..].starts_with('[') {
+        return None;
+    }
+    let after_open = &prefix[open_relative + 2..];
+    let paren_relative = after_open.find('(')?;
+    let paren = line_start + open_relative + 2 + paren_relative;
+    if prefix[paren - line_start + 1..].contains(")]") {
+        return None;
+    }
+    let provider_segment = &prefix[open_relative + 2..paren - line_start];
+    let provider = provider_segment.trim();
+    if provider.is_empty() {
+        return None;
+    }
+    let leading = provider_segment.len() - provider_segment.trim_start().len();
+    let provider_start = line_start + open_relative + 2 + leading;
+    let provider_end = provider_start + provider.len();
+    let args_start = paren + 1;
+    Some(PendingInterpreter {
+        provider: provider.to_owned(),
+        provider_start,
+        provider_end,
+        args_start,
+        args_end: byte,
+        args: text[args_start..byte].to_owned(),
+    })
+}
+
+/// Byte spans of a complete `![provider(args)]` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterpreterSpans {
+    pub provider_start: usize,
+    pub provider_end: usize,
+    pub args_start: usize,
+    pub args_end: usize,
+}
+
+pub fn interpreter_spans(text: &str, call: &InterpreterCall) -> Option<InterpreterSpans> {
+    let slice = text.get(call.start..call.end)?;
+    if !slice.starts_with("![") {
+        return None;
+    }
+    let provider_relative = slice[2..].find('(')? + 2;
+    let provider_segment = &slice[2..provider_relative];
+    let provider = provider_segment.trim();
+    if provider.is_empty() {
+        return None;
+    }
+    let leading = provider_segment.len() - provider_segment.trim_start().len();
+    let provider_start = call.start + 2 + leading;
+    let provider_end = provider_start + provider.len();
+    let args_start = call.start + provider_relative + 1;
+    let args_end = call.end.checked_sub(2)?;
+    if args_start > args_end || args_end > text.len() {
+        return None;
+    }
+    Some(InterpreterSpans {
+        provider_start,
+        provider_end,
+        args_start,
+        args_end,
+    })
+}
+
 /// The part of an embedded fence info string being typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingFence {
@@ -315,7 +401,7 @@ mod tests {
         assert_eq!(pending.typed, "ledger/bal");
 
         assert!(pending_provider_at("![[買い物", "![[買い物".len()).is_none());
-        assert!(pending_provider_at("![ledger/balance(", "![ledger/balance(".len()).is_none());
+        assert!(pending_provider_at("![wiki/transclude(", "![wiki/transclude(".len()).is_none());
 
         let text = "!```hled";
         assert_eq!(

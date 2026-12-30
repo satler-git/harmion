@@ -174,12 +174,14 @@ pub enum ApiErrorCode {
     SubscriptionCapacity,
     InterpreterNameConflict,
     InterpreterNotApproved,
-    InterpreterProviderMismatch,
+    InterpreterMismatch,
+    InvocationIdConflict,
     InterpreterUnavailable,
     InterpreterCapacity,
     InterpreterCancelled,
     InterpreterInputTooLarge,
     InterpreterInvalidResponse,
+    InterpreterBufferExhausted,
     InterpreterTimeout,
     Unsupported,
     OwnerAssertionRequired,
@@ -234,12 +236,14 @@ impl ApiErrorCode {
             "subscription_capacity" => Self::SubscriptionCapacity,
             "interpreter_name_conflict" => Self::InterpreterNameConflict,
             "interpreter_not_approved" => Self::InterpreterNotApproved,
-            "interpreter_provider_mismatch" => Self::InterpreterProviderMismatch,
+            "interpreter_mismatch" => Self::InterpreterMismatch,
+            "invocation_id_conflict" => Self::InvocationIdConflict,
             "interpreter_unavailable" => Self::InterpreterUnavailable,
             "interpreter_capacity" => Self::InterpreterCapacity,
             "interpreter_cancelled" => Self::InterpreterCancelled,
             "interpreter_input_too_large" => Self::InterpreterInputTooLarge,
             "interpreter_invalid_response" => Self::InterpreterInvalidResponse,
+            "interpreter_buffer_exhausted" => Self::InterpreterBufferExhausted,
             "interpreter_timeout" => Self::InterpreterTimeout,
             "unsupported" => Self::Unsupported,
             "owner_assertion_required" => Self::OwnerAssertionRequired,
@@ -294,12 +298,14 @@ impl ApiErrorCode {
             Self::SubscriptionCapacity => "subscription_capacity",
             Self::InterpreterNameConflict => "interpreter_name_conflict",
             Self::InterpreterNotApproved => "interpreter_not_approved",
-            Self::InterpreterProviderMismatch => "interpreter_provider_mismatch",
+            Self::InterpreterMismatch => "interpreter_mismatch",
+            Self::InvocationIdConflict => "invocation_id_conflict",
             Self::InterpreterUnavailable => "interpreter_unavailable",
             Self::InterpreterCapacity => "interpreter_capacity",
             Self::InterpreterCancelled => "interpreter_cancelled",
             Self::InterpreterInputTooLarge => "interpreter_input_too_large",
             Self::InterpreterInvalidResponse => "interpreter_invalid_response",
+            Self::InterpreterBufferExhausted => "interpreter_buffer_exhausted",
             Self::InterpreterTimeout => "interpreter_timeout",
             Self::Unsupported => "unsupported",
             Self::OwnerAssertionRequired => "owner_assertion_required",
@@ -415,5 +421,42 @@ mod tests {
         assert!(text.starts_with("HTTP 502: "), "{text}");
         assert!(text.contains("bad x"), "{text}");
         assert!(!text.contains("[255"), "{text}");
+    }
+
+    #[test]
+    fn api_error_codes_match_interpreter_v2_contract_codes() {
+        // Contract `interpreter-v2.md` §8 plus the existing shared codes the
+        // section references.
+        for code in [
+            "invalid_request",
+            "unauthenticated",
+            "forbidden",
+            "not_found",
+            "interpreter_name_conflict",
+            "interpreter_mismatch",
+            "interpreter_not_approved",
+            "invocation_id_conflict",
+            "interpreter_cancelled",
+            "interpreter_input_too_large",
+            "interpreter_capacity",
+            "interpreter_invalid_response",
+            "interpreter_unavailable",
+            "interpreter_buffer_exhausted",
+            "interpreter_timeout",
+        ] {
+            let parsed = ApiErrorCode::from_code(code);
+            assert!(!matches!(parsed, ApiErrorCode::Other(_)), "{code}");
+            assert_eq!(parsed.as_str(), code);
+        }
+        assert_eq!(
+            ApiErrorCode::from_code("interpreter_not_approved"),
+            ApiErrorCode::InterpreterNotApproved
+        );
+        // The dead v1/v2-mismatched wire code was removed; unknown codes stay
+        // representable without gaining a named variant.
+        assert!(matches!(
+            ApiErrorCode::from_code("interpreter_provider_mismatch"),
+            ApiErrorCode::Other(ref other) if other == "interpreter_provider_mismatch"
+        ));
     }
 }

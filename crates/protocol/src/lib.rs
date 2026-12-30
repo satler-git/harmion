@@ -23,7 +23,7 @@ pub use app_view::{
 pub use discovery::{
     CONNECTION_INFO_VERSION, ChangeGrantsRequest, ConnectionInfo, FilterSpec, GrantSpec,
     IssueAppRequest, MAX_APP_RESPONSE_BYTES, PeerBinding, PeerRegistration, TLS_NAME, hex, unhex,
-    unhex_bytes,
+    unhex_bytes, validate_grant_spec,
 };
 pub use harmion_domain as domain;
 mod peer;

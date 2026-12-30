@@ -3678,6 +3678,8 @@ pub(crate) struct StaticEmbedResolver {
     copied_attachments: Rc<RefCell<Vec<String>>>,
     saved_attachments: Rc<RefCell<Vec<String>>>,
     externally_opened_attachments: Rc<RefCell<Vec<String>>>,
+    reruns: Rc<RefCell<Vec<String>>>,
+    cancels: Rc<RefCell<Vec<String>>>,
 }
 
 impl StaticEmbedResolver {
@@ -3716,6 +3718,16 @@ impl StaticEmbedResolver {
     #[cfg(test)]
     pub(crate) fn externally_opened_attachments(&self) -> Vec<String> {
         self.externally_opened_attachments.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reruns(&self) -> Vec<String> {
+        self.reruns.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancels(&self) -> Vec<String> {
+        self.cancels.borrow().clone()
     }
 }
 
@@ -3766,6 +3778,14 @@ impl EmbedResolver for StaticEmbedResolver {
             .borrow_mut()
             .push(name.to_owned());
     }
+
+    fn rerun(&self, embed: &EmbedRef) {
+        self.reruns.borrow_mut().push(embed_cache_key(embed));
+    }
+
+    fn cancel(&self, invocation_id: &str) {
+        self.cancels.borrow_mut().push(invocation_id.to_owned());
+    }
 }
 
 /// A read-only resolver for the body of one collection item. It hides the item
@@ -3808,6 +3828,10 @@ impl EmbedResolver for SeenResolver {
 
     fn rerun(&self, embed: &EmbedRef) {
         self.inner.rerun(embed);
+    }
+
+    fn cancel(&self, invocation_id: &str) {
+        self.inner.cancel(invocation_id);
     }
 
     fn open_attachment(

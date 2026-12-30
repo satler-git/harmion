@@ -21,17 +21,32 @@ sealed interface Filter {
 data class AuthorizationRequest(
     val read: Filter? = Filter.All,
     val write: Filter? = Filter.All,
-    val call: Boolean = false,
-    val providerNames: List<String> = emptyList(),
+    val providePatterns: List<String> = emptyList(),
+    val callPatterns: List<String> = emptyList(),
     val providers: List<JSONObject> = emptyList(),
     val providerReplace: Boolean = false,
 ) {
     init {
-        require(read != null || write != null || call || providerNames.isNotEmpty()) {
+        require(
+            read != null ||
+                write != null ||
+                providePatterns.isNotEmpty() ||
+                callPatterns.isNotEmpty(),
+        ) {
             "request at least one grant"
         }
-        require(!providerNames.isEmpty() || providers.isEmpty()) {
-            "provider manifests require providerNames"
+        Patterns.validatePatterns(providePatterns)
+        Patterns.validatePatterns(callPatterns)
+        require(providers.size <= MAX_OFFER_PROVIDERS) {
+            "at most $MAX_OFFER_PROVIDERS provider manifests per offer"
+        }
+        val names = providers.map { it.optString("name") }
+        require(names.size == names.toSet().size) { "duplicate provider manifest name" }
+        providers.forEach { provider ->
+            val name = provider.optString("name")
+            require(Patterns.matches(providePatterns, name)) {
+                "provider manifest $name must match provide_patterns"
+            }
         }
     }
 
@@ -40,20 +55,21 @@ data class AuthorizationRequest(
             JSONObject().apply {
                 read?.let { put("read", it.toJson()) }
                 write?.let { put("write", it.toJson()) }
-                put("call", call)
-                if (providerNames.isNotEmpty()) {
-                    put("provide", true)
-                    put("provide_names", JSONArray(providerNames))
-                }
+                put("provide_patterns", JSONArray(providePatterns))
+                put("call_patterns", JSONArray(callPatterns))
             }
         return JSONObject()
-            .put("version", 2)
+            .put("version", CONNECTION_VERSION)
             .put("name", appName)
             .put("grants", grants)
             .put("providers", JSONArray(providers))
             .put("provider_replace", providerReplace)
     }
 
+    private companion object {
+        const val CONNECTION_VERSION = 3
+        const val MAX_OFFER_PROVIDERS = 16
+    }
 }
 
 /** Helpers that build the JSON specs understood by the native bridge. */

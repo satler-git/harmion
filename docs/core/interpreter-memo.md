@@ -1,9 +1,11 @@
 # Interpreterの現状と検討課題
 
-状態: 記録（検討用。契約・決定ではない）
+状態: 記録（Interpreter v1 時点の検討メモ。現行契約ではない）
 対象: Interpreterの要件・契約・実装・利用状況の整理と仕様改善の検討材料
-最終更新: 2026-12-24
-正となる実装: [Interpreter v1契約](../../contracts/interpreter-v1.md)、[crates/node/src/interpreter](../../crates/node/src/interpreter)、[crates/net-native/src/interpreter](../../crates/net-native/src/interpreter)、[crates/client/src/provider.rs](../../crates/client/src/provider.rs)
+最終更新: 2026-12-30
+正となる実装: 現行は [Interpreter v2契約](../../contracts/interpreter-v2.md)。以下は v1 当時の参照。
+
+> 2026-12-30: このメモは Interpreter v1 時点の現状と検討課題を保存した履歴である。現行仕様は [interpreter-v2.md](../../contracts/interpreter-v2.md)、実装は B1〜B8 で v2 に移行済み。以下の v1 記述・リンクは当時の検討経緯として残す。
 
 このメモは、Interpreterの現状を一枚に整理し、[architecture.md](architecture.md)・[requirements.md](requirements.md)・[domain.md](domain.md) と併せて仕様改善を相談するための材料である。個々の判断や契約の詳細は各正本を参照する。
 

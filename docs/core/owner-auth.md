@@ -2,7 +2,7 @@
 
 状態: 実装済み（管理プレーンのR2確認・監査とノード検証SSH assertion。WebAuthn/Passkey・OS鍵保管・Cluster Owner・thresholdは設計）
 対象: 所有者認証と管理操作の承認
-最終更新: 2026-12-24
+最終更新: 2026-12-30
 正となる実装: [crates/node/src/owner.rs](../../crates/node/src/owner.rs)、[crates/node/src/application.rs](../../crates/node/src/application.rs)、管理プレーン [crates/net-native/src/management.rs](../../crates/net-native/src/management.rs)、[crates/net-native/src/management_server.rs](../../crates/net-native/src/management_server.rs)
 
 この文書は実装の根拠と残りの設計を記録する。管理プレーン・管理UI・アプリ認可の現行設計は [ノード管理の再設計](node-management.md) が正本である。
@@ -113,7 +113,7 @@ membership v1はEd25519署名、root-firstのAdmission証明列、退役、未�
 |---|---|---|
 | R0 読み取り | overview、members、contents、inspect、metrics、connect-list、interpreter-list/describe、peer-preview | 管理プレーン接続（OS peer credential / SSH ログイン認証） |
 | R1 内容変更 | resolve、merge、merge-base、node sync、ローカル接続要求の作成 | 管理プレーンの所有者操作 + 監査（通常アプリは自分の grant 内で App API を操作） |
-| R2 権限・信頼・持ち出し | change-grants、issue-app、node approve/join/retire/confirm-retirement/dismiss-retirement、connect-approve、interpreter-approve、export、所有者鍵・enforce | 管理プレーン接続 + CLI/TUI/Android の操作確認 + 所有者 SSH 署名 + 監査 |
+| R2 権限・信頼・持ち出し | change-grants、issue-app、node approve/join/retire/confirm-retirement/dismiss-retirement、connect-approve、interpreter-approve、interpreter-revoke、export、所有者鍵・enforce | 管理プレーン接続 + CLI/TUI/Android の操作確認 + 所有者 SSH 署名 + 監査 |
 
 削除・復元（`resolve`のDelete/Restore）をR1に置くかR2に上げるかは未決とする。履歴は残るが、失いたくない場合はR2にする。所有者 credential の管理のうち2つ目以降の `owner-enroll`、`owner-revoke`、`owner-rotate-recovery`、`owner-enforce` は R2 とする。最初の credential 登録は credential 0 件時の管理チャネル/in-process bootstrapping、`owner-recover` は回復コードと端末確認で行い、所有者 SSH assertion を要求しない（§4.8.10）。
 
@@ -151,7 +151,7 @@ R2 の認可は操作本体と別の transaction で、challenge の消費と `a
 ### 4.5 管理資格情報
 
 - `admin.secret` と bootstrap admin app 資格情報は廃止した。新規ノードは `admin.secret` を作らず、admin app 行も持たない。管理操作は OS 認証された管理プレーン（UDS / SSH stdio / Android in-process）の所有者プリンシパルで実行する。
-- CLI/TUI と Android の Content 操作は管理プレーンの所有者操作を使う。ローカルアプリは通常の統合接続フローで得た access/refresh token を App API に使う。`harmion` CLI のアプリ固有操作（Interpreter 登録・呼び出し・キャンセル）は `--app-token-file FILE` で通常の access token を明示し、暗黙の管理者資格情報は持たない。
+- CLI/TUI と Android の Content 操作は管理プレーンの所有者操作を使う。ローカルアプリは通常の統合接続フローで得た access/refresh token を App API に使う。`harmion` CLI のアプリ固有操作（Interpreter 登録・解除・呼び出し・キャンセル）は `--app-token-file FILE` で通常の access token を明示し、暗黙の管理者資格情報は持たない。
 - 旧ノードの `admin.secret` は起動時に削除し、旧 admin app 行は失効・grant 初期化する。管理プレーンへ移行しても通常アプリ・Content・所有者 credential・enforce・監査・membership は維持される。
 - `harmion --node DIR owner status` で credential、enforce、回復コードの有無、監査を表示する。所有者鍵の追加・失効・回復は管理プレーンの `owner-enroll`・`owner-revoke`・`owner-recover`、回復コードの再発行は `owner-rotate-recovery` で行う。OS 鍵保管への移動は将来の改善とする。
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::source::InterpreterDisplay;
 
 /// The Interpreter frame: the same quiet cap and closing line as an embed,
 /// with the provider name and kind on the left and rerun/menu on the right.
@@ -17,7 +18,9 @@ pub(super) fn interpreter_block_view(
     };
     match state {
         EmbedState::Resolved(content) => {
-            let has_body = !content.body.trim().is_empty();
+            let has_body = !content.body.trim().is_empty()
+                || !content.displays.is_empty()
+                || !content.data_text.trim().is_empty();
             let collapsed = signal(false);
             let fold = has_body.then_some(collapsed);
             let cap = interpreter_cap(
@@ -26,6 +29,7 @@ pub(super) fn interpreter_block_view(
                 source_text,
                 resolver.clone(),
                 content.partial,
+                content.watermark.as_deref(),
                 fold,
                 breakout,
                 unlink,
@@ -33,11 +37,12 @@ pub(super) fn interpreter_block_view(
             let mut column = div().flex().flex_col().child(cap);
             if has_body {
                 let body_content = content.clone();
+                let titles = resolver.titles();
                 column = column.child(dyn_view(move || {
                     if collapsed.get() {
                         div().into_view()
                     } else {
-                        interpreter_body_view(&body_content, breakout)
+                        interpreter_body_view(&body_content, &titles, breakout)
                     }
                 }));
             }
@@ -46,12 +51,35 @@ pub(super) fn interpreter_block_view(
         EmbedState::InterpreterUnavailable => {
             interpreter_line_view(embed, provider, icons::LINK_OFF, "未接続", None, resolver)
         }
-        EmbedState::InterpreterError { code, message } => interpreter_line_view(
+        EmbedState::InterpreterMismatch { .. } => interpreter_line_view(
             embed,
             provider,
             icons::WARNING,
-            "実行できませんでした",
-            Some(interpreter_error_detail(*code, message)),
+            "定義が更新されました",
+            Some("再実行してください".to_owned()),
+            resolver,
+        ),
+        EmbedState::InterpreterCancelled => interpreter_line_view(
+            embed,
+            provider,
+            icons::CLOSE,
+            "キャンセルしました",
+            None,
+            resolver,
+        ),
+        EmbedState::InterpreterRunning { invocation_id } => {
+            interpreter_running_view(embed, provider, invocation_id, resolver)
+        }
+        EmbedState::InterpreterError {
+            code,
+            contract_code,
+            message,
+        } => interpreter_line_view(
+            embed,
+            provider,
+            icons::WARNING,
+            interpreter_error_heading(*code, contract_code),
+            Some(interpreter_error_detail(*code, contract_code, message)),
             resolver,
         ),
         EmbedState::Unresolved => interpreter_unresolved_view(provider),
@@ -75,10 +103,38 @@ fn interpreter_labels(provider: &str) -> (String, String) {
 
 /// The quiet inline error detail: the server's code (when it sent one) and
 /// its short message. The full error is already logged to stderr.
-fn interpreter_error_detail(code: Option<i64>, message: &str) -> String {
+fn interpreter_error_heading(code: Option<i64>, contract_code: &str) -> &'static str {
+    match contract_code {
+        "interpreter_mismatch" => "定義が更新されました",
+        "interpreter_buffer_exhausted" => "応答を処理できません",
+        "interpreter_invalid_response" => "応答を解釈できません",
+        "interpreter_capacity" => "混雑しています",
+        "interpreter_timeout" => "時間切れ",
+        "interpreter_input_too_large" => "入力が大きすぎます",
+        "interpreter_unavailable" => "未接続",
+        "forbidden" => "権限がありません",
+        "not_found" => "見つかりません",
+        _ => match code {
+            Some(403) => "権限がありません",
+            Some(404) => "見つかりません",
+            Some(413) => "入力が大きすぎます",
+            Some(429) => "混雑しています",
+            Some(503) => "未接続",
+            Some(504) => "時間切れ",
+            _ => "実行できませんでした",
+        },
+    }
+}
+
+fn interpreter_error_detail(code: Option<i64>, contract_code: &str, message: &str) -> String {
     let message = short_interpreter_error(message);
-    match code {
-        Some(code) => format!("{code} {message}"),
+    let label = if !contract_code.is_empty() && contract_code != "interpreter_error" {
+        Some(contract_code.to_owned())
+    } else {
+        code.map(|code| code.to_string())
+    };
+    match label {
+        Some(label) => format!("{label} {message}"),
         None => message,
     }
 }
@@ -129,6 +185,7 @@ fn interpreter_cap(
     source_text: &str,
     resolver: Rc<dyn EmbedResolver>,
     partial: bool,
+    watermark: Option<&str>,
     collapsed: Option<Signal<bool>>,
     breakout: Option<Signal<f32>>,
     unlink: Option<EmbedUnlink>,
@@ -196,6 +253,17 @@ fn interpreter_cap(
                 .font_family(sans.as_str())
                 .text_size(TYPE_LABEL)
                 .text_color(TEXT_MUTED),
+        );
+    }
+    if let Some(watermark) = watermark.filter(|watermark| !watermark.is_empty()) {
+        let shown: String = watermark.chars().take(120).collect();
+        left = left.child(
+            text(shown)
+                .font_family(mono.as_str())
+                .text_size(TYPE_LABEL)
+                .text_color(TEXT_FAINT)
+                .max_w(240.0_f32)
+                .select_text(),
         );
     }
     let rerun_embed = embed.clone();
@@ -289,6 +357,70 @@ fn interpreter_cap(
             .child(more),
     )
     .child(popup)
+}
+
+/// The quiet row shown while an Interpreter call is still running. The cancel
+/// control sends `interpreter-cancel` from another connection; the result then
+/// arrives as a normal cancellation state.
+fn interpreter_running_view(
+    _embed: &EmbedRef,
+    provider: &str,
+    invocation_id: &str,
+    resolver: Rc<dyn EmbedResolver>,
+) -> View {
+    let (sans, mono) = super::super::fonts();
+    let (title, kind) = interpreter_labels(provider);
+    let cancel_id = invocation_id.to_owned();
+    let cancel = interpreter_icon_action(icons::CLOSE, "キャンセル", TEXT_FAINT, move || {
+        resolver.cancel(&cancel_id);
+    });
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(8.0_f32)
+        .min_w(0.0_f32)
+        .flex_1()
+        .child(icon(icons::SCHEDULE, 15.0_f32).text_color(TEXT_FAINT))
+        .child(
+            text(title)
+                .font_family(sans.as_str())
+                .text_size(TYPE_SMALL)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT_MUTED)
+                .flex_none(),
+        );
+    if !kind.is_empty() {
+        left = left.child(
+            text(kind)
+                .font_family(mono.as_str())
+                .text_size(TYPE_LABEL)
+                .text_color(TEXT_FAINT)
+                .flex_none(),
+        );
+    }
+    left = left.child(
+        text("実行中")
+            .font_family(sans.as_str())
+            .text_size(TYPE_SMALL)
+            .text_color(TEXT_MUTED)
+            .flex_none(),
+    );
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .min_h(40.0_f32)
+        .pl(16.0_f32)
+        .pr(6.0_f32)
+        .py(4.0_f32)
+        .items_center()
+        .gap(8.0_f32)
+        .bg(SURFACE_RAISED)
+        .rounded(BLOCK_RADIUS)
+        .child(left)
+        .child(cancel)
+        .into_view()
 }
 
 /// One quiet line for an Interpreter error or unavailable provider. Only the
@@ -418,22 +550,88 @@ fn interpreter_unresolved_view(provider: &str) -> View {
         .into_view()
 }
 
-/// The Interpreter display text. `text/markdown` is shown as plain text in
-/// this proof surface rather than pulling in the markdown renderer; JSON is
-/// monospace; any other media type is prefixed with its type name.
-fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) -> View {
+/// Above this line count, interpreter prose is drawn as one block text node
+/// instead of one child widget per line.
+pub(super) const MAX_INTERPRETER_RENDERED_LINES: usize = 200;
+
+fn interpreter_line_count(body: &str) -> usize {
+    body.split('\n').count()
+}
+
+fn push_interpreter_plain_text(mut column: Div, body: &str, font: &str, size: f32) -> Div {
+    if interpreter_line_count(body) > MAX_INTERPRETER_RENDERED_LINES {
+        return column.child(
+            text(body.to_owned())
+                .font_family(font)
+                .text_size(size)
+                .line_height(LineHeight::Relative(LINE_EMBED))
+                .text_color(TEXT_MUTED)
+                .select_text(),
+        );
+    }
+    for line in body.split('\n') {
+        let line = line.trim_end_matches('\r');
+        let shown = if line.is_empty() { " " } else { line };
+        column = column.child(
+            text(shown.to_owned())
+                .font_family(font)
+                .text_size(size)
+                .line_height(LineHeight::Relative(LINE_EMBED))
+                .text_color(TEXT_MUTED)
+                .select_text(),
+        );
+    }
+    column
+}
+
+fn push_interpreter_markdown(mut column: Div, body: &str, titles: &TitleSet) -> Div {
+    if interpreter_line_count(body) > MAX_INTERPRETER_RENDERED_LINES {
+        let (sans, _) = super::super::fonts();
+        return push_interpreter_plain_text(column, body, sans.as_str(), 14.0_f32);
+    }
+    let (sans, _) = super::super::fonts();
+    for line in body.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            column = column.child(div().h(6.0_f32));
+        } else if let Some(heading) = markdown_heading(line) {
+            column = column.child(
+                text(heading.to_owned())
+                    .font_family(sans.as_str())
+                    .text_size(TYPE_SMALL)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT_MUTED)
+                    .select_text(),
+            );
+        } else {
+            column = column.child(embed_body_inline_view(line, titles));
+        }
+    }
+    column
+}
+
+/// The text of an ATX Markdown heading line (`## Title`), if the line is one.
+fn markdown_heading(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed[hashes..].strip_prefix(' ')?;
+    Some(rest.trim_end())
+}
+
+/// Render the Interpreter result in `displays[]` order. `text/plain` stays
+/// monospace, `text/markdown` uses the safe inline preview renderer, raster
+/// images become inline pictures with their `alt` label, and anything invalid
+/// falls back to a quiet row. An empty `displays` falls back to the pretty
+/// `data` JSON (or the legacy `body` + `language` pair).
+fn interpreter_body_view(
+    content: &EmbedContent,
+    titles: &TitleSet,
+    breakout: Option<Signal<f32>>,
+) -> View {
     let (sans, mono) = super::super::fonts();
-    let media_type = content.language.trim();
-    let is_json = media_type == "application/json";
-    let known = matches!(
-        media_type,
-        "" | "text/markdown" | "text/plain" | "application/json"
-    );
-    let font = if is_json {
-        mono.as_str()
-    } else {
-        sans.as_str()
-    };
     let mut column = breakout_padding(
         div()
             .flex()
@@ -450,25 +648,74 @@ fn interpreter_body_view(content: &EmbedContent, breakout: Option<Signal<f32>>) 
         16.0_f32,
         16.0_f32,
     );
-    if !known {
-        column = column.child(
-            text(media_type.to_owned())
-                .font_family(mono.as_str())
-                .text_size(TYPE_LABEL)
-                .text_color(TEXT_FAINT),
-        );
-    }
-    for line in content.body.split('\n') {
-        let line = line.trim_end_matches('\r');
-        let shown = if line.is_empty() { " " } else { line };
-        column = column.child(
-            text(shown.to_owned())
-                .font_family(font)
-                .text_size(if is_json { 12.5_f32 } else { 14.0_f32 })
-                .line_height(LineHeight::Relative(LINE_EMBED))
-                .text_color(TEXT_MUTED)
-                .select_text(),
-        );
+    if content.displays.is_empty() && !content.body.is_empty() {
+        let media_type = content.language.trim();
+        match media_type {
+            "text/markdown" => {
+                column = push_interpreter_markdown(column, &content.body, titles);
+            }
+            "" | "text/plain" | "application/json" => {
+                column =
+                    push_interpreter_plain_text(column, &content.body, mono.as_str(), 12.5_f32);
+            }
+            other => {
+                column = column.child(
+                    text(other.to_owned())
+                        .font_family(mono.as_str())
+                        .text_size(TYPE_LABEL)
+                        .text_color(TEXT_FAINT),
+                );
+                column =
+                    push_interpreter_plain_text(column, &content.body, sans.as_str(), 14.0_f32);
+            }
+        }
+    } else if content.displays.is_empty() {
+        let data = if content.data_text.trim().is_empty() {
+            "null".to_owned()
+        } else {
+            content.data_text.clone()
+        };
+        column = push_interpreter_plain_text(column, &data, mono.as_str(), 12.5_f32);
+    } else {
+        for display in &content.displays {
+            match display {
+                InterpreterDisplay::Text { media_type, text } => {
+                    if media_type == "text/markdown" {
+                        column = push_interpreter_markdown(column, text, titles);
+                    } else {
+                        column = push_interpreter_plain_text(column, text, mono.as_str(), 12.5_f32);
+                    }
+                }
+                InterpreterDisplay::Image { bytes, alt, .. } => {
+                    let max_height = inline_image_max_height().min(360.0_f32);
+                    let label = alt
+                        .clone()
+                        .filter(|alt| !alt.trim().is_empty())
+                        .unwrap_or_else(|| "画像".to_owned());
+                    column = column.child(
+                        img(ImageSource::Bytes(bytes.clone()))
+                            .max_w(Length::Percent(100.0))
+                            .max_h(max_height)
+                            .object_fit(ObjectFit::Contain)
+                            .access(move |access| access.label(label.clone())),
+                    );
+                }
+                InterpreterDisplay::Fallback {
+                    media_type,
+                    text: body,
+                } => {
+                    if !media_type.is_empty() {
+                        column = column.child(
+                            text(media_type.clone())
+                                .font_family(mono.as_str())
+                                .text_size(TYPE_LABEL)
+                                .text_color(TEXT_FAINT),
+                        );
+                    }
+                    column = push_interpreter_plain_text(column, body, sans.as_str(), 14.0_f32);
+                }
+            }
+        }
     }
     column
         .focusable()

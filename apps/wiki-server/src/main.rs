@@ -93,14 +93,14 @@ enum Command {
         read_all: bool,
         #[arg(long)]
         write_all: bool,
-        /// Request Interpreter `call` (default; use --no-call to omit).
+        /// Request Interpreter `call_patterns` (default; use --no-call to omit).
         #[arg(long)]
         no_call: bool,
-        /// Request Provider registration (default; use --no-provide to omit).
+        /// Request Provider `provide_patterns` (default; use --no-provide to omit).
         #[arg(long)]
         no_provide: bool,
-        /// Provider names to request; defaults to the three built-in Wiki
-        /// providers.
+        /// Provider namespace patterns to request; defaults to `wiki/*` (or
+        /// the single `--provider-name` when given).
         #[arg(long = "provide-name", value_delimiter = ',')]
         provide_name: Vec<String>,
         /// Register only one built-in Provider manifest instead of all three:
@@ -111,8 +111,9 @@ enum Command {
             conflicts_with = "no_provider"
         )]
         provider_name: Option<String>,
-        /// Do not register a Provider manifest. The requested provide_names
-        /// (all three built-ins by default) are still granted.
+        /// Do not register Provider manifests in the connection offer. The
+        /// requested provide_patterns are still granted for dynamic
+        /// registration on startup.
         #[arg(long)]
         no_provider: bool,
         /// Maximum wait for owner approval, in seconds.

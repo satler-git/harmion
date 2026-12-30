@@ -578,6 +578,7 @@ fn derive_target(operation: &str, body: &[u8]) -> Option<[u8; 32]> {
         "retire" | "confirm-retirement" | "dismiss-retirement" => body.try_into().ok(),
         "owner-revoke" => json_hex_field(body, "credential"),
         "interpreter-approve" => json_hex_field(body, "provider_id"),
+        "interpreter-revoke" => json_hex_field(body, "provider_id"),
         "change-grants" => json_hex_field(body, "app_id"),
         "connect-approve" => json_hex_field(body, "connection_id"),
         _ => None,

@@ -453,6 +453,15 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, request: Request, stop: &Atomi
     }
 }
 
+/// Local Interpreter RPCs are a bridge to the node App API. The node
+/// connection directory is read under a short store lock and the node call
+/// itself runs without the store mutex so a long `interpreter-call` or
+/// `interpreter-watch` never blocks other local RPCs or `interpreter-cancel`.
+fn interpreter_node_dir(state: &Arc<Mutex<State>>) -> RpcResult<PathBuf> {
+    let dir = state.lock().expect("state lock").node_dir();
+    dir.ok_or_else(|| RpcError::unsupported("Interpreter RPC requires a node-backed wiki-server"))
+}
+
 pub(super) fn dispatch_result(
     state: &Arc<Mutex<State>>,
     request: &Request,
@@ -543,6 +552,26 @@ pub(super) fn dispatch_result(
             let name = required_str(params, "name")?;
             let state = state.lock().expect("state lock");
             provider::call(&state, &name, params)
+        }
+        "interpreter-list" | "interpreter_list" => {
+            let dir = interpreter_node_dir(state)?;
+            crate::backend::interpreter_list(&dir)
+        }
+        "interpreter-describe" | "interpreter_describe" => {
+            let dir = interpreter_node_dir(state)?;
+            crate::backend::interpreter_describe(&dir, params)
+        }
+        "interpreter-watch" | "interpreter_watch" => {
+            let dir = interpreter_node_dir(state)?;
+            crate::backend::interpreter_watch(&dir, params)
+        }
+        "interpreter-call" | "interpreter_call" => {
+            let dir = interpreter_node_dir(state)?;
+            crate::backend::interpreter_call(&dir, params)
+        }
+        "interpreter-cancel" | "interpreter_cancel" => {
+            let dir = interpreter_node_dir(state)?;
+            crate::backend::interpreter_cancel(&dir, params)
         }
         "update_meta" => {
             let id = required_str(params, "id")?;

@@ -1,8 +1,8 @@
 # Interpreter v2 契約
 
-状態: 設計（実装着手版 v2.3）
+状態: 設計（実装済み v2.3）
 対象: Harmion ノード内の Interpreter 登録・発見・呼び出し仲介・Provider 接続・認可（v2）
-最終更新: 2026-12-29
+最終更新: 2026-12-30
 参照: `docs/core/requirements.md`、`docs/core/app-api.md`、`docs/core/node-management.md`、`docs/core/owner-auth.md`、`contracts/interpreter-v1.md`
 
 この文書は、Harmion ノード内で Interpreter の登録・発見・呼び出しを仲介する v2 契約を定める。
@@ -172,6 +172,7 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 * `input_schema` / `output_schema`: JSON Schema object（各符号化後 64 KiB 以下）。ノードは JSON object であることと上限のみ検査し、スキーマの解釈・バリデーションはクライアント／Provider 側の責務とする。
 * `examples`: 省略可（最大 8 件）。各要素は `summary`（1〜256 バイト）と `input`（JSON）。
 * `max_concurrency`: 省略可（1〜32、既定 8）。ノードはこの値を超えて同一 `provider_id` へ並行 `invoke` しない。
+* `default_timeout_ms` は設けない。タイムアウトは呼び出しごとの `timeout_ms`（§4.3）で指定し、manifest に既定値を持たせない。
 * `runtime`: 省略可の識別・デバッグ用メタデータ（`kind`: `"external_process" | "systemw_wasm"`、`instance_id`: 任意文字列 1〜128 バイト）。アプリによる自己申告であり、ノードは検証しない。セキュリティ保証と誤認されやすい隔離フラグ（`network_isolated` 等）は設けない。
 * manifest 全体は 160 KiB 以下。未知フィールドは拒否する。
 * **`manifest_digest` の算出**: 検証済み manifest を正規化 JSON（全オブジェクトのキーを **UTF-8 バイト昇順**＝ Rust の `BTreeMap<String, Value>` 標準順に統一・空白なし、省略可能フィールドは既定値展開せず入力の有無を保持）へ符号化し、その SHA-256（64 桁小文字 hex）を算出して登録・一覧・呼び出し結果に付与する。
@@ -234,6 +235,7 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
   }
   ```
 * `watch_epoch` はノード起動ごとに生成されるランダムな 32 バイト hex、`sequence` は起動内で単調増加する 10 進文字列。
+* `owner_app_name` は OAuth クライアントを持たないアプリでは `null` を許容する（`Option<String>`）。表示側は `null` の場合に `app_id` の短縮表示へフォールバックする。
 
 #### `POST /app/v1/interpreter-describe`
 
@@ -271,7 +273,7 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
   * `invocation_id`: 呼び出し元が生成する 32 バイト小文字 hex。省略時はノードが生成するが、**同期 HTTP 実行中に別リクエストから `interpreter-cancel` を行うには呼び出し元が採番して渡す**こと。同一アプリ内で現在実行中の `invocation_id` との重複は 409 `invocation_id_conflict`。
   * **認可チェック順とピン留め不一致の境界**: まず `provider`（名前）に対して呼び出し元アプリの `call_patterns` を検査し、権限外は存在漏洩を防ぐため 403 `forbidden`（または 404 `not_found`）とする。認可済みの名前に対してのみ、指定された `provider_id` / `manifest_digest`（ピン留め）が現在の `approved` 登録と一致しない場合に 409 `interpreter_mismatch` を返す。
     * **クライアント規約**: `interpreter-list` / `describe` で取得した manifest・スキーマを前提に呼び出すクライアント（HTTP MCP Server・Folio・`wiki-lsp` 等）は、**必ず取得済みの `provider_id` と `manifest_digest` を両方指定して呼び出し**、409 `interpreter_mismatch` を受けた場合は `describe` を取り直すこと。
-  * `input`: JSON 値（深さ 128・要素合計 32,768・符号化後 **256 KiB 以下**）。v1 の `contents` 引数および `interpreter-call-stream` は廃止する。
+  * `input`: JSON 値（省略時は `null`。深さ 128・要素合計 32,768・符号化後 **256 KiB 以下**）。v1 の `contents` 引数および `interpreter-call-stream` は廃止する。
   * `timeout_ms`: 100〜120,000 ms（省略時 10,000 ms）。
   * `no_cache`: 省略時 `false`。**Provider 内部のメモ化キャッシュを迂回して再計算させるヒント**（Folio の手動再実行など）。Subscribe の遅延を解消して最新の Harmion 状態へ追いつく保証（同期的な `frontier-wait` 相当）ではない。
 
@@ -455,9 +457,10 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 
 管理操作は App API ではなく管理プレーン（UDS / SSH stdio / Android in-process）で提供する。R2 操作は `enforce=1` で所有者 SSH 署名（SSHSIG）と `owner_audit` 記録を必須とする。
 
-* `interpreter-list` / `interpreter-describe`（R0）: 全アプリ・全状態（`pending` / `approved` / `superseded` / `unregistered` / `revoked`）と接続状態、`owner_app_id` / `owner_app_name`、および名前ごとの tombstone 状態を返す。
+* `interpreter-list` / `interpreter-describe`（R0）: 全アプリ・全状態（`pending` / `approved` / `superseded` / `unregistered` / `revoked`）と接続状態、`owner_app_id` / `owner_app_name`（OAuth クライアントを持たないアプリでは `null` 許容、表示側は `app_id` 短縮へフォールバック）、および名前ごとの tombstone 状態を返す。管理プレーンの `interpreter-list` は `{"providers": [...], "tombstones": ["..."]}` を返し、各 Provider 項目と `interpreter-describe` の結果に `tombstone`（その登録が `revoked` か）を含める。管理プレーンの `interpreter-describe` で `name` を指定した場合は、その名前の `approved` 登録を優先して代表 1 件を返し、該当する `approved` が存在しない場合は作成時刻が最新の登録 1 件を返す。
 * `interpreter-approve`（R2）: `{"provider_id": "hex32", "expected_manifest_digest": "hex32", "replace": false}`。
   * `pending` のみ対象（`superseded` / `unregistered` / `revoked` は不可）。
+  * `pending` 以外の状態（すでに `approved` 等）に対する `interpreter-approve` は冪等成功とせず、409 `interpreter_not_approved` で拒否する。
   * `expected_manifest_digest` が現在の登録の `manifest_digest` と一致しない場合は 409 `interpreter_mismatch` で拒否し、所有者に再確認させる（TOCTOU 対策）。
   * 同名の `approved` 登録が存在し `replace: false` なら 409 `interpreter_name_conflict`。`replace: true` なら既存を `superseded` にし、旧セッションへ `interpreter.detached`（`reason: "superseded"`, `draining: true`）を送る。
   * 対象名に `revoked` tombstone がある場合は TUI で「過去に revoke された名前の再許可」を明示表示し、承認成功時に tombstone を解除する。
@@ -466,6 +469,8 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 * **承認画面の委譲明示**: TUI / CLI の `connect-approve` および `change-grants` でワイルドカードパターン（`wiki/*` や `*`）を含む `provide_patterns` / `call_patterns` を承認する際、次を明示表示する。
   * `provide_patterns`: 「この名前空間に将来追加・更新される Provider を追加承認なしで提供可能にする」
   * `call_patterns`: 「この名前空間に将来追加される Provider を含め、各 Provider の登録元アプリが持つ `Read<Filter>` の範囲から算出された出力の受け取りを許可する」
+* **OAuth クライアントの grant 拡大**: 既存 OAuth クライアントの grant 拡大は、アプリからの再接続要求（`connect-start`）に対する所有者の `connect-approve` を経由する。`/app/v1/oauth-token` の認可コード交換・refresh は既存 grant の資格情報を発行するだけで、grant を拡大しない。
+* **`connect-approve` の `expected_manifest_digests`**: 置換を伴う承認で `expected_manifest_digests` を指定した場合、置換対象名のエントリが欠落していても 409 `interpreter_mismatch` として拒否する（未検証の置換を許可しない）。
 
 ## 7. 統合接続（`connect-start` version 3）
 
@@ -486,8 +491,11 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 ```
 
 * 未認証エンドポイントの DoS 緩和のため、**要求本文全体の上限は 512 KiB**、`providers` は最大 16 件までとする。多数の大きな manifest を登録するランタイム（`systemw` 等）は `providers: []` で接続承認を先に完了し、取得した資格情報で `interpreter-register` を 1 件ずつ呼ぶ運用とする。
+* `grants.write` を省略した場合は書き込み権限なしとして扱う。
 * `providers` 全件が `provide_patterns` に一致し、`reads ⊆ grants.read` を満たすことを検証する。
 * 既存の `connect-status`・`connect-cancel`・`connect-complete`・`POST /app/v1/oauth-token` の状態機械は `app-api.md` と同一。TUI の承認画面で既存占有名と衝突する場合は置換を明示確認し `replace: true` を送る。
+* `connect-approve` で既存占有名の置換（`replace: true`）を承認する場合、任意フィールド `expected_manifest_digests`（`name -> manifest_digest` マップ）を指定できる。指定時は各置換対象の `manifest_digest` 一致を検証し、不一致または置換対象名がマップに欠落している場合は 409 `interpreter_mismatch` を返す。
+* 既存 OAuth クライアントの grant 拡大（`Read` / `Write` の拡張や `provide_patterns` / `call_patterns` の追加）も、この `connect-approve` 経由でのみ行う。token endpoint は grant を変更しない。
 
 ## 8. エラーコード一覧（v2 追加・変更分）
 
@@ -499,6 +507,7 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 | 404 | `not_found` | Provider または invocation が不在・不可視 |
 | 409 | `interpreter_name_conflict` | 管理プレーン承認時に同名 `approved` が存在し `replace: false` |
 | 409 | `interpreter_mismatch` | 指定した `provider_id` / `manifest_digest`（または `expected_manifest_digest`）と現在登録が不一致 |
+| 409 | `interpreter_not_approved` | 管理プレーン承認対象が `pending` 以外（`approved` / `superseded` / `unregistered` / `revoked`） |
 | 409 | `invocation_id_conflict` | 同一アプリで実行中の `invocation_id` と重複 |
 | 409 | `interpreter_cancelled` | 呼び出し元によるキャンセル |
 | 413 | `interpreter_input_too_large` | 呼び出し本文または `input` 上限超過 |
@@ -513,6 +522,10 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 * **廃止**: `interpreter-call` の `contents` 引数（編集トークン押し込み）、`default_query`、`interpreter-call-stream`、`MAX_CALL_CONTENTS = 256`、boolean `call` / `provide` / `provide_names`、単数 `display`（テキスト 64 KiB 限定）、ブラウザ Provider・OAuth ticket・`manage_apps` 参照。
 * **追加**: 階層名前空間、対称な `provide_patterns` / `call_patterns`、C 案動的登録（OAuth 非失効）と `revoked` tombstone、`interpreter-unregister` / 管理プレーン `interpreter-revoke`、`interpreter-approve` の `expected_manifest_digest`、`interpreter-list`/`watch` の `watch_epoch`＋`sequence` 連携（可視範囲フィルタ）、`owner_app_id`/`owner_app_name` 開示、LSP/MCP 向け manifest 拡張、`displays` 配列（テキスト・ラスター画像、合計 32 MiB）、1 接続 WS 多重化と `manifest_digest` 結合、ノード発 `interpreter.detached`、ノード発行 `call_id`、Pong タイムアウト、グレースフル drain、呼び出し元採番 `invocation_id`、`provider_id` / `manifest_digest` ピン留め。
 * **一斉移行と正本文書の同時更新**: `node-management.md` D-68 と同様、v1 と v2 の長期二重運用は行わず、ノード・`harmion-client`・`wiki-server`・Folio Desktop を一斉に v2 へ切り替える。契約確定・実装切替と同時に、`docs/core/requirements.md` §7 および `docs/core/app-api.md` §5 に残る旧 v1 記述（「Provider に Read 権限を渡さない」「呼び出し元がスナップショットを渡す」等）も本契約に合わせて更新する。
+* **既存 DB 移行**: 既存 v1 DB（v25→v26）からの移行では次を適用する。
+  * **旧 v1 `interpreters` 行**: `approved` / `pending` 行はすべて `superseded` へ遷移させ（`revoked` tombstone は立てない）。v2 `decode_manifest` で読めない旧 manifest（`contract_version: 1`・`default_query` を含む等）は legacy decode を保持せず、最小限の有効な v2 `ProviderManifest` プレースホルダ（`contract_version: 2`、`reads: []`、`input_schema` / `output_schema` は `{"type":"object"}`）へ変換する。旧 `name` が v2 名前空間文法に適合しない場合は `legacy/<sanitized>` へ正規化し、`name` カラムと `contract_version` カラムも manifest に整合させる。
+  * **旧 grant の fail-closed 移行**: 旧 `provide = 1` かつ `app_provide_names` / `provide_names` が空の行は、v1 の「空＝毎回所有者承認」を v2 の「`*`＝自動承認」へ広げないよう `provide_patterns: []` へ変換する。具体的な名前が列挙されている場合のみ、v2 名前空間文法に適合する個別パターンへ変換し、不適合な旧名は除外する。`connection_requests` の旧 grant JSON も同じ規則で正規化する。
+  * **旧管理フラグ行**: 旧 `manage_apps = 1 OR manage_nodes = 1` のアプリ行は移行トランザクション内で直接失効させる（`revoked = 1`、grant を空にし `provide_patterns: []`・`call_patterns: []`、関連 `oauth_families` / `oauth_codes` を削除、関連 `interpreters` を `superseded` 化）。起動処理は v2 grant の形から旧管理行を推測しないため、正規に `read=all` / `write=all` / `provide_patterns=["*"]` / `call_patterns=["*"]` を持つ通常アプリは失効させない。
 
 ## 10. 設計根拠（Rationale / レビュー論点への回答）
 

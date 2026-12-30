@@ -12,9 +12,7 @@ use harmion_protocol::connect::{
     CONNECTION_TTL_SECONDS, ConnectionOffer, ConnectionStatus, MAX_PENDING_CONNECTIONS,
     decode_offer,
 };
-use harmion_protocol::interpreter::{
-    CONTRACT_VERSION, DefaultQuery, ProviderRegistration, ProviderStatus,
-};
+use harmion_protocol::interpreter::{CONTRACT_VERSION, ProviderManifest, ProviderStatus};
 use harmion_protocol::{FilterSpec, GrantSpec, LogEpoch};
 use harmion_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -78,18 +76,21 @@ fn identity() -> Identity {
         epoch: LogEpoch([1; 32]),
     }
 }
-fn manifest() -> ProviderRegistration {
+fn manifest() -> ProviderManifest {
     manifest_named("ledger/balance")
 }
-fn manifest_named(name: &str) -> ProviderRegistration {
-    ProviderRegistration {
-        name: name.into(),
+fn manifest_named(name: &str) -> ProviderManifest {
+    ProviderManifest {
         contract_version: CONTRACT_VERSION,
+        name: name.into(),
+        title: "Ledger balance".into(),
+        description: "Returns the balance for a ledger.".into(),
+        reads: vec!["ledger".into()],
         input_schema: json!({"type": "object"}),
         output_schema: json!({"type": "object"}),
-        default_query: Some(DefaultQuery {
-            kinds: vec!["ledger".into()],
-        }),
+        examples: None,
+        max_concurrency: None,
+        runtime: None,
     }
 }
 fn multi_offer(name: &str, provider_names: &[&str]) -> ConnectionOffer {
@@ -100,11 +101,9 @@ fn multi_offer(name: &str, provider_names: &[&str]) -> ConnectionOffer {
         grants: GrantSpec {
             read: Some(FilterSpec::All),
             write: None,
-            call: true,
-            provide: true,
-            provide_names: provider_names.iter().map(|name| (*name).into()).collect(),
+            provide_patterns: provider_names.iter().map(|name| (*name).into()).collect(),
+            call_patterns: vec!["wiki/*".into()],
         },
-        provider: None,
         providers: provider_names
             .iter()
             .map(|name| manifest_named(name))
@@ -120,17 +119,41 @@ fn offer(name: &str, provider: bool) -> ConnectionOffer {
         grants: GrantSpec {
             read: Some(FilterSpec::All),
             write: None,
-            call: true,
-            provide: provider,
-            provide_names: if provider {
-                vec!["ledger/balance".into()]
+            provide_patterns: if provider {
+                vec!["ledger/*".into()]
             } else {
                 Vec::new()
             },
+            call_patterns: vec!["ledger/*".into()],
         },
-        provider: provider.then(manifest),
-        providers: Vec::new(),
+        providers: if provider {
+            vec![manifest()]
+        } else {
+            Vec::new()
+        },
         provider_replace: false,
+    }
+}
+
+fn allow() -> connect::ApprovalOptions<'static> {
+    connect::ApprovalOptions {
+        allow: true,
+        ..Default::default()
+    }
+}
+
+fn allow_replace() -> connect::ApprovalOptions<'static> {
+    connect::ApprovalOptions {
+        allow: true,
+        replace: true,
+        ..Default::default()
+    }
+}
+
+fn deny() -> connect::ApprovalOptions<'static> {
+    connect::ApprovalOptions {
+        allow: false,
+        ..Default::default()
     }
 }
 
@@ -157,9 +180,7 @@ fn integrated_connection_grants_app_and_provider_and_issues_tokens() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         started.id,
-        true,
-        false,
-        None,
+        allow(),
     )
     .unwrap();
     assert_eq!(approved.status, ConnectionStatus::Approved);
@@ -172,6 +193,7 @@ fn integrated_connection_grants_app_and_provider_and_issues_tokens() {
             provider
         )
         .unwrap()
+        .registration
         .status,
         ProviderStatus::Approved
     );
@@ -184,12 +206,8 @@ fn integrated_connection_grants_app_and_provider_and_issues_tokens() {
             .unwrap();
     let permissions = access::permissions(&mut t.store, &tokens.access, t.host.now).unwrap();
     assert_eq!(permissions.read, Some(Filter::All));
-    assert!(permissions.call);
-    assert!(permissions.provide);
-    assert_eq!(
-        permissions.provide_names,
-        ["ledger/balance".to_string()].into()
-    );
+    assert_eq!(permissions.call_patterns, ["ledger/*"]);
+    assert_eq!(permissions.provide_patterns, ["ledger/*"]);
     assert!(matches!(
         connect::complete(&mut t.store, &mut t.host, started.id, started.secret),
         Err(Error::ConnectionCompleted)
@@ -209,9 +227,7 @@ fn connection_denial_and_expiry_are_terminal() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         denied.id,
-        false,
-        false,
-        None,
+        deny(),
     )
     .unwrap();
     assert!(matches!(
@@ -276,9 +292,7 @@ fn only_the_request_secret_can_withdraw_a_pending_connection() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         approved.id,
-        true,
-        false,
-        None,
+        allow(),
     )
     .unwrap();
     assert!(!connect::cancel(&mut t.store, approved.id, approved.secret).unwrap());
@@ -298,9 +312,7 @@ fn provider_replacement_requires_explicit_owner_approval() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         first.id,
-        true,
-        false,
-        None,
+        allow(),
     )
     .unwrap();
     let first_provider = first_approval.provider.unwrap();
@@ -313,9 +325,7 @@ fn provider_replacement_requires_explicit_owner_approval() {
             &mut t.host,
             harmion_node::access::Actor::Owner,
             second.id,
-            true,
-            false,
-            None
+            allow(),
         ),
         Err(Error::InterpreterNameConflict)
     ));
@@ -324,9 +334,7 @@ fn provider_replacement_requires_explicit_owner_approval() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         second.id,
-        true,
-        true,
-        None,
+        allow_replace(),
     )
     .unwrap();
     assert_eq!(second_approval.replaced, Some(first_provider));
@@ -338,6 +346,7 @@ fn provider_replacement_requires_explicit_owner_approval() {
             first_provider
         )
         .unwrap()
+        .registration
         .status,
         ProviderStatus::Superseded
     );
@@ -361,9 +370,7 @@ fn multi_provider_connection_registers_all_and_persists_ids() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         started.id,
-        true,
-        false,
-        None,
+        allow(),
     )
     .unwrap();
     let providers = approved.providers.clone();
@@ -380,6 +387,7 @@ fn multi_provider_connection_registers_all_and_persists_ids() {
                 *provider
             )
             .unwrap()
+            .registration
             .status,
             ProviderStatus::Approved
         );
@@ -419,9 +427,7 @@ fn one_provider_name_conflict_rejects_the_whole_multi_provider_request() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         first.id,
-        true,
-        false,
-        None,
+        allow(),
     )
     .unwrap()
     .provider
@@ -439,9 +445,7 @@ fn one_provider_name_conflict_rejects_the_whole_multi_provider_request() {
             &mut t.host,
             harmion_node::access::Actor::Owner,
             second.id,
-            true,
-            false,
-            None
+            allow(),
         ),
         Err(Error::InterpreterNameConflict)
     ));
@@ -449,16 +453,14 @@ fn one_provider_name_conflict_rejects_the_whole_multi_provider_request() {
     let registrations =
         registry::list(&mut t.store, harmion_node::access::Actor::Owner, t.host.now).unwrap();
     assert_eq!(registrations.len(), 1);
-    assert_eq!(registrations[0].provider, first_provider);
+    assert_eq!(registrations[0].registration.provider, first_provider);
 
     let approved = connect::approve(
         &mut t.store,
         &mut t.host,
         harmion_node::access::Actor::Owner,
         second.id,
-        true,
-        true,
-        None,
+        allow_replace(),
     )
     .unwrap();
     assert_eq!(approved.providers.len(), 2);
@@ -466,10 +468,15 @@ fn one_provider_name_conflict_rejects_the_whole_multi_provider_request() {
 }
 
 #[test]
-fn legacy_single_object_manifest_row_still_approves_and_completes() {
+fn legacy_v25_single_object_manifest_row_is_pruned_on_migration() {
     let mut t = Test::new();
     let started = connect::start(&mut t.store, &mut t.host, offer("Legacy", true)).unwrap();
-    let sql = rusqlite::Connection::open(t.path.join("node.db")).unwrap();
+    let path = t.path.join("node.db");
+    drop(std::mem::replace(
+        &mut t.store,
+        SqliteStore::open(":memory:", identity()).unwrap(),
+    ));
+    let sql = rusqlite::Connection::open(&path).unwrap();
     sql.execute(
         "UPDATE connection_requests SET provider_manifest=?2,providers='[]' WHERE id=?1",
         rusqlite::params![
@@ -478,33 +485,13 @@ fn legacy_single_object_manifest_row_still_approves_and_completes() {
         ],
     )
     .unwrap();
+    sql.execute_batch("PRAGMA user_version=25;").unwrap();
     drop(sql);
 
-    let approved = connect::approve(
-        &mut t.store,
-        &mut t.host,
-        harmion_node::access::Actor::Owner,
-        started.id,
-        true,
-        false,
-        None,
-    )
-    .unwrap();
-    let provider = approved.provider.unwrap();
-    // Pre-v18 rows have no Provider ID array; completion falls back to `provider`.
-    let sql = rusqlite::Connection::open(t.path.join("node.db")).unwrap();
-    sql.execute(
-        "UPDATE connection_requests SET providers='[]' WHERE id=?1",
-        rusqlite::params![started.id.0.as_slice()],
-    )
-    .unwrap();
-    drop(sql);
-
-    let completion =
-        connect::complete(&mut t.store, &mut t.host, started.id, started.secret).unwrap();
-    assert_eq!(completion.providers, vec![provider]);
-    assert_eq!(completion.provider, Some(provider));
-    assert_eq!(completion.provider_name.as_deref(), Some("ledger/balance"));
+    t.store = SqliteStore::open(&path, identity()).unwrap();
+    let listed =
+        connect::list(&mut t.store, harmion_node::access::Actor::Owner, t.host.now).unwrap();
+    assert!(listed.iter().all(|request| request.id != started.id));
 }
 
 #[test]
@@ -530,7 +517,7 @@ fn schema_v17_database_upgrades_and_keeps_existing_connection_rows() {
     let version: i64 = sql
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
     let columns: i64 = sql
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('connection_requests') WHERE name='providers'",
@@ -563,9 +550,11 @@ fn approval_can_set_an_app_deadline() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         started.id,
-        true,
-        false,
-        Some(deadline),
+        connect::ApprovalOptions {
+            allow: true,
+            expires_at: Some(deadline),
+            ..Default::default()
+        },
     )
     .unwrap();
     let app = approved.app.expect("approved app");
@@ -581,9 +570,11 @@ fn approval_can_set_an_app_deadline() {
             &mut t.host,
             harmion_node::access::Actor::Owner,
             other.id,
-            true,
-            false,
-            Some(now - 1),
+            connect::ApprovalOptions {
+                allow: true,
+                expires_at: Some(now - 1),
+                ..Default::default()
+            },
         ),
         Err(Error::InvalidRequest)
     ));
@@ -636,9 +627,7 @@ fn connection_code_is_single_use_and_expires_after_sixty_seconds() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         started.id,
-        true,
-        false,
-        None,
+        allow(),
     )
     .unwrap();
     let completion =
@@ -664,9 +653,7 @@ fn replaying_a_consumed_connection_code_revokes_the_family() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         started.id,
-        true,
-        false,
-        None,
+        allow(),
     )
     .unwrap();
     let completion =
@@ -678,8 +665,7 @@ fn replaying_a_consumed_connection_code_revokes_the_family() {
         access::permissions(&mut t.store, &tokens.access, t.host.now).unwrap(),
         Grants {
             read: Some(Filter::All),
-            call: true,
-            provide: false,
+            call_patterns: vec!["ledger/*".into()],
             ..Grants::default()
         }
     );
@@ -711,9 +697,7 @@ fn replaying_an_expired_consumed_connection_code_still_revokes_the_family() {
         &mut t.host,
         harmion_node::access::Actor::Owner,
         started.id,
-        true,
-        false,
-        None,
+        allow(),
     )
     .unwrap();
     let completion =
@@ -738,91 +722,40 @@ fn replaying_an_expired_consumed_connection_code_still_revokes_the_family() {
 }
 
 #[test]
-fn oauth_access_tokens_for_management_grants_never_authenticate() {
+fn oauth_access_tokens_authenticate_with_pattern_grants() {
     use harmion_node::access::App;
     use harmion_protocol::AppId;
 
     let mut t = Test::new();
     let now = t.host.now;
-    let cases = [
-        (
-            "manage-apps",
-            Credential::from_bytes([41; 32]),
-            AppId([51; 32]),
-            Grants {
-                manage_apps: true,
-                ..Grants::default()
-            },
-        ),
-        (
-            "manage-nodes",
-            Credential::from_bytes([42; 32]),
-            AppId([52; 32]),
-            Grants {
-                manage_nodes: true,
-                ..Grants::default()
-            },
-        ),
-    ];
-    for (label, credential, app_id, grants) in cases {
-        let access_verifier = credential.verifier();
-        let app_verifier = app_id.0;
-        let family = app_id.0;
-        t.store
-            .transaction(move |tx| {
-                tx.insert_app(&App {
-                    id: app_id,
-                    verifier: app_verifier,
-                    expires_at: i64::MAX,
-                    revoked: false,
-                    grants,
-                })?;
-                tx.put_oauth_client(&harmion_node::oauth::Client {
-                    id: app_id,
-                    name: "oauth-test".into(),
-                    redirect: String::new(),
-                })?;
-                tx.put_oauth_family(family, app_id, i64::MAX)?;
-                tx.put_oauth_access(access_verifier, family, now + 60_000_000)
-            })
-            .unwrap();
-        assert!(
-            matches!(
-                access::permissions(&mut t.store, &credential, now),
-                Err(Error::Unauthenticated)
-            ),
-            "{label} OAuth token must not authenticate"
-        );
-    }
-
-    // A non-management OAuth app still authenticates through the same path.
     let credential = Credential::from_bytes([43; 32]);
     let verifier = credential.verifier();
+    let app_id = AppId([53; 32]);
     t.store
         .transaction(move |tx| {
             tx.insert_app(&App {
-                id: AppId([53; 32]),
+                id: app_id,
                 verifier: [53; 32],
                 expires_at: i64::MAX,
                 revoked: false,
                 grants: Grants {
                     read: Some(Filter::All),
+                    provide_patterns: vec!["wiki/*".into()],
+                    call_patterns: vec!["ledger/*".into()],
                     ..Grants::default()
                 },
             })?;
             tx.put_oauth_client(&harmion_node::oauth::Client {
-                id: AppId([53; 32]),
+                id: app_id,
                 name: "oauth-control".into(),
                 redirect: String::new(),
             })?;
-            tx.put_oauth_family([53; 32], AppId([53; 32]), i64::MAX)?;
+            tx.put_oauth_family([53; 32], app_id, i64::MAX)?;
             tx.put_oauth_access(verifier, [53; 32], now + 60_000_000)
         })
         .unwrap();
-    assert_eq!(
-        access::permissions(&mut t.store, &credential, now)
-            .unwrap()
-            .read,
-        Some(Filter::All)
-    );
+    let permissions = access::permissions(&mut t.store, &credential, now).unwrap();
+    assert_eq!(permissions.read, Some(Filter::All));
+    assert_eq!(permissions.provide_patterns, ["wiki/*"]);
+    assert_eq!(permissions.call_patterns, ["ledger/*"]);
 }

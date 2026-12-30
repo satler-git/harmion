@@ -1,3 +1,4 @@
+use crate::display;
 use crate::tui::state::{
     Key, Mode, Outcome, Pending, Row, RowAction, Screen, TextPurpose, UiState,
 };
@@ -110,7 +111,7 @@ impl App {
                 }
             }
             Err(error) => {
-                self.state.set_error(error);
+                self.state.set_error(display::format_error(error.as_ref()));
                 self.state.selected = 0;
             }
         }
@@ -122,6 +123,7 @@ impl App {
                 let connections = self.management.call("connect-list", &[]).await?;
                 let providers = self.management.call("interpreter-list", &[]).await?;
                 let approved_names = approved_provider_names(&providers);
+                let tombstoned_names = display::tombstones(&providers);
                 let mut rows = Vec::new();
                 if let Some(list) = connections["connections"].as_array() {
                     for connection in list {
@@ -133,36 +135,48 @@ impl App {
                             .as_str()
                             .unwrap_or("")
                             .to_owned();
-                        let name = connection["name"].as_str().unwrap_or("?").to_owned();
-                        let provider_names = connection["provider_names"]
-                            .as_array()
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .filter_map(Json::as_str)
-                                    .map(str::to_owned)
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
+                        let name =
+                            display::sanitize_untrusted(connection["name"].as_str().unwrap_or("?"));
+                        let provider_names = display::connection_provider_names(connection);
+                        let display_provider_names = provider_names
+                            .iter()
+                            .map(|name| display::sanitize_untrusted(name))
+                            .collect::<Vec<_>>();
+                        let expected_manifest_digests =
+                            display::expected_manifest_digests(&provider_names, &providers);
                         let replace = provider_names
                             .iter()
-                            .any(|name| approved_names.contains(name));
+                            .any(|name| approved_names.contains(name))
+                            || !expected_manifest_digests.is_empty();
+                        let tombstoned = provider_names
+                            .iter()
+                            .any(|name| tombstoned_names.contains(name));
+                        let offer_display = display::format_connection_offer(connection);
+                        let detail = connection_detail(offer_display.clone(), tombstoned);
+                        let status = display::sanitize_untrusted(&status);
                         rows.push(Row {
                             title: format!("[接続] {}  {status}", name),
                             subtitle: format!(
                                 "{}…  provider: {}",
-                                id.chars().take(16).collect::<String>(),
-                                if provider_names.is_empty() {
+                                display::sanitize_untrusted(&id)
+                                    .chars()
+                                    .take(16)
+                                    .collect::<String>(),
+                                if display_provider_names.is_empty() {
                                     "-".into()
                                 } else {
-                                    provider_names.join(", ")
+                                    display_provider_names.join(", ")
                                 }
                             ),
+                            detail,
                             action: RowAction::Connection {
                                 connection_id: id,
                                 name,
                                 status,
                                 replace,
+                                offer_display,
+                                expected_manifest_digests,
+                                tombstoned,
                             },
                         });
                     }
@@ -174,24 +188,49 @@ impl App {
                             continue;
                         }
                         let id = provider["provider_id"].as_str().unwrap_or("").to_owned();
-                        let name = provider["name"].as_str().unwrap_or("?").to_owned();
-                        let replace = approved_names.contains(&name);
+                        let raw_name = provider["name"].as_str().unwrap_or("?");
+                        let name = display::sanitize_untrusted(raw_name);
+                        let replace = approved_names.contains(raw_name);
+                        let manifest_digest = provider["manifest_digest"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        let tombstoned =
+                            provider["tombstone"] == true || tombstoned_names.contains(raw_name);
+                        let mut detail = display::format_provider_summary(provider);
+                        if tombstoned {
+                            detail.push('\n');
+                            detail.push_str(display::APPROVE_TOMBSTONE_NOTICE);
+                        }
+                        let status = display::sanitize_untrusted(&status);
                         rows.push(Row {
                             title: format!("[Provider] {}  {status}", name),
                             subtitle: format!(
-                                "{}…  承認待ち",
-                                id.chars().take(16).collect::<String>()
+                                "{}…  owner={} digest={}…{}",
+                                display::sanitize_untrusted(&id)
+                                    .chars()
+                                    .take(16)
+                                    .collect::<String>(),
+                                display::owner_display(provider),
+                                display::short_id(&manifest_digest),
+                                if tombstoned { "  [tombstone]" } else { "" }
                             ),
+                            detail,
                             action: RowAction::Provider {
                                 provider_id: id,
                                 name,
                                 status,
                                 replace,
+                                manifest_digest,
+                                tombstoned,
                             },
                         });
                     }
                 }
-                Ok((rows, "承認待ちの接続とProvider。Enter で操作。".into()))
+                Ok((
+                    rows,
+                    "承認待ちの接続とProvider。Enter で承認/拒否、v で revoke、i で詳細。".into(),
+                ))
             }
             Screen::Nodes => {
                 let members = self.management.call("members", &[]).await?;
@@ -199,13 +238,16 @@ impl App {
                 if let Some(list) = members["members"].as_array() {
                     for member in list {
                         let node = member["node_id"].as_str().unwrap_or("").to_owned();
-                        let state = member["state"].as_str().unwrap_or("").to_owned();
+                        let state =
+                            display::sanitize_untrusted(member["state"].as_str().unwrap_or(""));
+                        let node_display = display::sanitize_untrusted(&node);
                         rows.push(Row {
                             title: format!(
                                 "ノード {}…  [{state}]",
-                                node.chars().take(16).collect::<String>()
+                                node_display.chars().take(16).collect::<String>()
                             ),
-                            subtitle: node.clone(),
+                            subtitle: node_display,
+                            detail: String::new(),
                             action: RowAction::Member {
                                 node_id: node,
                                 state,
@@ -218,16 +260,20 @@ impl App {
                         let id = item["certificate_id"].as_str().unwrap_or("").to_owned();
                         let issuer = item["issuer"].as_str().unwrap_or("").to_owned();
                         let target = item["target"].as_str().unwrap_or("").to_owned();
+                        let id_display = display::sanitize_untrusted(&id);
+                        let issuer_display = display::sanitize_untrusted(&issuer);
+                        let target_display = display::sanitize_untrusted(&target);
                         rows.push(Row {
                             title: format!(
                                 "[保留退役] 対象 {}…",
-                                target.chars().take(16).collect::<String>()
+                                target_display.chars().take(16).collect::<String>()
                             ),
                             subtitle: format!(
                                 "証明 {}… 発行者 {}…",
-                                id.chars().take(12).collect::<String>(),
-                                issuer.chars().take(12).collect::<String>()
+                                id_display.chars().take(12).collect::<String>(),
+                                issuer_display.chars().take(12).collect::<String>()
                             ),
+                            detail: String::new(),
                             action: RowAction::PendingRetirement {
                                 certificate_id: id,
                                 target,
@@ -244,6 +290,8 @@ impl App {
             Screen::Apps => {
                 let apps = self.management.call("apps", &[]).await?;
                 let providers = self.management.call("interpreter-list", &[]).await?;
+                let tombstoned_names = display::tombstones(&providers);
+                let approved_names = approved_provider_names(&providers);
                 let mut rows = Vec::new();
                 if let Some(list) = apps["apps"].as_array() {
                     for app in list {
@@ -251,16 +299,20 @@ impl App {
                             continue;
                         }
                         let id = app["app_id"].as_str().unwrap_or("").to_owned();
-                        let name = app["name"].as_str().unwrap_or("-");
+                        let name = display::sanitize_untrusted(app["name"].as_str().unwrap_or("-"));
+                        let id_display = display::sanitize_untrusted(&id);
                         let revoked = app["revoked"] == true;
+                        let grants_display = display::format_grant_json(&app["grants"]);
+                        let grants_brief = display::format_grant_brief(&app["grants"]);
                         rows.push(Row {
                             title: format!(
                                 "アプリ {}  {}  {}",
-                                id.chars().take(16).collect::<String>(),
+                                id_display.chars().take(16).collect::<String>(),
                                 name,
                                 if revoked { "失効" } else { "有効" }
                             ),
-                            subtitle: format!("grants: {}", app["grants"]),
+                            subtitle: format!("grants: {grants_brief}"),
+                            detail: format!("grants:\n{grants_display}"),
                             action: RowAction::App {
                                 app_id: id,
                                 app: app.clone(),
@@ -269,27 +321,62 @@ impl App {
                     }
                 }
                 if let Some(list) = providers["providers"].as_array() {
-                    let approved_names = approved_provider_names(&providers);
                     for provider in list {
                         let id = provider["provider_id"].as_str().unwrap_or("").to_owned();
-                        let name = provider["name"].as_str().unwrap_or("?");
-                        let status = provider["status"].as_str().unwrap_or("");
-                        let replace = status == "pending" && approved_names.contains(name);
+                        let raw_name = provider["name"].as_str().unwrap_or("?");
+                        let raw_status = provider["status"].as_str().unwrap_or("");
+                        let name = display::sanitize_untrusted(raw_name);
+                        let status = display::sanitize_untrusted(raw_status);
+                        let replace = raw_status == "pending" && approved_names.contains(raw_name);
+                        let manifest_digest = provider["manifest_digest"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        let tombstoned =
+                            provider["tombstone"] == true || tombstoned_names.contains(raw_name);
+                        let reads = provider["reads"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Json::as_str)
+                                    .map(display::sanitize_untrusted)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .filter(|reads| !reads.is_empty())
+                            .unwrap_or_else(|| "なし".into());
+                        let mut detail = display::format_provider_summary(provider);
+                        if tombstoned {
+                            detail.push('\n');
+                            detail.push_str(display::APPROVE_TOMBSTONE_NOTICE);
+                        }
                         rows.push(Row {
                             title: format!("[Provider] {}  {status}", name),
-                            subtitle: format!("{}…", id.chars().take(16).collect::<String>()),
+                            subtitle: format!(
+                                "owner={} digest={}… reads={} max_concurrency={} connected={}{}",
+                                display::owner_display(provider),
+                                display::short_id(&manifest_digest),
+                                reads,
+                                provider["max_concurrency"].as_u64().unwrap_or(0),
+                                provider["connected"] == true,
+                                if tombstoned { "  [tombstone]" } else { "" }
+                            ),
+                            detail,
                             action: RowAction::Provider {
                                 provider_id: id,
-                                name: name.to_owned(),
-                                status: status.to_owned(),
+                                name,
+                                status,
                                 replace,
+                                manifest_digest,
+                                tombstoned,
                             },
                         });
                     }
                 }
                 Ok((
                     rows,
-                    "アプリを選んで Enter すると grants JSON を $EDITOR で編集できます。".into(),
+                    "アプリを選んで Enter すると grants JSON を $EDITOR で編集できます。Provider は Enter で承認、v で revoke、i で詳細。".into(),
                 ))
             }
             Screen::Owner => {
@@ -300,18 +387,26 @@ impl App {
                 if let Some(list) = status["credentials"].as_array() {
                     for credential in list {
                         let id = credential["id"].as_str().unwrap_or("").to_owned();
-                        let label = credential["label"].as_str().unwrap_or("").to_owned();
+                        let label =
+                            display::sanitize_untrusted(credential["label"].as_str().unwrap_or(""));
                         let revoked = credential["revoked"] == true;
-                        let last = credential["last_used_at"].as_str().unwrap_or("-");
+                        let last = display::sanitize_untrusted(
+                            credential["last_used_at"].as_str().unwrap_or("-"),
+                        );
+                        let id_display = display::sanitize_untrusted(&id);
+                        let fingerprint = display::sanitize_untrusted(
+                            credential["fingerprint"].as_str().unwrap_or(""),
+                        );
                         rows.push(Row {
                             title: format!(
                                 "{}の鍵 {}  {}  {}",
                                 label,
-                                id.chars().take(16).collect::<String>(),
-                                credential["fingerprint"].as_str().unwrap_or(""),
+                                id_display.chars().take(16).collect::<String>(),
+                                fingerprint,
                                 if revoked { "失効" } else { "有効" }
                             ),
                             subtitle: format!("最終使用: {last}"),
+                            detail: String::new(),
                             action: RowAction::Credential {
                                 credential_id: id,
                                 label,
@@ -322,23 +417,34 @@ impl App {
                 let audit_entries = status["audit"].as_array();
                 if let Some(entries) = audit_entries {
                     for entry in entries.iter().rev() {
-                        let seq = entry["seq"].as_str().unwrap_or("");
-                        let operation = entry["operation"].as_str().unwrap_or("");
-                        let result = entry["result"].as_str().unwrap_or("");
-                        let at = entry["at"].as_str().unwrap_or("");
-                        let actor = entry["actor"].as_str().unwrap_or("");
-                        let target = entry["target"].as_str().unwrap_or("-");
+                        let seq = display::sanitize_untrusted(entry["seq"].as_str().unwrap_or(""));
+                        let operation =
+                            display::sanitize_untrusted(entry["operation"].as_str().unwrap_or(""));
+                        let result =
+                            display::sanitize_untrusted(entry["result"].as_str().unwrap_or(""));
+                        let at = display::sanitize_untrusted(entry["at"].as_str().unwrap_or(""));
+                        let actor =
+                            display::sanitize_untrusted(entry["actor"].as_str().unwrap_or(""));
+                        let target =
+                            display::sanitize_untrusted(entry["target"].as_str().unwrap_or("-"));
                         let details = format!(
                             "#{seq} {operation} -> {result}\n時刻: {at}\n実行者: {actor}\n対象: {target}\n引数: {}\ncredential: {}\nchallenge: {}\nsession: {}\nentry_hash: {}",
-                            entry["args_sha256"].as_str().unwrap_or("-"),
-                            entry["credential"].as_str().unwrap_or("-"),
-                            entry["challenge"].as_str().unwrap_or("-"),
-                            entry["session"].as_str().unwrap_or("-"),
-                            entry["entry_hash"].as_str().unwrap_or("-"),
+                            display::sanitize_untrusted(
+                                entry["args_sha256"].as_str().unwrap_or("-")
+                            ),
+                            display::sanitize_untrusted(
+                                entry["credential"].as_str().unwrap_or("-")
+                            ),
+                            display::sanitize_untrusted(entry["challenge"].as_str().unwrap_or("-")),
+                            display::sanitize_untrusted(entry["session"].as_str().unwrap_or("-")),
+                            display::sanitize_untrusted(
+                                entry["entry_hash"].as_str().unwrap_or("-")
+                            ),
                         );
                         rows.push(Row {
                             title: format!("[監査] #{seq} {operation} -> {result}"),
                             subtitle: format!("{at} {actor} 対象 {target}"),
+                            detail: String::new(),
                             action: RowAction::Audit { details },
                         });
                     }
@@ -387,7 +493,10 @@ impl App {
                     self.content_search_next = page.next;
                     self.content_next = None;
                     let rows = page.items.iter().map(search_row).collect();
-                    return Ok((rows, format!("検索: {query}")));
+                    return Ok((
+                        rows,
+                        format!("検索: {}", display::sanitize_untrusted(&query)),
+                    ));
                 }
                 let page = self.management.query(Condition::And(vec![]), 32).await?;
                 let views = decode_page(&page)?;
@@ -405,6 +514,7 @@ impl App {
                             .chars()
                             .take(48)
                             .collect::<String>();
+                        let preview = display::sanitize_untrusted(&preview);
                         Row {
                             title: format!(
                                 "{}  {}",
@@ -420,6 +530,7 @@ impl App {
                                     "競合あり"
                                 }
                             ),
+                            detail: String::new(),
                             action: RowAction::Content { content: id },
                         }
                     })
@@ -448,6 +559,7 @@ impl App {
                 .chars()
                 .take(48)
                 .collect::<String>();
+            let preview = display::sanitize_untrusted(&preview);
             self.state.rows.push(Row {
                 title: format!(
                     "{}  {}",
@@ -455,6 +567,7 @@ impl App {
                     preview
                 ),
                 subtitle: "続き".into(),
+                detail: String::new(),
                 action: RowAction::Content { content: id },
             });
         }
@@ -484,12 +597,15 @@ impl App {
                 connection_id,
                 allow,
                 replace,
+                expected_manifest_digests,
             } => {
+                let expected_manifest_digests = replace.then_some(expected_manifest_digests);
                 let body = serde_json::to_vec(&ConnectionApproval {
                     connection_id,
                     allow,
                     replace,
                     expires_at: None,
+                    expected_manifest_digests,
                 })?;
                 let _ = self.owner_call("connect-approve", &body, None).await?;
                 Ok(if allow {
@@ -500,15 +616,42 @@ impl App {
             }
             Pending::ApproveProvider {
                 provider_id,
+                name,
+                expected_manifest_digest,
                 replace,
+                tombstoned,
             } => {
-                let body =
-                    serde_json::to_vec(&json!({"provider_id": provider_id, "replace": replace}))?;
-                let target = protocol::unhex::<32>(&provider_id)?;
+                let provider = protocol::unhex::<32>(&provider_id)?;
+                let request = protocol::interpreter::InterpreterApproveRequest {
+                    provider_id: protocol::interpreter::ProviderId(provider),
+                    expected_manifest_digest,
+                    replace,
+                };
+                protocol::interpreter::validate_interpreter_approve_request(&request)
+                    .map_err(|_| "Provider 承認要求が不正です")?;
+                let body = serde_json::to_vec(&request)?;
                 let _ = self
-                    .owner_call("interpreter-approve", &body, Some(target))
+                    .owner_call("interpreter-approve", &body, Some(provider))
                     .await?;
-                Ok("Providerを承認しました".into())
+                let name = display::sanitize_untrusted(&name);
+                Ok(if tombstoned {
+                    format!("Provider「{name}」を承認し、名前の tombstone を解除しました")
+                } else {
+                    format!("Provider「{name}」を承認しました")
+                })
+            }
+            Pending::RevokeProvider { provider_id, name } => {
+                let provider = protocol::unhex::<32>(&provider_id)?;
+                let body = serde_json::to_vec(&protocol::interpreter::InterpreterRevokeRequest {
+                    provider_id: protocol::interpreter::ProviderId(provider),
+                })?;
+                let _ = self
+                    .owner_call("interpreter-revoke", &body, Some(provider))
+                    .await?;
+                let name = display::sanitize_untrusted(&name);
+                Ok(format!(
+                    "Provider「{name}」を revoke しました。名前「{name}」に tombstone が立ち、同名の再登録は承認待ち (pending) になります"
+                ))
             }
             Pending::RetireNode { node_id } => {
                 let id: [u8; 32] = protocol::unhex(&node_id)?;
@@ -551,7 +694,7 @@ impl App {
                 Ok(if result["recovery_code"].is_string() {
                     format!(
                         "所有者鍵を登録しました。回復コード: {}",
-                        result["recovery_code"].as_str().unwrap_or("")
+                        display::sanitize_untrusted(result["recovery_code"].as_str().unwrap_or(""))
                     )
                 } else {
                     "所有者鍵を登録しました".into()
@@ -567,7 +710,7 @@ impl App {
                 let result = self.owner_call("owner-rotate-recovery", &[], None).await?;
                 Ok(format!(
                     "新しい回復コード: {}",
-                    result["recovery_code"].as_str().unwrap_or("")
+                    display::sanitize_untrusted(result["recovery_code"].as_str().unwrap_or(""))
                 ))
             }
             Pending::RecoverOwner {
@@ -588,7 +731,7 @@ impl App {
                 let result = self.management.call("owner-recover", &body).await?;
                 Ok(format!(
                     "所有者を回復しました。新しい回復コード: {}",
-                    result["recovery_code"].as_str().unwrap_or("")
+                    display::sanitize_untrusted(result["recovery_code"].as_str().unwrap_or(""))
                 ))
             }
             Pending::Export { path } => {
@@ -627,7 +770,7 @@ impl App {
                 self.load().await;
             }
             Err(error) => {
-                self.state.set_error(error);
+                self.state.set_error(display::format_error(error.as_ref()));
             }
         }
     }
@@ -712,7 +855,7 @@ impl App {
         let conflict = match self.management.inspect(content).await {
             Ok(view) => view,
             Err(error) => {
-                self.state.set_error(error);
+                self.state.set_error(display::format_client_error(&error));
                 return Ok(());
             }
         };
@@ -776,6 +919,28 @@ impl App {
         }
 
         match key {
+            Key::Char('i') if matches!(self.state.screen, Screen::Approvals | Screen::Apps) => {
+                let Some(RowAction::Provider { provider_id, .. }) = self.state.selected_action()
+                else {
+                    self.state.message = "詳細を表示する Provider を選択してください".into();
+                    return Ok(true);
+                };
+                let provider = protocol::unhex::<32>(&provider_id)?;
+                let request = protocol::interpreter::DescribeRequest {
+                    provider_id: Some(protocol::interpreter::ProviderId(provider)),
+                    name: None,
+                };
+                match self.management.interpreter_describe(&request).await {
+                    Ok(value) => {
+                        self.state.detail = display::format_provider_description(&value);
+                        self.state.detail_scroll = 0;
+                        self.state.message.clear();
+                    }
+                    Err(error) => {
+                        self.state.set_error(display::format_client_error(&error));
+                    }
+                }
+            }
             Key::Char('n') if self.state.screen == Screen::Content => {
                 let result = if self.state.content_search.is_some() {
                     self.load_content_search_next().await
@@ -783,7 +948,7 @@ impl App {
                     self.load_content_next().await
                 };
                 if let Err(error) = result {
-                    self.state.set_error(error);
+                    self.state.set_error(display::format_error(error.as_ref()));
                 }
             }
             Key::Char('e') | Key::Enter if self.state.screen == Screen::Content => {
@@ -807,14 +972,14 @@ impl App {
                             self.state.detail_scroll = 0;
                             self.state.message.clear();
                         }
-                        Err(error) => self.state.set_error(error),
+                        Err(error) => self.state.set_error(display::format_error(error.as_ref())),
                     }
                     return Ok(true);
                 }
                 let view = match self.fetch_view(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -822,7 +987,7 @@ impl App {
                     Ok(Some(text)) => text,
                     Ok(None) => return Ok(true),
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -854,7 +1019,7 @@ impl App {
                 let view = match self.fetch_view(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -869,7 +1034,7 @@ impl App {
                     Ok(Some(text)) => text,
                     Ok(None) => return Ok(true),
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -910,7 +1075,7 @@ impl App {
                 let conflict: ConflictView = match self.management.inspect(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_client_error(&error));
                         return Ok(true);
                     }
                 };
@@ -950,7 +1115,7 @@ impl App {
                     Ok(Some(text)) => text,
                     Ok(None) => return Ok(true),
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -994,7 +1159,7 @@ impl App {
                 let conflict = match self.management.inspect(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_client_error(&error));
                         return Ok(true);
                     }
                 };
@@ -1032,7 +1197,7 @@ impl App {
                         return Ok(true);
                     }
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -1041,7 +1206,7 @@ impl App {
                     Ok(Some(text)) => text,
                     Ok(None) => return Ok(true),
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -1080,7 +1245,7 @@ impl App {
                 let conflict = match self.management.inspect(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_client_error(&error));
                         return Ok(true);
                     }
                 };
@@ -1111,7 +1276,7 @@ impl App {
                 let conflict = match self.management.inspect(content).await {
                     Ok(view) => view,
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_client_error(&error));
                         return Ok(true);
                     }
                 };
@@ -1159,7 +1324,7 @@ impl App {
                     Ok(Some(edited)) => edited,
                     Ok(None) => return Ok(true),
                     Err(error) => {
-                        self.state.set_error(error);
+                        self.state.set_error(display::format_error(error.as_ref()));
                         return Ok(true);
                     }
                 };
@@ -1169,11 +1334,11 @@ impl App {
                         self.state.set_confirm(
                             "グラント変更",
                             format!(
-                                "app_id={} revoked={} expires_at={} grants={}",
+                                "app_id={} revoked={} expires_at={}\n{}",
                                 request.app_id,
                                 request.revoked,
                                 request.expires_at.as_deref().unwrap_or("keep"),
-                                serde_json::to_string(&request.grants)?
+                                display::format_grant_spec(&request.grants)
                             ),
                             "変更",
                             None,
@@ -1219,7 +1384,7 @@ impl App {
                         };
                     }
                 }
-                Err(error) => self.state.set_error(error),
+                Err(error) => self.state.set_error(display::format_error(error.as_ref())),
             },
             TextPurpose::RecoverKey { code_path } => {
                 self.state.set_confirm(
@@ -1259,7 +1424,7 @@ impl App {
                     }
                 };
                 if let Err(error) = self.prepare_restore(id).await {
-                    self.state.set_error(error);
+                    self.state.set_error(display::format_error(error.as_ref()));
                 }
             }
         }
@@ -1294,5 +1459,34 @@ fn next_cursor(page: &Json) -> Result<Option<QueryCursor>> {
     match page.get("next").and_then(Json::as_str) {
         Some(text) if !text.is_empty() => Ok(Some(QueryCursor(protocol::unhex::<32>(text)?))),
         _ => Ok(None),
+    }
+}
+
+/// Row detail shown in the Approvals list: the sanitized offer display plus a
+/// tombstone warning when any offered Provider name was previously revoked.
+fn connection_detail(mut offer_display: String, tombstoned: bool) -> String {
+    if tombstoned {
+        offer_display.push('\n');
+        offer_display.push_str(display::APPROVE_TOMBSTONE_NOTICE);
+    }
+    offer_display
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_row_detail_appends_tombstone_notice_only_when_tombstoned() {
+        let clean = connection_detail("connection_id: c".into(), false);
+        assert_eq!(clean, "connection_id: c");
+        assert!(!clean.contains(display::APPROVE_TOMBSTONE_NOTICE));
+
+        let warned = connection_detail("connection_id: c".into(), true);
+        assert!(warned.starts_with("connection_id: c\n"), "{warned}");
+        assert!(
+            warned.contains(display::APPROVE_TOMBSTONE_NOTICE),
+            "{warned}"
+        );
     }
 }

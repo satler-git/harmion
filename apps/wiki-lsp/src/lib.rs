@@ -10,6 +10,8 @@
 //! - definition/references return an empty result instead of failing when the
 //!   server is unavailable.
 
+pub mod args;
+pub mod catalog;
 pub mod completion;
 pub mod diagnostics;
 pub mod engine;

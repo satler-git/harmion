@@ -67,12 +67,38 @@ pub struct GrantSpec {
     pub read: Option<FilterSpec>,
     #[serde(default)]
     pub write: Option<FilterSpec>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub call: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub provide: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub provide_names: Vec<String>,
+    /// Namespace patterns this app may register and provide.
+    #[serde(default)]
+    pub provide_patterns: Vec<String>,
+    /// Namespace patterns of Interpreter providers this app may call.
+    #[serde(default)]
+    pub call_patterns: Vec<String>,
+}
+
+pub fn validate_grant_spec(grants: &GrantSpec) -> Result<(), CodecError> {
+    validate_filter(&grants.read)?;
+    validate_filter(&grants.write)?;
+    crate::interpreter::validate_patterns(&grants.provide_patterns)?;
+    crate::interpreter::validate_patterns(&grants.call_patterns)?;
+    Ok(())
+}
+
+fn validate_filter(filter: &Option<FilterSpec>) -> Result<(), CodecError> {
+    let Some(FilterSpec::Kinds { kinds }) = filter else {
+        return Ok(());
+    };
+    if kinds.len() > crate::interpreter::MAX_READS {
+        return Err(CodecError::TooManyItems);
+    }
+    for kind in kinds {
+        if kind.is_empty()
+            || kind.len() > crate::interpreter::MAX_KIND_BYTES
+            || crate::interpreter::contains_unsafe_text(kind)
+        {
+            return Err(CodecError::InvalidFieldValue);
+        }
+    }
+    Ok(())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,8 +140,4 @@ pub fn unhex<const N: usize>(text: &str) -> Result<[u8; N], CodecError> {
     unhex_bytes(text, N)?
         .try_into()
         .map_err(|_| CodecError::InvalidHex)
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }

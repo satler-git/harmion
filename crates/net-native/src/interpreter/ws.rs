@@ -1,15 +1,20 @@
-//! Bounded RFC 6455 server connection over a hyper-upgraded TLS stream.
+//! Bounded RFC 6455 server connection over a hyper-upgraded stream.
 use crate::Body;
 use bytes::Bytes;
-use harmion_protocol::websocket::{Frame, MAX_FRAME_PAYLOAD, Opcode, encode_frame, parse_frame};
+use harmion_protocol::interpreter::MAX_WS_FRAME_BYTES;
+use harmion_protocol::websocket::{Frame, Opcode, encode_frame, parse_frame};
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Response, StatusCode, header, upgrade::Upgraded};
 use hyper_util::rt::TokioIo;
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{Duration, timeout};
 
-const MAX_BUFFERED: usize = MAX_FRAME_PAYLOAD + 14;
-pub(crate) const ATTACH_DEADLINE: Duration = Duration::from_secs(10);
+/// The Provider WS single-frame limit is the Interpreter v2 contract limit
+/// (1 MiB), stricter than the generic protocol frame cap.
+const MAX_BUFFERED: usize = MAX_WS_FRAME_BYTES + 14;
+/// Every outbound frame must make progress within this deadline; a Provider
+/// that stops reading must not stall the connection task indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WsError {
@@ -23,12 +28,15 @@ pub enum WsError {
     Closed,
     #[error("websocket text is not valid UTF-8")]
     InvalidUtf8,
+    #[error("websocket write timed out")]
+    Timeout,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     Text(String),
     Binary(Vec<u8>),
+    Pong,
     Close(u16, String),
 }
 
@@ -95,16 +103,21 @@ impl WsConnection {
     }
     pub async fn read_message(&mut self) -> Result<Message, WsError> {
         loop {
-            let parsed =
-                parse_frame(&self.buffer, true).map_err(|_| WsError::Protocol("invalid frame"))?;
+            let parsed = parse_frame(&self.buffer, true).map_err(|error| match error {
+                harmion_protocol::CodecError::TooLarge => WsError::TooLarge,
+                _ => WsError::Protocol("invalid frame"),
+            })?;
             if let Some((frame, used)) = parsed {
                 self.buffer.drain(..used);
+                if frame.payload.len() > MAX_WS_FRAME_BYTES {
+                    return Err(WsError::TooLarge);
+                }
                 match frame.opcode {
                     Opcode::Ping => {
                         self.send_frame(Frame::new(true, Opcode::Pong, frame.payload))
                             .await?;
                     }
-                    Opcode::Pong => {}
+                    Opcode::Pong => return Ok(Message::Pong),
                     Opcode::Close => {
                         let (code, reason) = close_details(&frame.payload);
                         self.send_close(code, "").await?;
@@ -123,7 +136,7 @@ impl WsConnection {
                         let Some((opcode, mut payload)) = self.fragment.take() else {
                             return Err(WsError::Protocol("continuation without a message"));
                         };
-                        if payload.len() + frame.payload.len() > MAX_FRAME_PAYLOAD {
+                        if payload.len() + frame.payload.len() > MAX_WS_FRAME_BYTES {
                             return Err(WsError::TooLarge);
                         }
                         payload.extend_from_slice(&frame.payload);
@@ -151,6 +164,9 @@ impl WsConnection {
         }
     }
     fn finish_message(&self, opcode: Opcode, payload: Vec<u8>) -> Result<Message, WsError> {
+        if payload.len() > MAX_WS_FRAME_BYTES {
+            return Err(WsError::TooLarge);
+        }
         match opcode {
             Opcode::Text => String::from_utf8(payload)
                 .map(Message::Text)
@@ -175,8 +191,17 @@ impl WsConnection {
     }
     async fn send_frame(&mut self, frame: Frame) -> Result<(), WsError> {
         let encoded = encode_frame(&frame, None).map_err(|_| WsError::Protocol("invalid frame"))?;
-        self.io.write_all(&encoded).await?;
-        self.io.flush().await?;
+        match timeout(WRITE_TIMEOUT, async {
+            self.io.write_all(&encoded).await?;
+            self.io.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(WsError::Io(error)),
+            Err(_) => return Err(WsError::Timeout),
+        }
         if frame.opcode == Opcode::Close {
             self.closed = true;
         }

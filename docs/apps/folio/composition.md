@@ -1,7 +1,7 @@
 # 参照表示と合成編集 — 現状の整理
 
 状態: 記録（現状の仕様・実装・決定の整理。設計の変更はしない）/ 対象: Folio
-最終更新: 2026-12-22
+最終更新: 2026-12-30
 正となる実装: [apps/wiki-server/src/transclude.rs](../../../apps/wiki-server/src/transclude.rs)、[crates/wiki-core/src/document.rs](../../../crates/wiki-core/src/document.rs)
 
 この文書は、Folio の「埋め込み」に関する**いまの仕様と実装と決定を1枚に集めたもの**。新しい設計はここに書かない。設計をやり直すときの出発点として使う。実装状況の全体は [status.md](status.md) を参照する。
@@ -96,11 +96,11 @@ Desktop の Folio シェルも、深さ1–2のページ・snippet 埋め込み�
 
 [requirements.md](requirements.md#55-解釈interpreter-call) §5.5。
 
-- 記法は `![provider(args)]`。**呼び出し側が選んだ Content のスナップショットを入力として渡す**。
-- provider にトークンも Read 権限も渡らない。取得は Folio 側の責務（購読キャッシュまたは Query）。
-- 出力は `display`（`text/markdown` / `text/plain` / `application/json`）で、64 KiB 上限。
+- 記法は `![provider(args)]`。呼び出し側は明示 `input`（組み込み Wiki provider ではページ ID と `depth`）だけを渡し、Content や編集トークンを押し込まない。
+- provider は登録元アプリ自身の資格情報と manifest の `reads` の範囲でデータを読む。呼び出し元の Read 権限は移さない。
+- 出力は必須の `data` と任意の `displays[]`（最大16件、テキストまたは base64 ラスター画像）で、応答全体は 32 MiB 上限。空の `displays` は `data` の JSON を表示する。
 - 冪等でない呼び出しがあり得るので、取得時点の結果として表示し、キャッシュと再実行を分ける。
-- 入力のストリーミング v1 は実装済み（件数上限の撤廃、論理上限 128 MiB、チャンク、キャンセル）。Desktop GUI は結果をパネルに描画する。Android はまだマーカー表示だけ。
+- v2 は `provider_id` + `manifest_digest` のピン留め、409 `interpreter_mismatch` 後の `describe` 再取得、`no_cache`、実行中/キャンセルの状態表示を扱う。入力ストリーミングは廃止した。Desktop GUI は `displays[]`（`text/plain`・`text/markdown`・base64 ラスター画像）を順に描画する。Android はまだマーカー表示だけ。
 
 **帰結**: Interpreter は「合成の結果を外に出す」ことも「合成を組み立てる」こともできない。合成はクライアント（Folio）の仕事。
 
@@ -108,7 +108,7 @@ Desktop の Folio シェルも、深さ1–2のページ・snippet 埋め込み�
 
 [requirements.md](requirements.md#15-harmion-本体への依存要望) §15 から、埋め込みに関係する行だけ。
 
-| 不足 | v1 の回避 | 状態 |
+| 不足 | 回避 | 状態 |
 |---|---|---|
 | 複数 Content の原子的更新がない | Content 単位で保存し、部分失敗を表示 | 回避中（C-8 で解消する） |
 | kind の any-kind 認可 | アプリ側で kind ごとの Write を検査し、プラットフォームに制約を要望 | 回避中 |

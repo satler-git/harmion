@@ -97,8 +97,7 @@ pub(crate) fn register_client_in_tx(
     let client = Client {
         id: AppId(host.random_bytes()?),
         name,
-        // Kept empty for database compatibility; the connection flow has no
-        // browser redirect target.
+        // Integrated connections do not use a browser redirect.
         redirect: String::new(),
     };
     // A registered public client has no direct bearer credential.
@@ -193,14 +192,16 @@ pub(crate) fn restrict_grant_update(previous: &Grants, new: &Grants) -> Result<(
         (Some(Filter::Kinds(old)), Some(Filter::Kinds(new))) => new.is_subset(old),
         _ => false,
     };
-    let provide_ok = !new.provide
-        || previous.provide_names.is_empty()
-        || (!new.provide_names.is_empty() && new.provide_names.is_subset(&previous.provide_names));
-    if new.manage_apps
-        || new.manage_nodes
-        || (new.call && !previous.call)
-        || (new.provide && !previous.provide)
-        || !provide_ok
+    let provide_ok = harmion_protocol::interpreter::patterns_is_subset(
+        &new.provide_patterns,
+        &previous.provide_patterns,
+    );
+    let call_ok = harmion_protocol::interpreter::patterns_is_subset(
+        &new.call_patterns,
+        &previous.call_patterns,
+    );
+    if !provide_ok
+        || !call_ok
         || !subset(&previous.read, &new.read)
         || !subset(&previous.write, &new.write)
     {
@@ -210,8 +211,8 @@ pub(crate) fn restrict_grant_update(previous: &Grants, new: &Grants) -> Result<(
 }
 
 /// Issue a single-use authorization code for an owner-approved connection.
-/// There is no browser redirect or PKCE challenge: the one-time request secret
-/// proved the requesting app, and the code is bound to that client id.
+/// The one-time request secret proved the requesting app, and the code is
+/// bound to that client id.
 pub(crate) fn issue_connection_code_in_tx(
     tx: &mut dyn Transaction,
     host: &mut impl Host,
@@ -275,38 +276,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn admin_cannot_broaden_named_provide_to_all() {
+    fn grant_updates_cannot_broaden_namespace_patterns() {
         let named = Grants {
-            provide: true,
-            provide_names: ["a/b".to_string()].into(),
+            provide_patterns: vec!["a/b".into()],
             ..Grants::default()
         };
         let all = Grants {
-            provide: true,
+            provide_patterns: vec!["*".into()],
             ..Grants::default()
         };
         assert!(restrict_grant_update(&named, &all).is_err());
         assert!(restrict_grant_update(&named, &named).is_ok());
-        assert!(
-            restrict_grant_update(
-                &all,
-                &Grants {
-                    provide: true,
-                    provide_names: ["a/b".to_string()].into(),
-                    ..Grants::default()
-                }
-            )
-            .is_ok()
-        );
+        assert!(restrict_grant_update(&all, &named).is_ok());
+        let namespace = Grants {
+            provide_patterns: vec!["a/*".into()],
+            ..Grants::default()
+        };
+        assert!(restrict_grant_update(&named, &namespace).is_err());
+        assert!(restrict_grant_update(&all, &namespace).is_ok());
         assert!(
             restrict_grant_update(
                 &named,
                 &Grants {
-                    provide: false,
+                    provide_patterns: Vec::new(),
                     ..Grants::default()
                 }
             )
             .is_ok()
         );
+        let call_all = Grants {
+            call_patterns: vec!["*".into()],
+            ..Grants::default()
+        };
+        let call_narrow = Grants {
+            call_patterns: vec!["wiki/*".into()],
+            ..Grants::default()
+        };
+        assert!(restrict_grant_update(&call_narrow, &call_all).is_err());
+        assert!(restrict_grant_update(&call_all, &call_narrow).is_ok());
+        assert!(restrict_grant_update(&Grants::default(), &call_all).is_err());
     }
 }

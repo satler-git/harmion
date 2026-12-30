@@ -30,36 +30,32 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
         options.write_kind
     };
     // One connection registers every built-in Provider manifest by default.
-    let registrations = provider_loop::registrations_for_connect(
+    let registrations = provider_loop::manifests_for_connect(
         options.provide,
         options.no_provider,
         options.provider_name.as_deref(),
     )?;
-    let registered_names = registrations
-        .iter()
-        .map(|manifest| manifest.name.clone())
-        .collect::<Vec<_>>();
-    let provide_names = if options.provide {
-        provider_loop::requested_provide_names(
-            registered_names.first().map(String::as_str),
-            &options.provide_name,
-        )?
+    let provide_patterns = provider_loop::provide_patterns_for_connect(
+        options.provide,
+        options.provider_name.as_deref(),
+        &options.provide_name,
+    );
+    let call_patterns = if options.call {
+        vec!["*".to_owned()]
     } else {
         Vec::new()
     };
     let grants = GrantSpec {
         read: auth::filter_spec(options.read_all, read_kind.clone()),
         write: auth::filter_spec(options.write_all, write_kind.clone()),
-        call: options.call,
-        provide: options.provide,
-        provide_names,
+        provide_patterns,
+        call_patterns,
     };
     let offer = ConnectionOffer {
         version: harmion_client::protocol::connect::CONNECTION_VERSION,
         name: options.name,
         client_id: None,
         grants,
-        provider: None,
         providers: registrations.clone(),
         provider_replace: false,
     };
@@ -123,7 +119,7 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
     // new one and revoke the connection that just succeeded.
     if let Some(mut previous) = previous
         && previous.client_id != credentials.client_id
-        && let Err(error) = revoke_previous(&runtime, &info, &mut previous)
+        && let Err(error) = revoke_previous(&runtime, &info, &options.node, &mut previous)
     {
         eprintln!(
             "wiki-server: warning: the previous Wiki connection could not be revoked: {error}"
@@ -171,17 +167,59 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
 fn revoke_previous(
     runtime: &tokio::runtime::Runtime,
     info: &harmion_client::protocol::ConnectionInfo,
+    dir: &Path,
     previous: &mut auth::Credentials,
 ) -> Result<(), String> {
-    if previous.needs_refresh(auth::now_seconds()) {
-        let client = Client::anonymous(info.clone())
-            .map_err(|error| format!("cannot open the node token endpoint: {error}"))?;
-        let tokens = runtime
-            .block_on(client.token_refresh(&previous.client_id, &previous.refresh_token))
-            .map_err(|error| format!("previous token refresh failed: {error}"))?;
-        previous.apply_refresh(tokens, auth::now_seconds());
-    }
-    let client = Client::new(info.clone(), previous.access_bytes()?)
+    let source = auth::credential_source(dir);
+    let gate = auth::shared_refresh_gate();
+    let access_token = runtime.block_on(async {
+        // One rotation at a time across the processes sharing this node
+        // directory. Inside the lock the shared gate adopts a pair another
+        // process already rotated instead of presenting a consumed refresh
+        // token, and persists the previous app's rotated pair before it is
+        // revoked.
+        let _lock = auth::lock_credentials(dir)?;
+        let disk = auth::Credentials::load(dir)
+            .map_err(|error| format!("cannot reload the previous node credentials: {error}"))?;
+        if disk.client_id != previous.client_id {
+            return Err(
+                "the stored node credentials changed while connecting; not revoking the previous \
+                 connection"
+                    .to_owned(),
+            );
+        }
+        let (stored, mut save_error) = gate
+            .load_with_status(source.as_ref())
+            .map_err(|error| format!("cannot load the previous node credentials: {error}"))?;
+        let mut credential = stored;
+        if disk.needs_refresh(auth::now_seconds()) && credential.access_token == disk.access_token {
+            let token_client = Client::anonymous(info.clone())
+                .map_err(|error| format!("cannot open the node token endpoint: {error}"))?;
+            let outcome = gate
+                .resolve_after_unauthorized(
+                    &credential.access_token,
+                    source.as_ref(),
+                    &token_client,
+                )
+                .await
+                .map_err(|error| format!("previous token refresh failed: {error}"))?;
+            credential = outcome.credential;
+            save_error = outcome.save_error;
+        }
+        if let Some(error) = save_error {
+            return Err(format!(
+                "the refreshed previous credentials could not be persisted; not revoking the \
+                 previous connection: {error}"
+            ));
+        }
+        *previous = auth::Credentials::load(dir).map_err(|error| {
+            format!("cannot reload the persisted previous credentials: {error}")
+        })?;
+        Ok::<_, String>(credential.access_token)
+    })?;
+    let access = harmion_client::protocol::unhex::<32>(&access_token)
+        .map_err(|_| "node token endpoint returned an invalid access token".to_owned())?;
+    let client = Client::new(info.clone(), access)
         .map_err(|error| format!("cannot open the node client: {error}"))?;
     match runtime.block_on(client.revoke_self()) {
         Ok(_) => Ok(()),
@@ -357,6 +395,7 @@ pub(super) fn call(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -373,6 +412,19 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let socket = root.join("app.sock");
         (root, socket)
+    }
+
+    fn node_dir() -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "harmion-wiki-connect-node-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
     }
 
     fn read_request(stream: &mut std::os::unix::net::UnixStream) -> (String, Vec<u8>) {
@@ -495,11 +547,9 @@ mod tests {
             grants: GrantSpec {
                 read: Some(harmion_client::protocol::FilterSpec::All),
                 write: None,
-                call: true,
-                provide: true,
-                provide_names: Vec::new(),
+                provide_patterns: vec!["wiki/*".to_owned()],
+                call_patterns: vec!["*".to_owned()],
             },
-            provider: None,
             providers: Vec::new(),
             provider_replace: false,
         }
@@ -642,12 +692,120 @@ mod tests {
             provider_id: None,
             providers: Vec::new(),
         };
-        revoke_previous(&runtime, &info(&fake.socket), &mut previous).unwrap();
+        let node = node_dir();
+        previous.save(&node).unwrap();
+        revoke_previous(&runtime, &info(&fake.socket), &node, &mut previous).unwrap();
+        let requests = seen.lock().unwrap().clone();
         assert!(
-            seen.lock()
-                .unwrap()
+            requests
                 .iter()
                 .any(|(path, _)| path.ends_with("/revoke-self"))
         );
+        assert!(
+            !requests
+                .iter()
+                .any(|(path, _)| path.ends_with("/oauth-token")),
+            "a fresh access token must be used without refreshing"
+        );
+        let _ = std::fs::remove_dir_all(&node);
+    }
+
+    #[test]
+    fn revoke_previous_persists_a_refreshed_pair_before_revoking_self() {
+        let node = node_dir();
+        let old_access = "44".repeat(32);
+        let old_refresh = "55".repeat(32);
+        let new_access = "66".repeat(32);
+        let new_refresh = "77".repeat(32);
+        let mut previous = auth::Credentials {
+            version: 1,
+            client_id: "33".repeat(32),
+            access_token: old_access,
+            refresh_token: old_refresh,
+            expires_at: auth::now_seconds() - 10,
+            scope: "read:all".to_owned(),
+            provider_id: None,
+            providers: Vec::new(),
+        };
+        previous.save(&node).unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let persisted_at_revoke = Arc::new(Mutex::new(None::<(String, String)>));
+        let thread_seen = Arc::clone(&seen);
+        let thread_persisted = Arc::clone(&persisted_at_revoke);
+        let node_for_handler = node.clone();
+        let response_access = new_access.clone();
+        let response_refresh = new_refresh.clone();
+        let fake = FakeNode::start(move |path, body| {
+            thread_seen
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), body.to_vec()));
+            if path.ends_with("/oauth-token") {
+                (
+                    200,
+                    json!({
+                        "token_type": "Bearer",
+                        "access_token": response_access,
+                        "refresh_token": response_refresh,
+                        "expires_in": 600,
+                        "scope": "read:all",
+                        "client_id": "33".repeat(32),
+                    }),
+                )
+            } else if path.ends_with("/revoke-self") {
+                let disk: Value = serde_json::from_slice(
+                    &std::fs::read(node_for_handler.join("credentials.json")).unwrap(),
+                )
+                .unwrap();
+                *thread_persisted.lock().unwrap() = Some((
+                    disk["access_token"].as_str().unwrap().to_owned(),
+                    disk["refresh_token"].as_str().unwrap().to_owned(),
+                ));
+                (200, json!({"revoked": true}))
+            } else {
+                (404, json!({"error": "not_found"}))
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        revoke_previous(&runtime, &info(&fake.socket), &node, &mut previous).unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        let token_index = requests
+            .iter()
+            .position(|(path, _)| path.ends_with("/oauth-token"))
+            .expect("an expired previous token must be refreshed");
+        let revoke_index = requests
+            .iter()
+            .position(|(path, _)| path.ends_with("/revoke-self"))
+            .expect("the previous app must be revoked");
+        assert!(token_index < revoke_index);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(path, _)| path.ends_with("/oauth-token"))
+                .count(),
+            1,
+            "the shared gate must refresh at most once"
+        );
+        assert_eq!(
+            persisted_at_revoke.lock().unwrap().clone(),
+            Some((new_access.clone(), new_refresh.clone())),
+            "rotated tokens must be on disk before revoke-self runs"
+        );
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(node.join("credentials.json")).unwrap()).unwrap();
+        assert_eq!(disk["access_token"], new_access);
+        assert_eq!(disk["refresh_token"], new_refresh);
+        assert_eq!(previous.access_token, new_access);
+        assert_eq!(previous.refresh_token, new_refresh);
+        assert!(
+            node.join(auth::CREDENTIALS_LOCK).exists(),
+            "rotation must hold the credential file lock"
+        );
+        let _ = std::fs::remove_dir_all(&node);
     }
 }

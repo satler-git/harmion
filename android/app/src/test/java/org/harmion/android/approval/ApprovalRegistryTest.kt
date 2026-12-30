@@ -40,4 +40,27 @@ class ApprovalRegistryTest {
         assertTrue(ApprovalRegistry.takeApproved(connection, 7103, "app.three", "cert-three"))
         assertFalse(ApprovalRegistry.takeApproved(connection, 7103, "app.three", "cert-three"))
     }
+
+    @Test
+    fun grantForConnectionFindsOnlyTheMatchingConnection() {
+        val connection = connection()
+        val grant =
+            ApprovalRegistry.register(connection, 7105, "app.five", "cert-five")
+        assertNotNull(grant)
+
+        val found = ApprovalRegistry.grantForConnection(connection)
+        assertEquals(grant?.token, found?.token)
+        assertEquals("app.five", found?.packageName)
+        assertEquals(7105, found?.uid)
+        assertEquals("cert-five", found?.certificateSha256)
+        assertNull(ApprovalRegistry.grantForConnection(connection()))
+
+        // The approved-identity flow is unchanged.
+        ApprovalRegistry.rememberApproved(connection, 7105, "app.five", "cert-five")
+        assertFalse(ApprovalRegistry.takeApproved(connection, 7106, "app.five", "cert-five"))
+        assertTrue(ApprovalRegistry.takeApproved(connection, 7105, "app.five", "cert-five"))
+
+        ApprovalRegistry.consume(grant!!.token)
+        assertNull(ApprovalRegistry.grantForConnection(connection))
+    }
 }

@@ -85,44 +85,55 @@ fn handle_connection(stream: UnixStream) {
         };
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-        let result = match method {
-            "list" => json!({
-                "items": [
-                    {
-                        "id": "p-home",
-                        "type": "page",
-                        "title": "家計の記録",
-                        "format": null,
-                        "language": null,
-                        "kinds": ["wiki"],
-                        "rev": 1,
-                        "excerpt": "毎月の支出"
-                    },
-                    {
+        let response = match method {
+            "interpreter-list" | "interpreter-describe" | "interpreter-watch" => json!({
+                "id": id,
+                "error": {
+                    "code": 501,
+                    "message": "Interpreter RPC requires a node-backed wiki-server"
+                }
+            }),
+            _ => {
+                let result = match method {
+                    "list" => json!({
+                        "items": [
+                            {
+                                "id": "p-home",
+                                "type": "page",
+                                "title": "家計の記録",
+                                "format": null,
+                                "language": null,
+                                "kinds": ["wiki"],
+                                "rev": 1,
+                                "excerpt": "毎月の支出"
+                            },
+                            {
+                                "id": "p-goals",
+                                "type": "page",
+                                "title": "2026年の目標",
+                                "format": null,
+                                "language": null,
+                                "kinds": ["wiki"],
+                                "rev": 1,
+                                "excerpt": "毎週見直す"
+                            }
+                        ]
+                    }),
+                    "search" => json!({ "items": [] }),
+                    "open" => json!({
                         "id": "p-goals",
                         "type": "page",
                         "title": "2026年の目標",
-                        "format": null,
-                        "language": null,
+                        "body": "# 2026年の目標\n",
                         "kinds": ["wiki"],
-                        "rev": 1,
-                        "excerpt": "毎週見直す"
-                    }
-                ]
-            }),
-            "search" => json!({ "items": [] }),
-            "open" => json!({
-                "id": "p-goals",
-                "type": "page",
-                "title": "2026年の目標",
-                "body": "# 2026年の目標\n",
-                "kinds": ["wiki"],
-                "rev": 1
-            }),
-            "workspace" => json!({ "links": { "backlinks": [] } }),
-            _ => Value::Null,
+                        "rev": 1
+                    }),
+                    "workspace" => json!({ "links": { "backlinks": [] } }),
+                    _ => Value::Null,
+                };
+                json!({ "id": id, "result": result })
+            }
         };
-        let response = json!({ "id": id, "result": result });
         let mut bytes = serde_json::to_vec(&response).expect("response serializes");
         bytes.push(b'\n');
         if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
@@ -134,7 +145,8 @@ fn handle_connection(stream: UnixStream) {
 #[test]
 fn stdio_binary_frames_initialize_and_diagnostics() {
     let fake = FakeServer::start();
-    let document = "# 家計の記録\n\n[[p-goals]] [[missing-page]]\n";
+    let document =
+        "# 家計の記録\n\n[[p-goals]] [[missing-page]]\n\n![unknown/provider(id: \"x\")]\n";
 
     let mut input = Vec::new();
     write_message(
@@ -227,6 +239,16 @@ fn stdio_binary_frames_initialize_and_diagnostics() {
     assert!(
         diagnostics.contains(&"unresolved-link"),
         "expected an unresolved link, got {diagnostics:?} in {frames:#?}"
+    );
+    assert!(
+        !diagnostics.iter().any(|code| matches!(
+            *code,
+            "unknown-provider"
+                | "missing-required-argument"
+                | "invalid-argument-type"
+                | "invalid-arguments"
+        )),
+        "501 unsupported must not emit provider diagnostics: {diagnostics:?}"
     );
 
     let shutdown = frames

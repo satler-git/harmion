@@ -1,6 +1,8 @@
 //! Test helper: an owner management endpoint over a real UDS server.
 #![allow(dead_code)]
 
+pub mod raw;
+
 use harmion_client::{Error as ClientError, ManagementClient, OwnerSigner};
 use harmion_domain::ContentId;
 use harmion_net_native::{

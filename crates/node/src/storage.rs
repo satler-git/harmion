@@ -297,6 +297,9 @@ pub trait Transaction: crate::oauth::Storage {
     ) -> Result<Option<crate::interpreter::Registration>, Error> {
         Err(Error::Unsupported)
     }
+    /// The app's active (`approved` or `pending`) registration for `name`.
+    /// Historical `superseded` / `unregistered` / `revoked` rows are excluded;
+    /// v2 registrations never reuse the `provider_id` of inactive history.
     fn interpreter_registration_by_app_name(
         &mut self,
         _app: AppId,
@@ -321,6 +324,21 @@ pub trait Transaction: crate::oauth::Storage {
         _registration: &crate::interpreter::Registration,
     ) -> Result<(), Error> {
         Err(Error::Unsupported)
+    }
+    /// Append one minimal Interpreter call audit entry (contract §2.8). The
+    /// entry contains no input/data/displays body or credentials.
+    fn append_interpreter_audit(
+        &mut self,
+        _entry: &crate::interpreter::InterpreterAudit,
+    ) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    /// Newest-first bounded audit read for management/tests.
+    fn interpreter_audit_entries(
+        &mut self,
+        _limit: u32,
+    ) -> Result<Vec<crate::interpreter::InterpreterAudit>, Error> {
+        Ok(Vec::new())
     }
     fn approved_interpreter_by_name(
         &mut self,

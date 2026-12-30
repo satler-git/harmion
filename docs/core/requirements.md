@@ -1,7 +1,7 @@
 # Harmion — 現時点の仕様と設計方針
 
 状態: 要件 / 対象: Harmion 全体（仕様と設計方針）
-最終更新: 2026-12-23
+最終更新: 2026-12-30
 正となる実装: [docs/README.md](../README.md) の各文書と [crates/](../../crates/)
 
 この文書は設計合意のスナップショットであり、実装済み機能の説明ではない。最新のユーザーの訂正・承認を優先し、通信形式・内部データ構造などの例示を確定仕様として扱わない。
@@ -25,7 +25,7 @@
 |---|---|---|
 | Content | 保存、取得、更新、削除、同期、競合の保持 | 内容、kind、属性の意味 |
 | データ利用 | Query、Subscribe、アクセス制御 | Queryの選択、表示、編集、計算結果の利用 |
-| Interpreter | ローカルの登録・発見・呼び出し仲介・認可 | 実装、入力の選択、純粋な計算 |
+| Interpreter | ローカルの登録・発見・呼び出し仲介・認可 | 実装、登録元アプリの資格情報でのデータ参照、計算と表示 |
 | Wiki | Contentへのアクセスを提供 | リンク・埋め込み構文、補完、表示、式の解釈 |
 | 競合解決 | 更新の因果関係と解決対象を扱う | 標準ツールで解決UIを提供。各アプリも専用UIを実装可能 |
 
@@ -184,11 +184,12 @@ kindは所属の有無とその更新関係を扱う。初期に検討したカ�
 |---|---|
 | Read<Filter> | Contentの取得、Query、未解決版の取得、Subscribe |
 | Write<Filter> | 作成、変更、削除、競合解決。Readとは独立 |
-| Call<Interpreter> | 指定Interpreterの呼び出し。all指定も初期案に含む |
-| Provide<Interpreter> | 指定した名前のInterpreter提供元になる。複数名を列挙でき、空は全名を意味する |
+| Call<Pattern> | `call_patterns` に一致する承認済み Interpreter の呼び出し。各 Provider 登録元アプリの `Read<Filter>` から算出された出力を受け取る |
+| Provide<Pattern> | `provide_patterns` に一致する名前で Interpreter 提供元になる。個別名・名前空間全称（`wiki/*`）・全体全称（`*`）を指定できる |
 
 管理操作はアプリの grant に含めない。所有者専用の管理プレーンで行う（[ノード管理の再設計](node-management.md)）。
 
+- `call_patterns` / `provide_patterns` は対称なパターン集合で、いずれも Read/Write を含意しない。パターンは将来追加・更新される名前への委譲でもあり、ワイルドカードの意味は承認時に明示する。
 - Filterはall、または指定したkindsのいずれかを含む条件。Query相当の条件式は提供しない。
 - 許可はContent全体に対するもの。ledgerとwiki両方のkindを持つContentは、ledger権限でwiki用属性も読める。
 - kindの所属変更はContent全体の変更としてWrite権限で行う。書き手が自分の書けるContentへ別のkindを追加すると、そのkindをRead対象とするアプリにも内容が見える。これはContent全体への許可という原則の帰結であり、意図した仕様である。Write権限は、そのContentのkindsを通じた公開範囲も変更し得るものとして扱う。別アプリへ公開させたくないContentには、そのアプリが読めるkindを書き手が追加できないよう、Write権限を分ける。
@@ -229,34 +230,32 @@ kindは所属の有無とその更新関係を扱う。初期に検討したカ�
 ### 7.1 意味とライフサイクル
 
 - ローカルノード内で登録・発見・呼び出しを仲介する。遠隔ノード上のInterpreterを探して実行する保証は持たない。
-- 同名の提供元は登録承認時にユーザーが選ぶ。ノード内で名前から提供元が一つに決まる。
-- ProvideとCallは別権限で、どちらもRead/Writeを含意しない。呼び出しによってInterpreterにHarmionのデータアクセス権限は付与しない。
-- 初回接続はアプリ開始→所有者の管理プレーン承認（CLI/TUI、Android は in-process）→アプリのポーリング完了に統合し、Provider登録も同じ承認で行う。`provide_names`に含まれる名前は追加承認なしでapprovedになる。
-- QueryとInterpreterを組み合わせるのは呼び出し元アプリ。
-- Content入力は、呼び出し元が選んだ版のスナップショット。InterpreterがIDから最新値を取り直す契約にはしない。
+- Interpreter 名は意味・ドメイン単位の階層名前空間（`<segment>(/<segment>)+`）。同名の承認済み登録はノード内で一つで、置換は所有者が明示する。所有者が revoke した名前には tombstone が立ち、再登録は自動承認されず `pending` になる。
+- Provide と Call は別の `provide_patterns` / `call_patterns` 権限で、どちらも Read/Write を含意しない。呼び出しは呼び出し元の Read 権限を Provider へ移さない。Provider は登録元アプリ自身の資格情報と `Read<Filter>` の範囲で Content を読むか、manifest の `reads` で申告した kind の参照をノードが検査する。
+- 初回接続はアプリ開始→所有者の管理プレーン承認（CLI/TUI、Android は in-process）→アプリのポーリング完了に統合し、version 3 offer で `providers: Vec<ProviderManifest>` の登録・承認も同じ承認で行う。既存占有名の置換は `replace` と `expected_manifest_digests` で対象 digest を固定する。
+- Query と Interpreter を組み合わせるのは各アプリの責務。ノードは呼び出しのための Query/Subscribe を暗黙に実行しない。Provider が自アプリの権限で読む方式と、呼び出し元が求める計算条件を `input` で渡す方式を併用できる。
 - 純粋性はアプリ実装が守る契約。初期版で実行サンドボックスによる強制はしない。
 - 提供元の承認と現在の接続・稼働状態は分ける。未起動なら利用不能を返し、自動起動は後回し。
 
-### 7.2 v1契約
+### 7.2 v2契約
 
-詳細は[Interpreter v1契約](../../contracts/interpreter-v1.md)にある。以下は設計上の要点。
+詳細は[Interpreter v2契約](../../contracts/interpreter-v2.md)にある。以下は設計上の要点。
 
-- 登録情報: 1〜128バイトの名前、契約バージョン（v1は1）、入力・出力スキーマ（JSON object、各64 KiB以下）、任意のデフォルトQuery。スキーマはv1ではノードが解釈せず、呼び出し元向けの宣言として扱う。
-- デフォルトQueryはv1では`{"kinds": [...]}`だけを宣言できる。ノードは実行せず、呼び出し元が自分のQuery条件とANDで結合し、選んだContentのIDと編集トークンを`call`へ渡す。これによってInterpreter自身にデータアクセス権限を与えるものではない。
-- 承認済みの名前はノード内で一つ。未承認の同名登録は複数あり得て、所有者が承認時に選ぶ。承認時に明示的な置換だけを許す。grantから外れた名前の登録はsupersededになる。
-- 入力: 呼び出し元が固定したContentスナップショット（非ストリーミングは256件まで。Providerフレーム2 MiB、ストリーミングは論理128 MiBまで）と、JSONの明示入力（深さ128、要素合計32,768、128 KiB以下）。Contentは通常値だけで、編集トークン・basis・履歴・競合候補をProviderへ渡さない。ノードはQueryやSubscribeを暗黙に実行しない。
-- 成功: 任意のJSON `data`（1 MiB以下）と、任意の表示用`display`（media typeと64 KiB以下の文字列）。
-- 失敗: code（1〜64バイトの小文字英数字と`. _ -`）、message（1024バイト以下）、任意のdetails（256 KiB以下）。
-- displayは表示専用。編集して逆変換する契約は含めない。入力のストリーミングはv1に含み、出力のストリーミング・部分応答はv1に含めない。
-- 呼び出しのタイムアウトは100〜30,000 ms、省略時10,000 ms。キャンセルは呼び出し元アプリだけが行え、ノードはProviderへ通知して待機を終了する。キャンセル後の遅延応答は破棄する。
-- ノード全体32件、アプリごと8件の同時呼び出し上限を設ける。
+- 登録情報: `contract_version: 2`、階層名前空間の `name`、`title`、`description`、`reads`、入力・出力 JSON Schema（各64 KiB以下、manifest 全体160 KiB以下）、任意の `examples`・`max_concurrency`・`runtime`。`default_query` は持たず、`default_timeout_ms` も manifest に置かない。
+- 認可: `provide_patterns` と `call_patterns` のパターン配列。`reads` は登録元アプリの `Read<Filter>` の部分集合でなければならない。未占有・自己所有名への登録は即時 `approved`、他アプリ占有名や有効な tombstone 名は `pending`。grant 縮小・失効は登録を `superseded` にし、該当セッションを detach する。
+- 呼び出し: `provider` 名と任意の `provider_id` + `manifest_digest` ピン留め、`input`（JSON、256 KiB・深さ128・要素32,768以下）、`timeout_ms`（100〜120,000 ms、既定10,000 ms）、`no_cache`、任意の `invocation_id`。本文は320 KiB以下。呼び出し元アプリの `call_patterns` を先に検査し、権限外は403/404、ピン留め不一致は409 `interpreter_mismatch` とする。
+- 成功: 必須の JSON `data` と、任意の `displays[]`（最大16件）。`displays[]` は `text/plain`・`text/markdown`（テキスト）と `image/png`・`image/jpeg`・`image/webp`（base64 ラスター画像）だけを許可し、`partial`・`watermark` を任意で返せる。応答全体は32 MiB以下。
+- 失敗: Provider のアプリケーションエラーは HTTP 200 の `status:"error"` と `code`/`message`/`details`。未接続は503 `interpreter_unavailable`、タイムアウトは504、キャンセルは409 `interpreter_cancelled`、容量超過は429、入力超過は413、不正応答は502、バッファ超過は503 `interpreter_buffer_exhausted`。
+- 呼び出しは冪等ではなく、request receipt はない。キャンセルは呼び出しを開始したアプリだけが行え、ノードは Provider へ通知して待機を終了する。キャンセル後の遅延応答は破棄する。
+- 入力のストリーミングと `interpreter-call-stream` は廃止した。出力は通常応答または `interpreter.result.start` / `chunk` による256 KiB以下のチャンクで返すが、呼び出し元への応答は一括であり、部分結果は `partial` で表す。
+- 同時実行上限はノード全体32件、アプリごと8件、Provider ごと `min(max_concurrency, 32)`（既定8件）。ノード全体の応答組立バッファは64 MiB。
 
 ### 7.3 IPC
 
-- App APIはローカルではHTTP over UDSで、`interpreter-list`・`interpreter-describe`・`interpreter-register`・`interpreter-call`・`interpreter-call-stream`・`interpreter-cancel`を提供する。呼び出しには`call`、登録には`provide`を要する。Provider承認（`interpreter-approve`）と統合接続の一覧・承認（`connect-list`・`connect-approve`）は所有者専用の管理プレーンが提供する。統合接続の`connect-start`・`connect-status`・`connect-complete`はApp APIで要求secretにより認可する。ブラウザOAuth用の`ticket`・redirectは持たない。
-- Interpreter提供元はノードへアプリ資格情報付きのUDSのHTTP upgradeのWebSocketを開き、JSON-RPC 2.0の`interpreter.attach`で接続する。ノードは承認済み登録と現在の`provide`・`provide_names`をDBで検査する。
-- ノードからProviderへは`interpreter.invoke`要求と`interpreter.cancel`通知を送る。ストリーミング入力では`interpreter.invoke`の`stream`記述子に続けて`interpreter.invoke.chunk`と`interpreter.invoke.end`通知を送る。Providerは同じ接続でJSON-RPC結果を返す。メッセージはテキストフレーム、2 MiB以下。拡張・サブプロトコルは使わない。
-- 同じProvider IDに接続できるセッションは一つ。新しい接続は古い接続を置換し、古い接続の実行中呼び出しは利用不能として終了する。未接続・再起動・提供元交代時の挙動はこの契約に従う。
+- App API はローカルでは HTTP over UDS で、`interpreter-list`・`interpreter-describe`・`interpreter-register`・`interpreter-unregister`・`interpreter-watch`・`interpreter-call`・`interpreter-cancel` を提供する。呼び出しには `call_patterns` 一致、登録には `provide_patterns` 一致と `reads ⊆ Read<Filter>` を要し、`interpreter-approve` / `interpreter-revoke` と統合接続の一覧・承認（`connect-list`・`connect-approve`）は所有者専用の管理プレーンが提供する。統合接続の `connect-start`・`connect-status`・`connect-cancel`・`connect-complete` は App API で要求 secret により認可する。ブラウザ OAuth 用の `ticket`・`redirect` は持たない。
+- Interpreter 提供元はノードへアプリ資格情報付きの UDS の HTTP upgrade の WebSocket（`/provider/v2/connect`）を開き、JSON-RPC 2.0 の `interpreter.attach` で `provider_id` と `manifest_digest` を提示する。1本の WS 接続で複数の `provider_id` を多重化でき、ノードは承認済み登録・`provide_patterns`・`reads ⊆ Read<Filter>`・digest を DB で検査する。
+- ノードから Provider へは `interpreter.invoke`、`interpreter.cancel`、`interpreter.detached` を送り、Provider は JSON-RPC 結果または `interpreter.result.start` / `chunk` で応答する。ノードは20秒ごとに Ping を送り、10秒以内の Pong がなければセッションを閉じる。
+- 1 接続で複数 Provider を扱うが、同じ `(provider_id, manifest_digest)` の同時 attach は一つ。新しいセッションは古いセッションを置換し、古い世代の呼び出しは manifest 更新時は drain、revoke・grant 縮小時は即時終了する。未接続・再起動・提供元交代時の挙動はこの契約に従う。
 - これはノード間同期の通信路とは別。ノード間をHTTPポーリングから始める方針と矛盾しない。
 - 各OS、とくにAndroidでの実行・接続方式、Provider SDKの常駐方法は引き続き検証が必要。
 

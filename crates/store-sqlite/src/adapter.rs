@@ -1073,26 +1073,30 @@ impl Transaction for SqlTransaction<'_> {
         }
     }
     fn app_by_id(&mut self, id: AppId) -> Result<Option<App>, Error> {
-        let row = self.sql.query_row("SELECT verifier,expires_at,revoked,read_all,write_all,call,provide,manage_apps,manage_nodes FROM apps WHERE app_id=?1", [id.0], |r| {
-            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?,
-                r.get::<_, Option<i64>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, bool>(5)?,
-                r.get::<_, bool>(6)?, r.get::<_, bool>(7)?, r.get::<_, bool>(8)?))
-        }).optional().map_err(db)?;
-        let Some((
-            verifier,
-            expires_at,
-            revoked,
-            read,
-            write,
-            call,
-            provide,
-            manage_apps,
-            manage_nodes,
-        )) = row
+        let row = self
+            .sql
+            .query_row(
+                "SELECT verifier,expires_at,revoked,read_all,write_all,provide_patterns,call_patterns FROM apps WHERE app_id=?1",
+                [id.0],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(db)?;
+        let Some((verifier, expires_at, revoked, read, write, provide_patterns, call_patterns)) =
+            row
         else {
             return Ok(None);
         };
-        let provide_names = self.provide_names(id)?;
         Ok(Some(App {
             id,
             verifier: fixed(verifier)?,
@@ -1101,18 +1105,19 @@ impl Transaction for SqlTransaction<'_> {
             grants: Grants {
                 read: self.filter(id, 0, read)?,
                 write: self.filter(id, 1, write)?,
-                call,
-                provide,
-                provide_names,
-                manage_apps,
-                manage_nodes,
+                provide_patterns: stored_patterns(&provide_patterns)?,
+                call_patterns: stored_patterns(&call_patterns)?,
             },
         }))
     }
     fn insert_app(&mut self, app: &App) -> Result<(), Error> {
+        let provide_patterns = serde_json::to_string(&app.grants.provide_patterns)
+            .map_err(|_| Error::InvalidRequest)?;
+        let call_patterns =
+            serde_json::to_string(&app.grants.call_patterns).map_err(|_| Error::InvalidRequest)?;
         self.sql
             .execute(
-                "INSERT INTO apps(app_id,verifier,expires_at,revoked,read_all,write_all,call,provide,manage_apps,manage_nodes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT INTO apps(app_id,verifier,expires_at,revoked,read_all,write_all,provide_patterns,call_patterns) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     app.id.0,
                     app.verifier,
@@ -1120,15 +1125,13 @@ impl Transaction for SqlTransaction<'_> {
                     app.revoked,
                     all_flag(&app.grants.read),
                     all_flag(&app.grants.write),
-                    app.grants.call,
-                    app.grants.provide,
-                    app.grants.manage_apps,
-                    app.grants.manage_nodes
+                    provide_patterns,
+                    call_patterns
                 ],
             )
             .map_err(db)?;
         self.write_kinds(app)?;
-        self.write_provide_names(app)
+        Ok(())
     }
     fn apps(&mut self) -> Result<Vec<App>, Error> {
         let ids: Vec<Vec<u8>> = {
@@ -1151,13 +1154,29 @@ impl Transaction for SqlTransaction<'_> {
         Ok(apps)
     }
     fn update_app(&mut self, app: &App) -> Result<(), Error> {
-        let changed = self.sql.execute("UPDATE apps SET expires_at=?2,revoked=?3,read_all=?4,write_all=?5,call=?6,provide=?7,manage_apps=?8,manage_nodes=?9 WHERE app_id=?1",
-            params![app.id.0, app.expires_at, app.revoked, all_flag(&app.grants.read), all_flag(&app.grants.write), app.grants.call, app.grants.provide, app.grants.manage_apps, app.grants.manage_nodes]).map_err(db)?;
+        let provide_patterns = serde_json::to_string(&app.grants.provide_patterns)
+            .map_err(|_| Error::InvalidRequest)?;
+        let call_patterns =
+            serde_json::to_string(&app.grants.call_patterns).map_err(|_| Error::InvalidRequest)?;
+        let changed = self
+            .sql
+            .execute(
+                "UPDATE apps SET expires_at=?2,revoked=?3,read_all=?4,write_all=?5,provide_patterns=?6,call_patterns=?7 WHERE app_id=?1",
+                params![
+                    app.id.0,
+                    app.expires_at,
+                    app.revoked,
+                    all_flag(&app.grants.read),
+                    all_flag(&app.grants.write),
+                    provide_patterns,
+                    call_patterns
+                ],
+            )
+            .map_err(db)?;
         if changed != 1 {
             return Err(Error::NotFound);
         }
         self.write_kinds(app)?;
-        self.write_provide_names(app)?;
         changes::advance_grants(self.sql, app.id)
     }
     fn interpreter_registration(
@@ -1183,7 +1202,7 @@ impl Transaction for SqlTransaction<'_> {
         let row = self
             .sql
             .query_row(
-                "SELECT provider_id,app_id,name,contract_version,manifest,status,created_at,approved_at FROM interpreters WHERE app_id=?1 AND name=?2",
+                "SELECT provider_id,app_id,name,contract_version,manifest,status,created_at,approved_at FROM interpreters WHERE app_id=?1 AND name=?2 AND status IN (0,1)",
                 params![app.0, name],
                 interpreter_row,
             )
@@ -1227,6 +1246,92 @@ impl Transaction for SqlTransaction<'_> {
             )
             .map_err(db)?;
         Ok(())
+    }
+    fn append_interpreter_audit(
+        &mut self,
+        entry: &harmion_node::interpreter::InterpreterAudit,
+    ) -> Result<(), Error> {
+        let duration_ms: i64 = entry
+            .duration_ms
+            .try_into()
+            .map_err(|_| Error::InvalidRequest)?;
+        self.sql
+            .execute(
+                "INSERT INTO interpreter_audit
+                 (at,caller_app_id,provider_id,name,owner_app_id,manifest_digest,invocation_id,status,duration_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    entry.at,
+                    entry.caller_app_id.0,
+                    entry.provider_id.0,
+                    entry.name,
+                    entry.owner_app_id.0,
+                    entry.manifest_digest,
+                    entry.invocation_id.0,
+                    entry.status,
+                    duration_ms,
+                ],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+    fn interpreter_audit_entries(
+        &mut self,
+        limit: u32,
+    ) -> Result<Vec<harmion_node::interpreter::InterpreterAudit>, Error> {
+        let mut statement = self
+            .sql
+            .prepare(
+                "SELECT at,caller_app_id,provider_id,name,owner_app_id,manifest_digest,invocation_id,status,duration_ms
+                 FROM interpreter_audit ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(db)?;
+        let rows = statement
+            .query_map([i64::from(limit)], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Vec<u8>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })
+            .map_err(db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db)?;
+        rows.into_iter()
+            .map(
+                |(
+                    at,
+                    caller_app_id,
+                    provider_id,
+                    name,
+                    owner_app_id,
+                    manifest_digest,
+                    invocation_id,
+                    status,
+                    duration_ms,
+                )| {
+                    Ok(harmion_node::interpreter::InterpreterAudit {
+                        at,
+                        caller_app_id: AppId(fixed(caller_app_id)?),
+                        provider_id: ProviderId(fixed(provider_id)?),
+                        name,
+                        owner_app_id: AppId(fixed(owner_app_id)?),
+                        manifest_digest,
+                        invocation_id: harmion_protocol::interpreter::InvocationId(fixed(
+                            invocation_id,
+                        )?),
+                        status,
+                        duration_ms: duration_ms.try_into().map_err(|_| Error::CorruptLog)?,
+                    })
+                },
+            )
+            .collect()
     }
     fn update_interpreter_registration(
         &mut self,

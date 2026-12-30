@@ -564,3 +564,73 @@ fn signed_challenge_rejects_target_or_session_contradicting_the_body() {
         .unwrap_err();
     assert!(matches!(error, Error::OwnerAssertionInvalid));
 }
+
+#[test]
+fn interpreter_revoke_target_must_match_the_body_provider_id() {
+    let mut test = Test::new();
+    test.enroll();
+
+    let provider_id = [9u8; 32];
+    let body = format!(r#"{{"provider_id":"{}"}}"#, hex(&provider_id)).into_bytes();
+
+    let request = ChallengeRequest {
+        operation: "interpreter-revoke".into(),
+        target: Some(hex(&provider_id)),
+        args_sha256: hex(&harmion_protocol::owner::args_hash(&body)),
+        session: None,
+    };
+    let id = test.host.random_bytes().unwrap();
+    let challenge = test
+        .store
+        .transaction(move |tx| owner::challenge(tx, Actor::Owner, request, id, 200))
+        .unwrap();
+    let challenge_id = harmion_protocol::unhex(&challenge.challenge).unwrap();
+    let signature = test.sign(&statement(&challenge));
+    let _credential = test.admin.clone();
+    test.store
+        .transaction(move |tx| {
+            owner::authorize(
+                tx,
+                Actor::Owner,
+                "interpreter-revoke",
+                &body,
+                Some(challenge_id),
+                Some(&signature),
+                "test",
+                200,
+            )
+        })
+        .unwrap();
+
+    let body = format!(r#"{{"provider_id":"{}"}}"#, hex(&provider_id)).into_bytes();
+    let request = ChallengeRequest {
+        operation: "interpreter-revoke".into(),
+        target: Some(hex(&[1u8; 32])),
+        args_sha256: hex(&harmion_protocol::owner::args_hash(&body)),
+        session: None,
+    };
+    let id = test.host.random_bytes().unwrap();
+    let challenge = test
+        .store
+        .transaction(move |tx| owner::challenge(tx, Actor::Owner, request, id, 200))
+        .unwrap();
+    let challenge_id = harmion_protocol::unhex(&challenge.challenge).unwrap();
+    let signature = test.sign(&statement(&challenge));
+    let _credential = test.admin.clone();
+    let error = test
+        .store
+        .transaction(move |tx| {
+            owner::authorize(
+                tx,
+                Actor::Owner,
+                "interpreter-revoke",
+                &body,
+                Some(challenge_id),
+                Some(&signature),
+                "test",
+                200,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::OwnerAssertionInvalid));
+}

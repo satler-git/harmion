@@ -40,11 +40,9 @@ fn connection_tokens(t: &mut Test) -> (AppId, harmion_node::oauth::Tokens) {
         grants: harmion_protocol::GrantSpec {
             read: Some(harmion_protocol::FilterSpec::All),
             write: Some(harmion_protocol::FilterSpec::All),
-            call: false,
-            provide: false,
-            provide_names: Vec::new(),
+            provide_patterns: Vec::new(),
+            call_patterns: Vec::new(),
         },
-        provider: None,
         providers: Vec::new(),
         provider_replace: false,
     };
@@ -54,9 +52,10 @@ fn connection_tokens(t: &mut Test) -> (AppId, harmion_node::oauth::Tokens) {
         &mut t.host,
         Actor::Owner,
         started.id,
-        true,
-        false,
-        None,
+        harmion_node::connect::ApprovalOptions {
+            allow: true,
+            ..Default::default()
+        },
     )
     .unwrap();
     let completion =

@@ -11,7 +11,8 @@ status and platform gaps are in
 - [`crates/wiki-core`](../../crates/wiki-core): wiki syntax, links,
   transclusion, outline, canonical fences, link index.
 - [`apps/wiki-server`](../wiki-server): Unix-socket JSON-RPC, node-backed
-  snapshot/store, workspace/index, snippet conversion, export, provider loop.
+  snapshot/store, workspace/index, snippet conversion, export, built-in
+  Interpreter v2 providers and their single-WebSocket attach loop.
 - [`apps/wiki-gui`](../wiki-gui): Folio shell (AntiWebUI).
 - [`apps/wiki-lsp`](../wiki-lsp): stdio LSP for `wiki://<id>`.
 - [`apps/wiki/nvim`](nvim): Neovim plugin and integration test.
@@ -58,6 +59,16 @@ See [apps/wiki/nvim/README.md](nvim/README.md).
 - `status`, `create_page`, `create_snippet`, `convert_fence`, `delete`,
   `transclude`, `export`, `conflicts`, `provider_list`, `provider_call`,
   `attachment_put`, `attachment_get`, `attachment_gc`
+- `interpreter-list`, `interpreter-describe`, `interpreter-watch`,
+  `interpreter-call`, `interpreter-cancel` (the snake_case aliases are also
+  accepted). These are local bridges to the node's Interpreter v2 App API and
+  require `serve --node`; `interpreter-watch` long-polls for up to 20 seconds,
+  and calls/cancels run on separate connections so a waiting call never blocks
+  cancellation.
+
+`provider_list` / `provider_call` remain as the local-only helpers for the
+built-in providers and for older clients. Node-backed clients use the
+Interpreter v2 bridge above.
 
 CLI helpers: `list`, `open`, `workspace`, `search`, `save`, `status`,
 `conflicts`, `transclude`, `export`.
@@ -96,7 +107,9 @@ not `admin.secret`:
 ./target/debug/wiki-server connect --node ./node-a
 # approve the printed connection_id in `harmion tui` (approval inbox) or with
 # `harmion --node ./node-a connect approve CONNECTION_ID`
-# if this replaces an earlier Wiki registration, add `--replace` to connect-approve
+# if this replaces an earlier Wiki registration, add `--replace`; the CLI
+# captures the current manifest digests unless --expected-manifest-digest
+# NAME=DIGEST is given
 ./target/debug/wiki-server serve --node ./node-a
 ```
 
@@ -113,6 +126,27 @@ server is stopped, it opens that cache and labels the window
 `オフラインキャッシュ` instead of silently showing demo data.
 
 `connect` registers all three Wiki Interpreter providers (`wiki/backlinks`,
-`wiki/outline`, `wiki/transclude`) through one connection request. Use
-`--provider-name NAME` to register only one, or `--no-provider` to connect as a
-consumer only. The device keeps one attach loop per registered provider.
+`wiki/outline`, `wiki/transclude`) as `ProviderManifest` entries in one
+version 3 connection offer, with a default `wiki/*` `provide_patterns` grant and
+`*` `call_patterns`; use `--no-call` / `--no-provide` to omit those grants,
+`--provide-name PATTERN` to choose provide patterns, `--provider-name NAME` to
+register only one manifest, or `--no-provider` to connect without registering
+manifests (the provide patterns are still granted for later dynamic
+registration). `--no-provide` also suppresses the manifests. On approval, the
+node returns `provider_id` bindings that are stored in `credentials.json`.
+
+On startup `serve --node` registers the built-in manifests matching the app's
+`provide_patterns`, rechecks `pending` ones with bounded backoff until the
+owner approves them, and attaches every approved `(provider_id,
+manifest_digest)` over one shared `/provider/v2/connect` WebSocket. Detached or
+tombstoned names wait rather than tight-looping. The node, subscription pump and
+provider loop share one process-wide `RefreshGate`; a reconnecting provider
+reloads `credentials.json` inside the gate and only refreshes when needed, so a
+rotated refresh token is not presented twice.
+
+The built-in manifests declare `reads: ["wiki"]`, `contract_version: 2` and
+`max_concurrency: 8`; there is no `default_timeout_ms` (timeouts are per call).
+Their input is an explicit `id` (and `depth: 1..3` for `wiki/transclude`), not a
+pushed Content snapshot. The local bridge exposes the node's `displays[]`
+result; `wiki-gui` consumes that result through `interpreter-list` /
+`interpreter-watch` / `interpreter-call` instead of calling node internals.
