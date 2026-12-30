@@ -1144,3 +1144,82 @@ fn utf8_chunks_split_on_character_boundaries_and_reassemble() {
     assert!(split_utf8_chunks("abc", 0).is_err());
     assert!(split_utf8_chunks("", 1).unwrap().is_empty());
 }
+
+#[test]
+fn grant_kinds_reject_control_bidi_and_oversized_values() {
+    let kinds = |values: Vec<&str>| harmion_protocol::GrantSpec {
+        read: Some(harmion_protocol::FilterSpec::Kinds {
+            kinds: values.into_iter().map(str::to_owned).collect(),
+        }),
+        write: None,
+        provide_patterns: Vec::new(),
+        call_patterns: Vec::new(),
+    };
+    assert!(harmion_protocol::validate_grant_spec(&kinds(vec!["wiki", "mote"])).is_ok());
+
+    for unsafe_kind in [
+        "wi\u{1b}[31mki",
+        "wiki\nforged",
+        "wiki\rforged",
+        "wiki\u{0}forged",
+        "wiki\u{85}forged",
+        "wiki\u{202e}desrever",
+        "wiki\u{2066}isolate",
+        "wiki\u{200e}lrm",
+        "wiki\u{200f}rlm",
+        "wiki\u{061c}alm",
+        "wiki\u{2028}line",
+    ] {
+        assert!(
+            harmion_protocol::validate_grant_spec(&kinds(vec![unsafe_kind])).is_err(),
+            "{unsafe_kind:?}"
+        );
+    }
+    assert!(
+        harmion_protocol::validate_grant_spec(&kinds(vec![""])).is_err(),
+        "empty kind"
+    );
+    let oversized = "x".repeat(MAX_KIND_BYTES + 1);
+    assert!(
+        harmion_protocol::validate_grant_spec(&kinds(vec![oversized.as_str()])).is_err(),
+        "oversized kind"
+    );
+    let too_many: Vec<String> = (0..=MAX_READS)
+        .map(|index| format!("kind{index}"))
+        .collect();
+    assert!(
+        harmion_protocol::validate_grant_spec(&harmion_protocol::GrantSpec {
+            read: None,
+            write: Some(harmion_protocol::FilterSpec::Kinds { kinds: too_many }),
+            provide_patterns: Vec::new(),
+            call_patterns: Vec::new(),
+        })
+        .is_err(),
+        "too many kinds"
+    );
+}
+
+#[test]
+fn manifest_text_rejects_terminal_controls_and_bidi_controls() {
+    for unsafe_text in [
+        "safe\u{1b}[31mred",
+        "line one\nline two",
+        "line one\rline two",
+        "tab\tseparated",
+        "c1\u{9b}control",
+        "bidi\u{202e}override",
+        "isolate\u{2067}test",
+        "lrm\u{200e}test",
+        "rlm\u{200f}test",
+        "alm\u{061c}test",
+    ] {
+        for field in ["title", "description"] {
+            let mut value = manifest_json("wiki/2hop");
+            value[field] = json!(unsafe_text);
+            assert!(decode_value(&value).is_err(), "{field}: {unsafe_text:?}");
+        }
+        let mut summary = manifest_json("wiki/2hop");
+        summary["examples"] = json!([{"summary": unsafe_text, "input": {}}]);
+        assert!(decode_value(&summary).is_err(), "summary: {unsafe_text:?}");
+    }
+}

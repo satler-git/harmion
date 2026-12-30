@@ -38,32 +38,53 @@ internal data class ConnectionApprovalPlan(
     val tombstonedNames: Set<String>,
 )
 
+/** How the Apps screen presents a pending connection request. */
+internal enum class PendingConnectionRoute {
+    /** A verified local caller: approval runs only in ApprovalActivity. */
+    APPROVAL_ACTIVITY,
+    /** No verified caller: the request is informational and cannot be approved here. */
+    UNVERIFIED,
+}
+
+internal fun pendingConnectionRoute(hasVerifiedGrant: Boolean): PendingConnectionRoute =
+    if (hasVerifiedGrant) PendingConnectionRoute.APPROVAL_ACTIVITY else PendingConnectionRoute.UNVERIFIED
+
+/**
+ * Approval needs the interpreter list so replacement and tombstone warnings
+ * are shown. Missing metadata fails closed instead of approving with unknowns.
+ */
+internal fun canApprovePendingConnection(
+    interpreterListLoaded: Boolean,
+    hasVerifiedGrant: Boolean,
+): Boolean = interpreterListLoaded && hasVerifiedGrant
+
 internal fun parseInterpreterList(list: JSONObject?): InterpreterListModel {
     if (list == null) {
         return InterpreterListModel(emptyList(), emptyList(), INTERPRETER_STATES.associateWith { 0 })
     }
-    val tombstones = stringArray(list.optJSONArray("tombstones"))
-    val tombstoneSet = tombstones.toSet()
+    val rawTombstones = stringArray(list.optJSONArray("tombstones"))
+    val tombstoneSet = rawTombstones.toSet()
+    val tombstones = rawTombstones.map(::sanitizeUntrusted)
     val providers =
         list.optJSONArray("providers")?.let { array ->
             (0 until array.length()).mapNotNull { index ->
                 array.optJSONObject(index)?.let { provider ->
-                    val name = provider.optString("name")
+                    val rawName = provider.optString("name")
                     InterpreterProviderView(
                         providerId = provider.optString("provider_id"),
-                        name = name,
+                        name = sanitizeUntrusted(rawName),
                         status = provider.optString("status"),
-                        title = provider.optString("title"),
-                        description = provider.optString("description"),
+                        title = sanitizeUntrusted(provider.optString("title")),
+                        description = sanitizeUntrusted(provider.optString("description")),
                         ownerAppId = provider.optString("owner_app_id"),
                         ownerDisplay = ownerDisplay(provider),
                         manifestDigest = provider.optString("manifest_digest"),
-                        reads = stringArray(provider.optJSONArray("reads")),
+                        reads = stringArray(provider.optJSONArray("reads")).map(::sanitizeUntrusted),
                         connected = provider.optBoolean("connected"),
                         maxConcurrency = provider.optInt("max_concurrency"),
                         contractVersion = provider.optInt("contract_version"),
                         tombstone =
-                            provider.optBoolean("tombstone") || name in tombstoneSet,
+                            provider.optBoolean("tombstone") || rawName in tombstoneSet,
                     )
                 }
             }
@@ -80,23 +101,31 @@ internal fun ownerDisplay(provider: JSONObject): String {
         } else {
             ""
         }
-    if (name.isNotEmpty()) return name
-    return shortId(provider.optString("owner_app_id"))
+    if (name.isNotEmpty()) return sanitizeUntrusted(name)
+    return sanitizeUntrusted(shortId(provider.optString("owner_app_id")))
 }
 
 internal fun providerSummaryLines(provider: InterpreterProviderView): List<String> =
     listOf(
-        "provider_id: ${provider.providerId.ifEmpty { "—" }}",
-        "name: ${provider.name.ifEmpty { "—" }}",
-        "status: ${provider.status.ifEmpty { "—" }}",
+        "provider_id: ${sanitizeUntrusted(provider.providerId).ifEmpty { "—" }}",
+        "name: ${sanitizeUntrusted(provider.name).ifEmpty { "—" }}",
+        "status: ${sanitizeUntrusted(provider.status).ifEmpty { "—" }}",
         "tombstone: ${
             if (provider.tombstone) "true（過去に revoke された名前。再承認で解除）" else "false"
         }",
-        "title: ${provider.title.ifEmpty { "—" }}",
-        "description: ${provider.description.ifEmpty { "—" }}",
-        "owner: ${provider.ownerDisplay} (owner_app_id: ${provider.ownerAppId.ifEmpty { "—" }})",
-        "manifest_digest: ${provider.manifestDigest.ifEmpty { "—" }}",
-        "reads: ${if (provider.reads.isEmpty()) "なし" else provider.reads.joinToString(", ")}",
+        "title: ${sanitizeUntrusted(provider.title).ifEmpty { "—" }}",
+        "description: ${sanitizeUntrusted(provider.description).ifEmpty { "—" }}",
+        "owner: ${sanitizeUntrusted(provider.ownerDisplay)} (owner_app_id: ${
+            sanitizeUntrusted(provider.ownerAppId).ifEmpty { "—" }
+        })",
+        "manifest_digest: ${sanitizeUntrusted(provider.manifestDigest).ifEmpty { "—" }}",
+        "reads: ${
+            if (provider.reads.isEmpty()) {
+                "なし"
+            } else {
+                provider.reads.joinToString(", ") { sanitizeUntrusted(it) }
+            }
+        }",
         "max_concurrency: ${provider.maxConcurrency}",
         "connected: ${provider.connected}",
         "contract_version: ${provider.contractVersion}",
@@ -107,7 +136,11 @@ internal fun interpreterListSummary(model: InterpreterListModel): List<String> {
     val states =
         INTERPRETER_STATES.joinToString(" ") { state -> "$state=${counts[state] ?: 0}" }
     val tombstones =
-        if (model.tombstones.isEmpty()) "なし" else model.tombstones.joinToString(", ")
+        if (model.tombstones.isEmpty()) {
+            "なし"
+        } else {
+            model.tombstones.joinToString(", ") { sanitizeUntrusted(it) }
+        }
     return listOf("states: $states", "tombstones: $tombstones")
 }
 
@@ -133,11 +166,11 @@ internal fun connectionProviderLines(connection: JSONObject): List<String> {
     connection.optJSONArray("providers")?.let { array ->
         for (index in 0 until array.length()) {
             val manifest = array.optJSONObject(index) ?: continue
-            val name = manifest.optString("name")
+            val name = sanitizeUntrusted(manifest.optString("name"))
             if (name.isEmpty()) continue
-            val title = manifest.optString("title")
+            val title = sanitizeUntrusted(manifest.optString("title"))
             lines += if (title.isEmpty()) "Provider: $name" else "Provider: $name — $title"
-            val reads = stringArray(manifest.optJSONArray("reads"))
+            val reads = stringArray(manifest.optJSONArray("reads")).map(::sanitizeUntrusted)
             lines += "reads: ${if (reads.isEmpty()) "なし" else reads.joinToString(", ")}"
         }
     }
@@ -204,7 +237,8 @@ internal fun interpreterApproveSummary(
     replace: Boolean,
     tombstoned: Boolean,
 ): String {
-    val label = name?.takeIf { it.isNotEmpty() }?.let { "「$it」" }.orEmpty()
+    val label =
+        name?.let(::sanitizeUntrusted)?.takeIf { it.isNotEmpty() }?.let { "「$it」" }.orEmpty()
     val lines = mutableListOf(
         "Interpreter Provider $providerId$label を承認 — expected_manifest_digest=$expectedManifestDigest replace=$replace",
     )
@@ -214,6 +248,7 @@ internal fun interpreterApproveSummary(
 }
 
 internal fun interpreterRevokeSummary(providerId: String, name: String?): String {
-    val label = name?.takeIf { it.isNotEmpty() }?.let { "「$it」" }.orEmpty()
+    val label =
+        name?.let(::sanitizeUntrusted)?.takeIf { it.isNotEmpty() }?.let { "「$it」" }.orEmpty()
     return "Interpreter Provider $providerId$label を revoke — 名前${label}に tombstone が立ち、同名の再登録は所有者承認待ち (pending) になります"
 }

@@ -76,8 +76,28 @@ pub struct GrantSpec {
 }
 
 pub fn validate_grant_spec(grants: &GrantSpec) -> Result<(), CodecError> {
+    validate_filter(&grants.read)?;
+    validate_filter(&grants.write)?;
     crate::interpreter::validate_patterns(&grants.provide_patterns)?;
     crate::interpreter::validate_patterns(&grants.call_patterns)?;
+    Ok(())
+}
+
+fn validate_filter(filter: &Option<FilterSpec>) -> Result<(), CodecError> {
+    let Some(FilterSpec::Kinds { kinds }) = filter else {
+        return Ok(());
+    };
+    if kinds.len() > crate::interpreter::MAX_READS {
+        return Err(CodecError::TooManyItems);
+    }
+    for kind in kinds {
+        if kind.is_empty()
+            || kind.len() > crate::interpreter::MAX_KIND_BYTES
+            || crate::interpreter::contains_unsafe_text(kind)
+        {
+            return Err(CodecError::InvalidFieldValue);
+        }
+    }
     Ok(())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

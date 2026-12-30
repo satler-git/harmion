@@ -101,6 +101,22 @@ async fn app_call_ok(node: &Node, credential: &[u8; 32], operation: &str, body: 
     response.body
 }
 
+async fn issue_app(node: &Node, grants: GrantSpec) -> [u8; 32] {
+    let issued = node
+        .owner
+        .call(
+            "issue-app",
+            &serde_json::to_vec(&IssueAppRequest {
+                grants,
+                expires_at: i64::MAX.to_string(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    protocol::unhex(issued["credential"].as_str().unwrap()).unwrap()
+}
+
 #[tokio::test]
 async fn connect_start_v3_registers_providers_and_revoke_detaches_with_tombstone() {
     let node = start_node().await;
@@ -324,4 +340,95 @@ async fn connect_start_v3_registers_providers_and_revoke_detaches_with_tombstone
     )
     .await;
     assert_eq!(described["status"], "approved");
+}
+
+#[tokio::test]
+async fn interpreter_list_excludes_an_approved_name_from_active_tombstones() {
+    let node = start_node().await;
+    let grants = GrantSpec {
+        read: Some(FilterSpec::All),
+        write: None,
+        provide_patterns: vec!["ledger/*".into()],
+        call_patterns: Vec::new(),
+    };
+    let owner_app = issue_app(&node, grants.clone()).await;
+    let other_app = issue_app(&node, grants).await;
+    let shared = manifest("ledger/shared", &["ledger"]);
+
+    let approved = app_call_ok(
+        &node,
+        &owner_app,
+        "interpreter-register",
+        &serde_json::to_vec(&shared).unwrap(),
+    )
+    .await;
+    assert_eq!(approved["status"], "approved");
+    let approved_id = approved["provider_id"].as_str().unwrap().to_owned();
+
+    // A second app registers the occupied name: it becomes pending.
+    let pending = app_call_ok(
+        &node,
+        &other_app,
+        "interpreter-register",
+        &serde_json::to_vec(&shared).unwrap(),
+    )
+    .await;
+    assert_eq!(pending["status"], "pending");
+    let pending_id = pending["provider_id"].as_str().unwrap().to_owned();
+
+    // Revoking the pending row must not create a tombstone while the name
+    // still has an approved Provider.
+    let revoked = node
+        .owner
+        .call(
+            "interpreter-revoke",
+            &serde_json::to_vec(&json!({"provider_id": pending_id})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked["status"], "revoked");
+
+    let listed = node.owner.call("interpreter-list", &[]).await.unwrap();
+    assert!(
+        listed["tombstones"].as_array().unwrap().is_empty(),
+        "an approved name is not tombstoned: {listed}"
+    );
+    let providers = listed["providers"].as_array().unwrap();
+    let approved_row = providers
+        .iter()
+        .find(|provider| provider["provider_id"] == approved_id.as_str())
+        .unwrap();
+    assert_eq!(approved_row["status"], "approved");
+    assert_eq!(approved_row["tombstone"], false);
+    let revoked_row = providers
+        .iter()
+        .find(|provider| provider["provider_id"] == pending_id.as_str())
+        .unwrap();
+    assert_eq!(revoked_row["status"], "revoked");
+    assert_eq!(revoked_row["tombstone"], false);
+
+    // Once the approved Provider is revoked, the name becomes an active
+    // tombstone again.
+    node.owner
+        .call(
+            "interpreter-revoke",
+            &serde_json::to_vec(&json!({"provider_id": approved_id})).unwrap(),
+        )
+        .await
+        .unwrap();
+    let listed = node.owner.call("interpreter-list", &[]).await.unwrap();
+    assert!(
+        listed["tombstones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "ledger/shared"),
+        "{listed}"
+    );
+    let providers = listed["providers"].as_array().unwrap();
+    let revoked_row = providers
+        .iter()
+        .find(|provider| provider["provider_id"] == pending_id.as_str())
+        .unwrap();
+    assert_eq!(revoked_row["tombstone"], true);
 }

@@ -957,17 +957,30 @@ impl Service {
                     .await?;
                 let inner = self.lock()?;
                 let mut providers = Vec::with_capacity(records.len());
-                let mut tombstones = BTreeSet::new();
+                // A tombstone is active only while no approved registration
+                // owns the same name. Match `tombstone_names_of` in the node so
+                // an approved Provider is never reported as tombstoned merely
+                // because an older revoked row still exists.
+                let approved_names: BTreeSet<&str> = records
+                    .iter()
+                    .filter(|record| record.registration.status == ProviderStatus::Approved)
+                    .map(|record| record.registration.name.as_str())
+                    .collect();
+                let tombstones: BTreeSet<String> = records
+                    .iter()
+                    .filter(|record| {
+                        record.registration.status == ProviderStatus::Revoked
+                            && !approved_names.contains(record.registration.name.as_str())
+                    })
+                    .map(|record| record.registration.name.clone())
+                    .collect();
                 for record in &records {
                     let connected = inner.sessions.is_connected(record.registration.provider);
                     let mut value = serde_json::to_value(record.summary(connected)?)
                         .map_err(|_| harmion_node::Error::InvalidRequest)?;
-                    let revoked = record.registration.status == ProviderStatus::Revoked;
-                    if revoked {
-                        tombstones.insert(record.registration.name.clone());
-                    }
+                    let tombstoned = tombstones.contains(&record.registration.name);
                     if let Some(object) = value.as_object_mut() {
-                        object.insert("tombstone".into(), json!(revoked));
+                        object.insert("tombstone".into(), json!(tombstoned));
                     }
                     providers.push(value);
                 }

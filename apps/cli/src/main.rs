@@ -23,7 +23,7 @@ use harmion_client::{
 };
 use resolution::{MergeInputRequest, MergePart, parse_selections};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
@@ -109,17 +109,7 @@ fn write_output(path: &str, bytes: &[u8]) -> Result<()> {
 /// Strip control characters so an attacker-supplied path, label or comment
 /// cannot rewrite the approval prompt the user reads on the terminal.
 fn one_line(text: &str) -> String {
-    text.chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    display::sanitize_untrusted(text)
 }
 
 /// SHA-256 of arbitrary bytes. The protocol crate exposes the digest it uses
@@ -530,6 +520,75 @@ fn provider_context(list: &serde_json::Value, provider_id: &str) -> (Option<Stri
     (name, tombstoned)
 }
 
+/// Fail closed when a management read needed for a safe approval decision fails.
+fn require_fetched(
+    result: std::result::Result<serde_json::Value, harmion_client::Error>,
+    what: &str,
+) -> Result<serde_json::Value> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(format!(
+            "{what} を取得できません: {}",
+            display::format_client_error(&error)
+        )
+        .into()),
+    }
+}
+
+/// Offer Provider names that currently have an active tombstone.
+fn connection_tombstoned_names(
+    offer_provider_names: &[String],
+    interpreter_list: &serde_json::Value,
+) -> BTreeSet<String> {
+    let active = display::tombstones(interpreter_list);
+    offer_provider_names
+        .iter()
+        .filter(|name| active.contains(name.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn connect_approval_summary(
+    connection_id: &str,
+    deny: bool,
+    replace: bool,
+    offer_display: &str,
+    expected_manifest_digests: Option<&BTreeMap<String, String>>,
+    tombstoned_names: &BTreeSet<String>,
+) -> String {
+    let mut summary = format!(
+        "接続要求 {} を{}",
+        display::sanitize_untrusted(connection_id),
+        if deny { "拒否" } else { "承認" }
+    );
+    if !offer_display.is_empty() {
+        summary.push('\n');
+        summary.push_str(offer_display);
+    }
+    if replace {
+        summary.push_str("\n既存の承認済み Provider を置き換えます");
+    }
+    if let Some(expected) = expected_manifest_digests {
+        let pairs = expected
+            .iter()
+            .map(|(name, digest)| {
+                format!(
+                    "{}={}",
+                    display::sanitize_untrusted(name),
+                    display::sanitize_untrusted(digest)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        summary.push_str(&format!("\nexpected_manifest_digests: {pairs}"));
+    }
+    if !tombstoned_names.is_empty() {
+        summary.push('\n');
+        summary.push_str(display::APPROVE_TOMBSTONE_NOTICE);
+    }
+    summary
+}
+
 async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Value> {
     if cli.ssh.is_some() && cli.app_token_file.is_some() {
         return Err("--app-token-file is local only and cannot be combined with --ssh".into());
@@ -708,17 +767,27 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
             } => {
                 let explicit = parse_expected_manifest_digests(expected_manifest_digests)?;
                 let mut expected = explicit.clone();
-                let mut offer_display = None;
-                if let Ok(connections) = management.call("connect-list", &[]).await
-                    && let Some(connection) = display::find_connection(&connections, id)
-                {
-                    offer_display = Some(display::format_connection_offer(connection));
-                    if *replace && expected.is_empty() {
-                        let names = display::connection_provider_names(connection);
-                        if let Ok(list) = management.call("interpreter-list", &[]).await {
-                            expected = display::expected_manifest_digests(&names, &list);
-                        }
-                    }
+                let connections = require_fetched(
+                    management.call("connect-list", &[]).await,
+                    "接続要求一覧 (connect-list)",
+                )?;
+                let connection = display::find_connection(&connections, id).ok_or_else(|| {
+                    format!(
+                        "接続要求 {} が見つかりません (connect-list)",
+                        display::sanitize_untrusted(id)
+                    )
+                })?;
+                let offer_display = display::format_connection_offer(connection);
+                let provider_names = display::connection_provider_names(connection);
+                let interpreter_list = require_fetched(
+                    management.call("interpreter-list", &[]).await,
+                    "Interpreter Provider 一覧 (interpreter-list)",
+                )?;
+                let tombstoned_names =
+                    connection_tombstoned_names(&provider_names, &interpreter_list);
+                if *replace && expected.is_empty() {
+                    expected =
+                        display::expected_manifest_digests(&provider_names, &interpreter_list);
                 }
                 let expected_manifest_digests = if *replace || !explicit.is_empty() {
                     Some(expected)
@@ -731,26 +800,14 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                     *replace,
                     expected_manifest_digests.clone(),
                 )?;
-                let mut summary = format!(
-                    "接続要求 {} を{}",
-                    one_line(id),
-                    if *deny { "拒否" } else { "承認" }
+                let summary = connect_approval_summary(
+                    id,
+                    *deny,
+                    *replace,
+                    &offer_display,
+                    expected_manifest_digests.as_ref(),
+                    &tombstoned_names,
                 );
-                if let Some(offer) = &offer_display {
-                    summary.push('\n');
-                    summary.push_str(offer);
-                }
-                if *replace {
-                    summary.push_str("\n既存の承認済み Provider を置き換えます");
-                }
-                if let Some(expected) = &expected_manifest_digests {
-                    let pairs = expected
-                        .iter()
-                        .map(|(name, digest)| format!("{name}={digest}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    summary.push_str(&format!("\nexpected_manifest_digests: {pairs}"));
-                }
                 if !owner.enforce {
                     eprintln!("{summary}");
                 }
@@ -806,10 +863,11 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
             } => {
                 let (provider, body) =
                     interpreter_approve_body(id, expected_manifest_digest, *replace)?;
-                let (name, tombstoned) = match management.interpreter_list().await {
-                    Ok(list) => provider_context(&list, id),
-                    Err(_) => (None, false),
-                };
+                let list = require_fetched(
+                    management.interpreter_list().await,
+                    "Interpreter Provider 一覧 (interpreter-list)",
+                )?;
+                let (name, tombstoned) = provider_context(&list, id);
                 let summary = display::interpreter_approve_summary(
                     id,
                     name.as_deref(),
@@ -1063,7 +1121,7 @@ async fn main() {
         return;
     }
     match execute(&cli, directory.as_deref()).await {
-        Ok(result) => println!("{result}"),
+        Ok(result) => println!("{}", display::sanitize_terminal_text(&result.to_string())),
         Err(error) => {
             eprintln!("harmion: {}", display::format_error(error.as_ref()));
             std::process::exit(1);
@@ -1340,6 +1398,100 @@ mod tests {
         assert_eq!(value["allow"], true);
         assert_eq!(value["replace"], true);
         assert_eq!(value["expected_manifest_digests"]["wiki/outline"], digest);
+    }
+
+    #[test]
+    fn interpreter_list_fetch_failure_is_fail_closed() {
+        let error = require_fetched(
+            Err(harmion_client::Error::InvalidResponse),
+            "Interpreter Provider 一覧 (interpreter-list)",
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("Interpreter Provider 一覧 (interpreter-list)"),
+            "{message}"
+        );
+        let connection_error = require_fetched(
+            Err(harmion_client::Error::InvalidResponse),
+            "接続要求一覧 (connect-list)",
+        )
+        .unwrap_err();
+        assert!(
+            connection_error.to_string().contains("connect-list"),
+            "{connection_error}"
+        );
+        assert!(require_fetched(Ok(serde_json::json!({})), "x").is_ok());
+    }
+
+    #[test]
+    fn connect_approval_warns_for_tombstoned_offer_providers() {
+        let list = serde_json::json!({
+            "providers": [],
+            "tombstones": ["wiki/old", "other/name"]
+        });
+        let offer_names = vec![
+            "wiki/old".to_owned(),
+            "wiki/new".to_owned(),
+            "other/name".to_owned(),
+        ];
+        let tombstoned = connection_tombstoned_names(&offer_names, &list);
+        assert_eq!(
+            tombstoned,
+            BTreeSet::from(["wiki/old".to_owned(), "other/name".to_owned()])
+        );
+
+        let approve =
+            connect_approval_summary("c1", false, false, "connection_id: c1", None, &tombstoned);
+        assert!(
+            approve.contains(display::APPROVE_TOMBSTONE_NOTICE),
+            "{approve}"
+        );
+        let deny =
+            connect_approval_summary("c1", true, true, "connection_id: c1", None, &tombstoned);
+        assert!(deny.contains(display::APPROVE_TOMBSTONE_NOTICE), "{deny}");
+
+        let clean = connect_approval_summary(
+            "c1",
+            false,
+            false,
+            "connection_id: c1",
+            None,
+            &BTreeSet::new(),
+        );
+        assert!(
+            !clean.contains(display::APPROVE_TOMBSTONE_NOTICE),
+            "{clean}"
+        );
+        assert!(connection_tombstoned_names(&["wiki/new".to_owned()], &list).is_empty());
+    }
+
+    #[test]
+    fn connect_approval_summary_sanitizes_untrusted_fields() {
+        let expected = BTreeMap::from([(
+            "wiki/\u{202e}evil\nname".to_owned(),
+            "cd\u{1b}[31m".to_owned(),
+        )]);
+        let tombstoned = BTreeSet::from(["wiki/\u{1b}[31mold".to_owned()]);
+        let summary = connect_approval_summary(
+            "c1\u{1b}[31m\nstatus: forged",
+            false,
+            true,
+            "connection_id: c1",
+            Some(&expected),
+            &tombstoned,
+        );
+        assert!(!summary.contains('\u{1b}'), "{summary:?}");
+        assert!(!summary.contains('\u{202e}'), "{summary:?}");
+        assert!(
+            !summary.lines().any(|line| line == "status: forged"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(display::APPROVE_TOMBSTONE_NOTICE),
+            "{summary}"
+        );
+        assert!(summary.contains("wiki/ evil name=cd [31m"), "{summary}");
     }
 
     #[cfg(unix)]

@@ -80,6 +80,17 @@ object ApprovalRegistry {
         return grants[token]
     }
 
+    /**
+     * The verified caller identity for a pending connection, if the bound
+     * service already issued a token to it. Used by the node's own Apps screen
+     * to tell a verified local request from an unverified one.
+     */
+    @Synchronized
+    fun grantForConnection(connectionId: String): Grant? {
+        prune()
+        return grants.values.firstOrNull { it.connectionId == connectionId }
+    }
+
     @Synchronized
     fun consume(token: String): Grant? {
         prune()

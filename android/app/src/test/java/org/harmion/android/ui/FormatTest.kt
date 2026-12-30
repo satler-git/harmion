@@ -11,6 +11,13 @@ import org.junit.Test
 class FormatTest {
     private fun JSONArray.toList(): List<String> = (0 until length()).map { getString(it) }
 
+    private fun Char.isUnsafe(): Boolean =
+        isISOControl() ||
+            this in '\u202A'..'\u202E' ||
+            this in '\u2066'..'\u2069' ||
+            this in '\u200E'..'\u200F' ||
+            this == '\u061C'
+
     @Test
     fun emptyPatternsAreDisplayedAsNoPermission() {
         val grants =
@@ -118,5 +125,57 @@ class FormatTest {
             )
         val label = errorLabel(error)
         assertTrue(label.contains("manifest_digest"))
+    }
+
+    @Test
+    fun kindsAndPatternsAreSanitizedForDisplay() {
+        val grants =
+            JSONObject()
+                .put(
+                    "read",
+                    JSONObject()
+                        .put("type", "kinds")
+                        .put(
+                            "kinds",
+                            JSONArray(
+                                listOf(
+                                    "wiki\u001b[31m",
+                                    "line\nbreak",
+                                    "bidi\u202Eevil",
+                                    "c1\u0085end",
+                                ),
+                            ),
+                        ),
+                )
+                .put(
+                    "provide_patterns",
+                    JSONArray(listOf("wiki/*\u001b", "bad\npattern", "\u2066mote/x\u2069")),
+                )
+                .put("call_patterns", JSONArray(listOf("wiki/call\u0007")))
+
+        val lines = grantSummary(grants)
+        assertTrue(lines.none { line -> line.any { it.isUnsafe() } })
+        val text = lines.joinToString("|")
+        assertTrue(text, text.contains("wiki[31m"))
+        assertTrue(text.contains("linebreak"))
+        assertTrue(text.contains("bidievil"))
+        assertTrue(text.contains("c1end"))
+        assertTrue(text.contains("wiki/*"))
+        assertTrue(text.contains("badpattern"))
+        assertTrue(text.contains("mote/x"))
+        assertTrue(text.contains("wiki/call"))
+    }
+
+    @Test
+    fun formatPatternListRemovesControlAndBidiCharacters() {
+        val formatted =
+            formatPatternList(
+                listOf("wiki/*\u001b", "bad\npattern", "\u202Eevil\u2066"),
+                CALL_WILDCARD_DELEGATION,
+            )
+        assertFalse(formatted.any { it.isUnsafe() })
+        assertTrue(formatted.contains("wiki/*"))
+        assertTrue(formatted.contains("badpattern"))
+        assertTrue(formatted.contains("evil"))
     }
 }

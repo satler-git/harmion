@@ -1,5 +1,6 @@
 package org.harmion.android.ui
 
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -30,6 +31,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -38,13 +40,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.harmion.android.HarmionApplication
+import org.harmion.android.approval.ApprovalRegistry
 import org.harmion.android.core.NodeRuntimeController
 import org.harmion.android.core.runCatchingCancellable
 import org.harmion.sdk.AdminRequests
+import org.harmion.sdk.NodeClient
 import org.json.JSONObject
 
 @Composable
@@ -60,9 +66,10 @@ fun AppsScreen(controller: NodeRuntimeController) {
     var revokingProvider by remember { mutableStateOf<InterpreterProviderView?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var errorTitle by remember { mutableStateOf("アプリ一覧を取得できませんでした") }
-    var busy by remember { mutableStateOf(false) }
     var providerBusy by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
+    var refresh by remember { mutableIntStateOf(0) }
+    var firstResume by remember { mutableStateOf(true) }
 
     fun reload() {
         loading = true
@@ -116,9 +123,20 @@ fun AppsScreen(controller: NodeRuntimeController) {
         }
     }
 
-    LaunchedEffect(Unit) { reload() }
+    // Reload when returning from the approval screen, without firing twice on
+    // first composition.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (firstResume) firstResume = false else refresh++
+    }
+    LaunchedEffect(refresh) { reload() }
 
     val pending = connections.filter { it.optString("status") == "pending" }
+    val pendingWithGrants =
+        pending.map { connection ->
+            connection to ApprovalRegistry.grantForConnection(connection.optString("connection_id"))
+        }
+    val verifiedPending = pendingWithGrants.filter { it.second != null }
+    val unverifiedPending = pendingWithGrants.filter { it.second == null }.map { it.first }
     val approved = connections.filter { it.optString("status") == "approved" }
     val revokedAppIds =
         apps.filter { it.optBoolean("revoked") }
@@ -138,35 +156,14 @@ fun AppsScreen(controller: NodeRuntimeController) {
     val interpreterModel = parseInterpreterList(interpreterList)
     val approvedProviderNames = interpreterModel.approvedNames
 
-    fun decidePending(connection: JSONObject, allow: Boolean) {
-        if (busy) return
-        busy = true
-        val plan = connectionApprovalPlan(connection, interpreterList)
-        scope.launch {
-            runCatchingCancellable {
-                withContext(Dispatchers.IO) {
-                    val admin = controller.adminClient()
-                    try {
-                        application.ownerAdmin.decideConnection(
-                            admin,
-                            activity,
-                            connection.getString("connection_id"),
-                            allow,
-                            replace = allow && plan.replace,
-                            expectedManifestDigests =
-                                if (allow && plan.replace) plan.expectedManifestDigests else null,
-                        )
-                    } finally {
-                        admin.close()
-                    }
-                }
-            }.onSuccess { reload() }
-                .onFailure {
-                    errorTitle = "操作できませんでした"
-                    error = errorLabel(it)
-                }
-            busy = false
-        }
+    fun openApproval(connectionId: String, token: String) {
+        val intent =
+            Intent(NodeClient.ACTION_APPROVE)
+                .setClassName(NodeClient.NODE_PACKAGE, NodeClient.APPROVAL_ACTIVITY)
+                .putExtra(NodeClient.EXTRA_CONNECTION_ID, connectionId)
+                .putExtra(NodeClient.EXTRA_APPROVAL_TOKEN, token)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
     }
 
     fun approveProvider(provider: InterpreterProviderView) {
@@ -299,14 +296,38 @@ fun AppsScreen(controller: NodeRuntimeController) {
             item { CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp) }
         }
 
-        if (pending.isNotEmpty()) {
+        if (verifiedPending.isNotEmpty()) {
             item { SectionHeader("承認待ち") }
-            items(pending, key = { it.optString("connection_id") }) { connection ->
+            items(verifiedPending, key = { it.first.optString("connection_id") }) { (connection, grant) ->
+                val verifiedGrant = requireNotNull(grant)
                 PendingCard(
                     connection = connection,
-                    plan = connectionApprovalPlan(connection, interpreterList),
-                    busy = busy,
-                    onAllow = { allow -> decidePending(connection, allow) },
+                    grant = verifiedGrant,
+                    plan =
+                        interpreterList?.let { list ->
+                            connectionApprovalPlan(connection, list)
+                        },
+                    approvalAvailable =
+                        canApprovePendingConnection(
+                            interpreterListLoaded = interpreterList != null,
+                            hasVerifiedGrant = true,
+                        ),
+                    onOpenApproval = {
+                        openApproval(connection.optString("connection_id"), verifiedGrant.token)
+                    },
+                )
+            }
+        }
+
+        if (unverifiedPending.isNotEmpty()) {
+            item { SectionHeader("未検証の接続要求") }
+            items(unverifiedPending, key = { it.optString("connection_id") }) { connection ->
+                UnverifiedPendingCard(
+                    connection = connection,
+                    plan =
+                        interpreterList?.let { list ->
+                            connectionApprovalPlan(connection, list)
+                        },
                 )
             }
         }
@@ -321,6 +342,7 @@ fun AppsScreen(controller: NodeRuntimeController) {
         if (visibleApproved.isNotEmpty()) {
             item { SectionHeader("承認済み") }
             items(visibleApproved, key = { it.optString("connection_id") }) { connection ->
+                val connectionName = untrustedName(connection)
                 HarmionCard(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -338,7 +360,7 @@ fun AppsScreen(controller: NodeRuntimeController) {
                         }
                         Column(Modifier.weight(1f)) {
                             Text(
-                                connection.optString("name", "アプリ"),
+                                connectionName,
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             Text(
@@ -466,10 +488,12 @@ fun AppsScreen(controller: NodeRuntimeController) {
 @Composable
 private fun PendingCard(
     connection: JSONObject,
-    plan: ConnectionApprovalPlan,
-    busy: Boolean,
-    onAllow: (Boolean) -> Unit,
+    grant: ApprovalRegistry.Grant,
+    plan: ConnectionApprovalPlan?,
+    approvalAvailable: Boolean,
+    onOpenApproval: () -> Unit,
 ) {
+    val displayName = untrustedName(connection)
     HarmionCard {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -487,7 +511,71 @@ private fun PendingCard(
             }
             Column(Modifier.weight(1f)) {
                 Text(
-                    connection.optString("name", "アプリ"),
+                    "接続要求",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    "ID ${shortId(connection.optString("connection_id"))}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Text("検証済みの呼び出し元", style = MaterialTheme.typography.labelLarge)
+        Text(
+            "パッケージ: ${sanitizeUntrusted(grant.packageName)}",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text("UID: ${grant.uid}", style = MaterialTheme.typography.bodySmall)
+        Text(
+            "署名証明書 (SHA-256): ${sanitizeUntrusted(grant.certificateSha256)}",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "未検証の表示名: $displayName",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        PendingConnectionDetails(connection, plan)
+        if (!approvalAvailable) {
+            Text(
+                "Interpreter Provider 一覧を取得できないため承認できません。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Button(
+            onClick = onOpenApproval,
+            enabled = approvalAvailable,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("承認画面を開く") }
+    }
+}
+
+@Composable
+private fun UnverifiedPendingCard(
+    connection: JSONObject,
+    plan: ConnectionApprovalPlan?,
+) {
+    val displayName = untrustedName(connection)
+    HarmionCard {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Icon(
+                    Icons.Rounded.Apps,
+                    contentDescription = null,
+                    modifier = Modifier.padding(10.dp).size(20.dp),
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "未検証の表示名: $displayName",
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
@@ -497,21 +585,43 @@ private fun PendingCard(
                 )
             }
         }
-        val grants = connection.optJSONObject("grants")
-        val lines = grantSummary(grants)
-        if (lines.isEmpty()) {
+        Text(
+            "この端末のアプリからの要求として確認できません。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+        PendingConnectionDetails(connection, plan)
+    }
+}
+
+@Composable
+private fun PendingConnectionDetails(
+    connection: JSONObject,
+    plan: ConnectionApprovalPlan?,
+) {
+    val grants = connection.optJSONObject("grants")
+    val lines = grantSummary(grants)
+    if (lines.isEmpty()) {
+        Text(
+            "権限の詳細を取得できませんでした。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    } else {
+        lines.forEach { Text("・$it", style = MaterialTheme.typography.bodySmall) }
+    }
+    val providerLines = connectionProviderLines(connection)
+    if (providerLines.isNotEmpty()) {
+        Text("Provider", style = MaterialTheme.typography.labelLarge)
+        providerLines.forEach { Text("・$it", style = MaterialTheme.typography.bodySmall) }
+    }
+    if (plan != null) {
+        if (plan.providerNames.any { it in plan.tombstonedNames }) {
             Text(
-                "権限の詳細を取得できませんでした。",
+                APPROVE_TOMBSTONE_NOTICE,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
-        } else {
-            lines.forEach { Text("・$it", style = MaterialTheme.typography.bodySmall) }
-        }
-        val providerLines = connectionProviderLines(connection)
-        if (providerLines.isNotEmpty()) {
-            Text("Provider", style = MaterialTheme.typography.labelLarge)
-            providerLines.forEach { Text("・$it", style = MaterialTheme.typography.bodySmall) }
         }
         if (plan.replace) {
             Text(
@@ -521,30 +631,23 @@ private fun PendingCard(
             )
             plan.expectedManifestDigests.forEach { (name, digest) ->
                 Text(
-                    "$name = $digest",
+                    "${sanitizeUntrusted(name)} = ${sanitizeUntrusted(digest)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(
-                onClick = { onAllow(false) },
-                enabled = !busy,
-                modifier = Modifier.weight(1f),
-            ) { Text("拒否") }
-            Button(
-                onClick = { onAllow(true) },
-                enabled = !busy,
-                modifier = Modifier.weight(1f),
-            ) { Text("許可") }
-        }
     }
 }
+
+private fun untrustedName(value: JSONObject): String =
+    sanitizeUntrusted(if (value.isNull("name")) "" else value.optString("name"))
+        .ifEmpty { "アプリ" }
 
 @Composable
 private fun AppCredentialCard(app: JSONObject, onManage: () -> Unit) {
     val grants = app.optJSONObject("grants")
+    val displayName = untrustedName(app)
     HarmionCard(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -562,7 +665,7 @@ private fun AppCredentialCard(app: JSONObject, onManage: () -> Unit) {
             }
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (app.isNull("name") || app.optString("name").isEmpty()) "アプリ" else app.optString("name"),
+                    displayName,
                     style = MaterialTheme.typography.titleSmall,
                 )
                 Text(
@@ -607,6 +710,7 @@ private fun AppManageSheet(
     var extension by remember(app) { mutableStateOf(0) }
     val providePatterns = parsePatternText(provideText)
     val callPatterns = parsePatternText(callText)
+    val displayName = untrustedName(app)
 
     androidx.compose.material3.ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -618,7 +722,7 @@ private fun AppManageSheet(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                if (app.isNull("name") || app.optString("name").isEmpty()) "アプリ" else app.optString("name"),
+                displayName,
                 style = MaterialTheme.typography.headlineSmall,
             )
             Text("provide_patterns", style = MaterialTheme.typography.labelLarge)
@@ -711,6 +815,8 @@ private fun InterpreterProviderCard(
     onApprove: () -> Unit,
     onRevoke: () -> Unit,
 ) {
+    val safeTitle = sanitizeUntrusted(provider.title)
+    val safeName = sanitizeUntrusted(provider.name)
     HarmionCard(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -718,29 +824,35 @@ private fun InterpreterProviderCard(
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    provider.title.ifEmpty { provider.name },
+                    safeTitle.ifEmpty { safeName },
                     style = MaterialTheme.typography.titleSmall,
                 )
                 Text(
-                    provider.name,
+                    safeName,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            StatusPill(provider.status)
+            StatusPill(sanitizeUntrusted(provider.status))
         }
         Text(
-            "owner: ${provider.ownerDisplay}",
+            "owner: ${sanitizeUntrusted(provider.ownerDisplay)}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-            "manifest_digest: ${provider.manifestDigest}",
+            "manifest_digest: ${sanitizeUntrusted(provider.manifestDigest)}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-            "reads: ${if (provider.reads.isEmpty()) "なし" else provider.reads.joinToString(", ")}",
+            "reads: ${
+                if (provider.reads.isEmpty()) {
+                    "なし"
+                } else {
+                    provider.reads.joinToString(", ") { sanitizeUntrusted(it) }
+                }
+            }",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

@@ -1,3 +1,4 @@
+use crate::display;
 use crate::tui::state::{Mode, Screen, UiState, help_text};
 use crate::tui::util::wrap_text;
 use ratatui::{
@@ -73,7 +74,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &UiState) {
         ),
         Span::raw(format!(
             " ({})  —  {}  enforce={}",
-            state.cli_label,
+            display::sanitize_untrusted(&state.cli_label),
             state.screen.title(),
             if state.enforce { "有効" } else { "無効" }
         )),
@@ -117,7 +118,11 @@ fn render_list(frame: &mut Frame, area: Rect, state: &UiState) {
         .take(height)
         .map(|(index, row)| {
             let marker = if index == state.selected { "> " } else { "  " };
-            let text = format!("{marker}{}  {}", row.title, row.subtitle);
+            let text = format!(
+                "{marker}{}  {}",
+                display::sanitize_untrusted(&row.title),
+                display::sanitize_untrusted(&row.subtitle)
+            );
             if index == state.selected {
                 Line::from(Span::styled(
                     text,
@@ -367,6 +372,7 @@ mod tests {
                     replace: false,
                     offer_display: String::new(),
                     expected_manifest_digests: Default::default(),
+                    tombstoned: false,
                 },
             },
             crate::tui::state::Row {
@@ -533,5 +539,58 @@ mod tests {
         assert_eq!(wrap_text("ab\ncd", 10), vec!["ab", "cd"]);
         assert_eq!(wrap_text("abcdef", 3), vec!["abc", "def"]);
         assert_eq!(wrap_text("日本語", 4), vec!["日本", "語"]);
+    }
+
+    #[test]
+    fn untrusted_terminal_controls_never_reach_the_buffer() {
+        let mut state = state_with_rows();
+        state.cli_label = "local\u{1b}[31m\u{202e}".into();
+        state.rows[0].title = "row\u{1b}[31m\nforged\u{202e}".into();
+        state.rows[0].subtitle = "subtitle\u{1b}]0;evil\u{7}\u{2066}".into();
+        state.rows[0].detail = "detail\u{1b}[2J\nnext\u{200e}".into();
+        state.detail = "banner\u{1b}[31m\u{061c}".into();
+        state.message = "message\u{1b}[31m\u{2028}".into();
+        let screen = render(&mut state, 100, 24);
+        assert!(screen.contains("row"), "{screen}");
+        assert!(!screen.contains('\u{1b}'), "{screen:?}");
+        assert!(!screen.contains('\u{7}'), "{screen:?}");
+        assert!(
+            screen.chars().all(|ch| {
+                ch == '\n'
+                    || !(ch.is_control()
+                        || matches!(
+                            ch,
+                            '\u{061C}'
+                                | '\u{200E}'
+                                | '\u{200F}'
+                                | '\u{2028}'
+                                | '\u{2029}'
+                                | '\u{202A}'..='\u{202E}'
+                                | '\u{2066}'..='\u{2069}'
+                        ))
+            }),
+            "{screen:?}"
+        );
+        assert!(
+            !screen.lines().any(|line| line == "forged"),
+            "injected newline created a line: {screen:?}"
+        );
+
+        state.set_error("error\u{1b}[31m\u{202e}\nnext");
+        let errored = render(&mut state, 80, 24);
+        assert!(!errored.contains('\u{1b}'), "{errored:?}");
+        assert!(!errored.contains('\u{202e}'), "{errored:?}");
+
+        state.set_confirm(
+            "title\u{1b}[31m",
+            "summary\u{1b}[31m\u{202e}\nforged".into(),
+            "yes",
+            None,
+            crate::tui::state::Pending::RotateRecovery,
+            None,
+        );
+        let confirmed = render(&mut state, 80, 24);
+        assert!(!confirmed.contains('\u{1b}'), "{confirmed:?}");
+        assert!(!confirmed.contains('\u{202e}'), "{confirmed:?}");
     }
 }

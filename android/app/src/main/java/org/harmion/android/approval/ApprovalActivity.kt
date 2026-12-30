@@ -77,10 +77,23 @@ import org.harmion.android.ui.connectionApprovalPlan
 import org.harmion.android.ui.connectionProviderLines
 import org.harmion.android.ui.errorLabel
 import org.harmion.android.ui.grantSummary
+import org.harmion.android.ui.sanitizeUntrusted
 import org.harmion.android.ui.theme.HarmionTheme
 import org.harmion.sdk.Hex
 import org.harmion.sdk.NodeClient
 import org.json.JSONObject
+
+/**
+ * The requesting app may open its own approval, and the node app may open it
+ * from its Apps screen. The caller must still hold a token registered in
+ * [ApprovalRegistry] for the request. Any third package is rejected.
+ */
+internal fun approvalLauncherAllowed(
+    launchedFrom: String?,
+    pendingPackage: String,
+    nodePackage: String,
+): Boolean =
+    launchedFrom != null && (launchedFrom == pendingPackage || launchedFrom == nodePackage)
 
 /**
  * Dialog-style approval activity.
@@ -139,7 +152,8 @@ class ApprovalActivity : FragmentActivity() {
                     "承認要求が見つからないか、有効期限が切れています。"
                 pending.connectionId != connectionId -> "承認要求が一致しません。"
                 launchedFrom == null -> "要求元アプリを確認できません。"
-                launchedFrom != pending.packageName -> "要求元アプリが承認要求と一致しません。"
+                !approvalLauncherAllowed(launchedFrom, pending.packageName, packageName) ->
+                    "要求元アプリが承認要求と一致しません。"
                 else -> null
             }
         grant = pending
@@ -234,8 +248,17 @@ class ApprovalActivity : FragmentActivity() {
                                         }
                                         .getOrNull()
                                 }
+                            // Tombstone and replacement warnings come from the
+                            // interpreter list. Without it the approval cannot be
+                            // shown safely, so fail closed instead of approving
+                            // with an empty plan.
                             val interpreter =
-                                runCatching { admin.interpreterList() }.getOrNull()
+                                runCatchingCancellable { admin.interpreterList() }.getOrElse {
+                                    throw IllegalStateException(
+                                        "Interpreter Provider 一覧を取得できないため承認できません。",
+                                        it,
+                                    )
+                                }
                             val plan = connectionApprovalPlan(request, interpreter)
                             LoadedApproval(request, label, existing, icon, plan)
                         } finally {
@@ -559,9 +582,18 @@ private fun IdentityCard(
 @Composable
 private fun RequestDetailsCard(request: JSONObject) {
     val name = sanitizeUntrusted(request.optString("name"))
-    val redirect = request.optString("redirect_uri").takeIf { it.isNotEmpty() }
+    val redirect =
+        request
+            .optString("redirect_uri")
+            .takeIf { it.isNotEmpty() }
+            ?.let(::sanitizeUntrusted)
+            ?.takeIf { it.isNotEmpty() }
     val webOrigin =
-        request.optString("web_origin").takeIf { it.isNotEmpty() && it != "null" }
+        request
+            .optString("web_origin")
+            .takeIf { it.isNotEmpty() && it != "null" }
+            ?.let(::sanitizeUntrusted)
+            ?.takeIf { it.isNotEmpty() }
     if (name.isEmpty() && redirect == null && webOrigin == null) return
     HarmionCard(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         SectionHeader("未検証の表示情報")
@@ -569,18 +601,6 @@ private fun RequestDetailsCard(request: JSONObject) {
         redirect?.let { DetailField("リダイレクト先", it) }
         webOrigin?.let { DetailField("Web origin", it) }
     }
-}
-
-private fun sanitizeUntrusted(raw: String): String {
-    val cleaned =
-        raw.filterNot { char ->
-            char.isISOControl() ||
-                char in '\u202A'..'\u202E' ||
-                char in '\u2066'..'\u2069' ||
-                char in '\u200E'..'\u200F' ||
-                char == '\u061C'
-        }.trim()
-    return if (cleaned.length > 120) "${cleaned.take(120)}…" else cleaned
 }
 
 @Composable
@@ -648,7 +668,7 @@ private fun PermissionsCard(request: JSONObject, plan: ConnectionApprovalPlan) {
             )
             plan.expectedManifestDigests.forEach { (name, digest) ->
                 Text(
-                    "$name = $digest",
+                    "${sanitizeUntrusted(name)} = ${sanitizeUntrusted(digest)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

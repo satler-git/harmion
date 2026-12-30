@@ -214,13 +214,33 @@ internal const val CALL_WILDCARD_DELEGATION =
 internal const val APPROVE_TOMBSTONE_NOTICE =
     "過去に revoke された名前の再許可: 承認すると名前の tombstone が解除され、この Provider が approved になります"
 
+/**
+ * Removes terminal control sequences, line breaks and bidi overrides from
+ * server/app-supplied text before it is shown. The string is trimmed and
+ * bounded so an untrusted name cannot cover the rest of the screen.
+ */
+internal fun sanitizeUntrusted(raw: String): String {
+    val cleaned =
+        raw.filterNot { char ->
+            char.isISOControl() ||
+                char == '\u2028' ||
+                char == '\u2029' ||
+                char in '\u202A'..'\u202E' ||
+                char in '\u2066'..'\u2069' ||
+                char in '\u200E'..'\u200F' ||
+                char == '\u061C'
+        }.trim()
+    return if (cleaned.length > 120) "${cleaned.take(120)}…" else cleaned
+}
+
 internal fun isWildcardPattern(pattern: String): Boolean =
     pattern == "*" || pattern.endsWith("/*")
 
 internal fun formatPatternList(patterns: List<String>, delegation: String): String {
     if (patterns.isEmpty()) return NO_PERMISSION
-    val joined = patterns.joinToString(", ")
-    val wildcards = patterns.filter(::isWildcardPattern)
+    val cleaned = patterns.map(::sanitizeUntrusted)
+    val joined = cleaned.joinToString(", ")
+    val wildcards = cleaned.filter(::isWildcardPattern)
     return if (wildcards.isEmpty()) {
         joined
     } else {
@@ -279,7 +299,9 @@ private fun filterLabel(filter: JSONObject): String =
         "all" -> "すべて"
         "kinds" ->
             filter.optJSONArray("kinds")?.let { array ->
-                (0 until array.length()).joinToString(", ") { array.getString(it) }
+                (0 until array.length()).joinToString(", ") {
+                    sanitizeUntrusted(array.getString(it))
+                }
             } ?: "指定した種類"
         else -> "不明"
     }

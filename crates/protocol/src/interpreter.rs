@@ -44,6 +44,31 @@ pub const MAX_RUNTIME_INSTANCE_ID_BYTES: usize = 128;
 pub const DEFAULT_MAX_CONCURRENCY: u32 = 8;
 pub const MAX_PROVIDER_CONCURRENCY: u32 = 32;
 
+/// Characters that must never be accepted in text shown to a person.
+///
+/// C0/C1 control characters (including ESC and newlines) can drive terminals,
+/// and the Unicode bidi controls can visually reorder adjacent trusted labels.
+/// The protocol rejects them at the boundary; renderers still sanitize again so
+/// older stored values cannot reach a terminal unchanged.
+pub fn is_unsafe_text_char(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+}
+
+/// Does `value` contain a control or bidi formatting character?
+pub fn contains_unsafe_text(value: &str) -> bool {
+    value.chars().any(is_unsafe_text_char)
+}
+
 pub const MIN_TIMEOUT_MS: u64 = 100;
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_TIMEOUT_MS: u64 = 120_000;
@@ -387,12 +412,11 @@ fn validate_manifest_text(
     value: &str,
     min_bytes: usize,
     max_bytes: usize,
-    forbid_control: bool,
 ) -> Result<(), CodecError> {
     if value.len() < min_bytes || value.len() > max_bytes {
         return Err(CodecError::InvalidFieldValue);
     }
-    if forbid_control && value.chars().any(char::is_control) {
+    if contains_unsafe_text(value) {
         return Err(CodecError::InvalidFieldValue);
     }
     Ok(())
@@ -410,7 +434,7 @@ fn validate_reads(reads: &[String]) -> Result<(), CodecError> {
         if kind == "*"
             || kind.is_empty()
             || kind.len() > MAX_KIND_BYTES
-            || kind.chars().any(char::is_control)
+            || contains_unsafe_text(kind)
         {
             return Err(CodecError::InvalidFieldValue);
         }
@@ -442,8 +466,8 @@ fn validate_manifest_fields(manifest: &ProviderManifest) -> Result<(), CodecErro
         return Err(CodecError::UnsupportedVersion(manifest.contract_version));
     }
     validate_provider_name(&manifest.name)?;
-    validate_manifest_text(&manifest.title, 1, MAX_TITLE_BYTES, true)?;
-    validate_manifest_text(&manifest.description, 1, MAX_DESCRIPTION_BYTES, false)?;
+    validate_manifest_text(&manifest.title, 1, MAX_TITLE_BYTES)?;
+    validate_manifest_text(&manifest.description, 1, MAX_DESCRIPTION_BYTES)?;
     validate_reads(&manifest.reads)?;
     validate_schema(&manifest.input_schema)?;
     validate_schema(&manifest.output_schema)?;
@@ -452,7 +476,7 @@ fn validate_manifest_fields(manifest: &ProviderManifest) -> Result<(), CodecErro
             return Err(CodecError::TooManyItems);
         }
         for example in examples {
-            validate_manifest_text(&example.summary, 1, MAX_EXAMPLE_SUMMARY_BYTES, false)?;
+            validate_manifest_text(&example.summary, 1, MAX_EXAMPLE_SUMMARY_BYTES)?;
         }
     }
     if let Some(max_concurrency) = manifest.max_concurrency
@@ -1390,7 +1414,7 @@ pub fn decode_rpc(bytes: &[u8]) -> Result<RpcMessage, CodecError> {
     }
 }
 fn validate_method(method: &str) -> Result<(), CodecError> {
-    if method.is_empty() || method.len() > 128 || method.chars().any(char::is_control) {
+    if method.is_empty() || method.len() > 128 || contains_unsafe_text(method) {
         return Err(CodecError::InvalidFieldValue);
     }
     Ok(())

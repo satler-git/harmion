@@ -20,6 +20,46 @@ pub(crate) const CALL_WILDCARD_DELEGATION: &str = "この名前空間に将来�
 
 pub(crate) const APPROVE_TOMBSTONE_NOTICE: &str = "過去に revoke された名前の再許可: 承認すると名前の tombstone が解除され、この Provider が approved になります";
 
+fn is_unsafe_terminal_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Make an untrusted value safe to print on a terminal line. ANSI escapes and
+/// other C0/C1 control characters (including newlines and tabs), Unicode line
+/// and paragraph separators, and Bidi control characters become spaces;
+/// surrounding whitespace is trimmed.
+pub(crate) fn sanitize_untrusted(text: &str) -> String {
+    text.chars()
+        .map(|ch| if is_unsafe_terminal_char(ch) { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Replace unsafe characters with spaces without trimming, keeping layout
+/// newlines for callers that render multi-line text.
+pub(crate) fn sanitize_terminal_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch != '\n' && is_unsafe_terminal_char(ch) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 /// A wildcard pattern (`*` or `<prefix>/*`) delegates future unoccupied names.
 pub(crate) fn is_wildcard_pattern(pattern: &str) -> bool {
     pattern == "*" || pattern.ends_with("/*")
@@ -37,14 +77,22 @@ fn format_pattern_list(patterns: &[String], delegation: &str) -> String {
     if patterns.is_empty() {
         return NO_PERMISSION.to_owned();
     }
-    let joined = patterns.join(", ");
+    let joined = patterns
+        .iter()
+        .map(|pattern| sanitize_untrusted(pattern))
+        .collect::<Vec<_>>()
+        .join(", ");
     let wildcards = wildcard_patterns(patterns);
     if wildcards.is_empty() {
         joined
     } else {
         format!(
             "{joined}（ワイルドカード {} は委譲: {delegation}）",
-            wildcards.join(", ")
+            wildcards
+                .iter()
+                .map(|pattern| sanitize_untrusted(pattern))
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     }
 }
@@ -57,7 +105,14 @@ fn format_filter(filter: &Option<FilterSpec>) -> String {
             if kinds.is_empty() {
                 NO_PERMISSION.to_owned()
             } else {
-                format!("kinds: {}", kinds.join(", "))
+                format!(
+                    "kinds: {}",
+                    kinds
+                        .iter()
+                        .map(|kind| sanitize_untrusted(kind))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             }
         }
     }
@@ -137,8 +192,9 @@ pub(crate) fn format_grant_brief(grants: &Json) -> String {
 }
 
 pub(crate) fn short_id(id: &str) -> String {
+    let id = sanitize_untrusted(id);
     if id.chars().count() <= 16 {
-        id.to_owned()
+        id
     } else {
         format!("{}…", id.chars().take(16).collect::<String>())
     }
@@ -147,13 +203,11 @@ pub(crate) fn short_id(id: &str) -> String {
 /// Display an owner app by its OAuth client name, falling back to a shortened
 /// `owner_app_id` when the app has no OAuth client (`owner_app_name: null`).
 pub(crate) fn owner_display(provider: &Json) -> String {
-    if let Some(name) = provider
-        .get("owner_app_name")
-        .and_then(Json::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        return name.to_owned();
+    if let Some(name) = provider.get("owner_app_name").and_then(Json::as_str) {
+        let name = sanitize_untrusted(name);
+        if !name.is_empty() {
+            return name;
+        }
     }
     let id = provider
         .get("owner_app_id")
@@ -167,21 +221,31 @@ pub(crate) fn tombstones(list: &Json) -> BTreeSet<String> {
 }
 
 fn provider_summary_lines(provider: &Json, name_tombstoned: bool) -> Vec<String> {
-    let status = provider["status"].as_str().unwrap_or("?");
+    let text_field = |key: &str| {
+        provider[key]
+            .as_str()
+            .map(sanitize_untrusted)
+            .unwrap_or_else(|| "-".to_owned())
+    };
+    let status = provider["status"]
+        .as_str()
+        .map(sanitize_untrusted)
+        .unwrap_or_else(|| "?".to_owned());
     let tombstone = name_tombstoned || provider["tombstone"] == true;
     let reads = string_array(provider.get("reads"));
     let reads = if reads.is_empty() {
         "なし".to_owned()
     } else {
-        reads.join(", ")
+        reads
+            .iter()
+            .map(|read| sanitize_untrusted(read))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
-    let owner_app_id = provider["owner_app_id"].as_str().unwrap_or("-");
+    let owner_app_id = text_field("owner_app_id");
     let mut lines = vec![
-        format!(
-            "provider_id: {}",
-            provider["provider_id"].as_str().unwrap_or("-")
-        ),
-        format!("name: {}", provider["name"].as_str().unwrap_or("-")),
+        format!("provider_id: {}", text_field("provider_id")),
+        format!("name: {}", text_field("name")),
         format!("status: {status}"),
         format!(
             "tombstone: {}",
@@ -191,20 +255,14 @@ fn provider_summary_lines(provider: &Json, name_tombstoned: bool) -> Vec<String>
                 "false"
             }
         ),
-        format!("title: {}", provider["title"].as_str().unwrap_or("-")),
-        format!(
-            "description: {}",
-            provider["description"].as_str().unwrap_or("-")
-        ),
+        format!("title: {}", text_field("title")),
+        format!("description: {}", text_field("description")),
         format!(
             "owner: {} (owner_app_id: {})",
             owner_display(provider),
             owner_app_id
         ),
-        format!(
-            "manifest_digest: {}",
-            provider["manifest_digest"].as_str().unwrap_or("-")
-        ),
+        format!("manifest_digest: {}", text_field("manifest_digest")),
         format!("reads: {reads}"),
         format!(
             "max_concurrency: {}",
@@ -217,19 +275,31 @@ fn provider_summary_lines(provider: &Json, name_tombstoned: bool) -> Vec<String>
         ),
     ];
     if let Some(approved_at) = provider["approved_at"].as_str() {
-        lines.push(format!("approved_at: {approved_at}"));
+        lines.push(format!("approved_at: {}", sanitize_untrusted(approved_at)));
     }
     if let Some(schema) = provider.get("input_schema") {
-        lines.push(format!("input_schema: {schema}"));
+        lines.push(format!(
+            "input_schema: {}",
+            sanitize_untrusted(&schema.to_string())
+        ));
     }
     if let Some(schema) = provider.get("output_schema") {
-        lines.push(format!("output_schema: {schema}"));
+        lines.push(format!(
+            "output_schema: {}",
+            sanitize_untrusted(&schema.to_string())
+        ));
     }
     if let Some(examples) = provider.get("examples").filter(|value| !value.is_null()) {
-        lines.push(format!("examples: {examples}"));
+        lines.push(format!(
+            "examples: {}",
+            sanitize_untrusted(&examples.to_string())
+        ));
     }
     if let Some(runtime) = provider.get("runtime").filter(|value| !value.is_null()) {
-        lines.push(format!("runtime: {runtime}"));
+        lines.push(format!(
+            "runtime: {}",
+            sanitize_untrusted(&runtime.to_string())
+        ));
     }
     lines
 }
@@ -277,7 +347,7 @@ pub(crate) fn format_interpreter_list(value: &Json) -> String {
     } else {
         tombstone_names
             .iter()
-            .cloned()
+            .map(|name| sanitize_untrusted(name))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -309,14 +379,19 @@ fn format_manifest(manifest: &ProviderManifest) -> String {
     let reads = if manifest.reads.is_empty() {
         "なし".to_owned()
     } else {
-        manifest.reads.join(", ")
+        manifest
+            .reads
+            .iter()
+            .map(|read| sanitize_untrusted(read))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     format!(
         "Provider: {} — {}\n  reads: {reads}\n  max_concurrency: {}\n  manifest_digest: {digest}\n  description: {}",
-        manifest.name,
-        manifest.title,
+        sanitize_untrusted(&manifest.name),
+        sanitize_untrusted(&manifest.title),
         manifest.effective_max_concurrency(),
-        manifest.description
+        sanitize_untrusted(&manifest.description)
     )
 }
 
@@ -335,7 +410,7 @@ fn connection_provider_lines(connection: &Json) -> Vec<String> {
     } else {
         names
             .into_iter()
-            .map(|name| format!("Provider: {name}"))
+            .map(|name| format!("Provider: {}", sanitize_untrusted(&name)))
             .collect()
     }
 }
@@ -343,16 +418,16 @@ fn connection_provider_lines(connection: &Json) -> Vec<String> {
 /// Render a `connect-list` connection, including the v3 offer's provider
 /// manifests, pattern grants, wildcard delegation, and replacement flag.
 pub(crate) fn format_connection_offer(connection: &Json) -> String {
-    let id = connection["connection_id"].as_str().unwrap_or("-");
-    let name = connection["name"].as_str().unwrap_or("?");
-    let status = connection["status"].as_str().unwrap_or("?");
+    let id = sanitize_untrusted(connection["connection_id"].as_str().unwrap_or("-"));
+    let name = sanitize_untrusted(connection["name"].as_str().unwrap_or("?"));
+    let status = sanitize_untrusted(connection["status"].as_str().unwrap_or("?"));
     let mut lines = vec![
         format!("connection_id: {id}"),
         format!("name: {name}"),
         format!("status: {status}"),
     ];
     if let Some(client_id) = connection["client_id"].as_str() {
-        lines.push(format!("client_id: {client_id}"));
+        lines.push(format!("client_id: {}", sanitize_untrusted(client_id)));
     }
     if connection["active"] == true {
         lines.push("active: true".to_owned());
@@ -462,7 +537,11 @@ pub(crate) fn interpreter_approve_summary(
     replace: bool,
     tombstoned: bool,
 ) -> String {
-    let name = name.map(|name| format!("「{name}」")).unwrap_or_default();
+    let provider_id = sanitize_untrusted(provider_id);
+    let expected_manifest_digest = sanitize_untrusted(expected_manifest_digest);
+    let name = name
+        .map(|name| format!("「{}」", sanitize_untrusted(name)))
+        .unwrap_or_default();
     let mut summary = format!(
         "Interpreter Provider {provider_id}{name} を承認 — expected_manifest_digest={expected_manifest_digest} replace={replace}"
     );
@@ -476,7 +555,10 @@ pub(crate) fn interpreter_approve_summary(
 }
 
 pub(crate) fn interpreter_revoke_summary(provider_id: &str, name: Option<&str>) -> String {
-    let name = name.map(|name| format!("「{name}」")).unwrap_or_default();
+    let provider_id = sanitize_untrusted(provider_id);
+    let name = name
+        .map(|name| format!("「{}」", sanitize_untrusted(name)))
+        .unwrap_or_default();
     format!(
         "Interpreter Provider {provider_id}{name} を revoke — 名前{name}に tombstone が立ち、同名の再登録は所有者承認待ち (pending) になります"
     )
@@ -516,17 +598,18 @@ pub(crate) fn client_error_hint(error: &ClientError) -> Option<&'static str> {
 }
 
 pub(crate) fn format_client_error(error: &ClientError) -> String {
-    match client_error_hint(error) {
+    let text = match client_error_hint(error) {
         Some(hint) => format!("{error} — {hint}"),
         None => error.to_string(),
-    }
+    };
+    sanitize_untrusted(&text)
 }
 
 pub(crate) fn format_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
     if let Some(client) = error.downcast_ref::<ClientError>() {
         return format_client_error(client);
     }
-    error.to_string()
+    sanitize_untrusted(&error.to_string())
 }
 
 /// Enrich management responses with derived display strings while preserving
@@ -578,6 +661,23 @@ pub(crate) fn enrich_connect_list(mut value: Json) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn has_unsafe_terminal_char(text: &str) -> bool {
+        text.chars().any(|ch| {
+            ch != '\n'
+                && (ch.is_control()
+                    || matches!(
+                        ch,
+                        '\u{061C}'
+                            | '\u{200E}'
+                            | '\u{200F}'
+                            | '\u{2028}'
+                            | '\u{2029}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2066}'..='\u{2069}'
+                    ))
+        })
+    }
 
     fn manifest(name: &str) -> Json {
         json!({
@@ -782,5 +882,219 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn sanitize_untrusted_strips_ansi_controls_newlines_and_bidi() {
+        let hostile = "\u{1b}[31mred\u{1b}[0m\n\u{202e}gnije\u{2066}x\u{200e}y\u{061c}z\t\u{2028}q\u{009b}31m";
+        let sanitized = sanitize_untrusted(hostile);
+        assert!(!sanitized.contains('\u{1b}'), "{sanitized:?}");
+        assert!(!sanitized.contains('\n'), "{sanitized:?}");
+        assert!(!sanitized.contains('\t'), "{sanitized:?}");
+        assert!(!has_unsafe_terminal_char(&sanitized), "{sanitized:?}");
+        assert_eq!(sanitize_untrusted("  clean text  "), "clean text");
+        assert_eq!(sanitize_terminal_text("a\nb\u{1b}"), "a\nb ");
+    }
+
+    #[test]
+    fn provider_summary_sanitizes_untrusted_fields_without_injected_lines() {
+        let provider = json!({
+            "provider_id": "aa\u{1b}[31m\nname: forged",
+            "owner_app_id": "bb\u{202e}",
+            "owner_app_name": "\u{1b}]0;evil\u{7}\nname: forged",
+            "name": "wiki/\u{1b}[2Jbad\nstatus: forged",
+            "status": "approved\u{202e}",
+            "tombstone": false,
+            "title": "T\u{1b}[31m\n",
+            "description": "D\u{202e}\u{2066}",
+            "reads": ["wiki\u{1b}[31m", "mote\nread"],
+            "manifest_digest": "dd\u{1b}]8;;x\u{7}",
+            "approved_at": "2026\u{1b}[31m",
+            "input_schema": {"type": "object", "title": "x\u{1b}[31m"},
+            "output_schema": {"description": "y\u{202e}"},
+            "examples": ["z\u{1b}[31m"],
+            "runtime": {"command": "r\u{202e}"},
+            "connected": true,
+            "max_concurrency": 8,
+            "contract_version": 2,
+        });
+        let summary = format_provider_summary(&provider);
+        assert!(!has_unsafe_terminal_char(&summary), "{summary:?}");
+        assert!(!summary.contains('\u{1b}'), "{summary:?}");
+        assert!(!summary.contains('\u{7}'), "{summary:?}");
+        assert_eq!(
+            summary
+                .lines()
+                .filter(|line| line.starts_with("name: "))
+                .count(),
+            1,
+            "{summary}"
+        );
+        assert_eq!(
+            summary
+                .lines()
+                .filter(|line| line.starts_with("status: "))
+                .count(),
+            1,
+            "{summary}"
+        );
+        assert!(
+            summary.contains("name: wiki/ [2Jbad status: forged"),
+            "{summary}"
+        );
+        assert!(summary.contains("reads: wiki [31m, mote read"), "{summary}");
+    }
+
+    #[test]
+    fn connection_offer_sanitizes_untrusted_names_grants_and_manifest() {
+        let connection = json!({
+            "connection_id": "c1\u{1b}[31m\nstatus: forged",
+            "name": "app\u{202e}\nname: forged",
+            "status": "pending\u{1b}[31m",
+            "client_id": "client\u{2066}",
+            "active": true,
+            "grants": {
+                "read": {"type": "kinds", "kinds": ["wiki\u{1b}[31m", "mote\nkind"]},
+                "write": null,
+                "provide_patterns": ["bad\u{1b}]0;evil\u{7}\npattern", "wiki/*\u{202e}"],
+                "call_patterns": ["\u{1b}[31m"]
+            },
+            "providers": [{
+                "contract_version": 2,
+                "name": "wiki/\u{1b}[31m\nname: forged",
+                "title": "Title\u{202e}\nstatus: forged",
+                "description": "Desc\u{1b}]8;;x\u{7}",
+                "reads": ["wiki\u{1b}[31m", "mote\nread"],
+                "input_schema": {"type": "object"},
+                "output_schema": {"type": "object"},
+                "max_concurrency": 4
+            }],
+            "provider_replace": true
+        });
+        let text = format_connection_offer(&connection);
+        assert!(!has_unsafe_terminal_char(&text), "{text:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{7}'), "{text:?}");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("status: "))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.trim_start().starts_with("status: "))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line == "name: forged" || line == "status: forged"),
+            "{text}"
+        );
+        assert!(text.contains("kinds: wiki [31m, mote kind"), "{text}");
+        assert!(
+            text.contains("Provider: wiki/ [31m name: forged — Title  status: forged"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn interpreter_list_sanitizes_tombstones_and_provider_names() {
+        let list = json!({
+            "providers": [{
+                "provider_id": "01",
+                "owner_app_id": "aa\u{1b}[31m",
+                "owner_app_name": "evil\u{202e}",
+                "name": "wiki/\u{1b}[31m\n--- Provider --- forged",
+                "status": "revoked\u{1b}[31m",
+                "tombstone": true,
+                "title": "t\u{202e}",
+                "description": "d\u{1b}]0;x\u{7}",
+                "reads": ["wiki\u{1b}[31m"],
+                "manifest_digest": "00\u{202e}",
+                "connected": false,
+                "max_concurrency": 8,
+                "contract_version": 2
+            }],
+            "tombstones": ["wiki/\u{1b}[31m\n--- Provider --- forged", "bad\u{202e}"]
+        });
+        let text = format_interpreter_list(&list);
+        assert!(!has_unsafe_terminal_char(&text), "{text:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("--- Provider ---"))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            !text.lines().any(|line| line == "--- Provider --- forged"),
+            "{text}"
+        );
+        assert!(
+            text.contains("name: wiki/ [31m --- Provider --- forged"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tombstones: bad, wiki/ [31m --- Provider --- forged"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn grant_rendering_sanitizes_untrusted_kinds_and_patterns() {
+        let grants = json!({
+            "read": {"type": "kinds", "kinds": ["wiki\u{1b}[31m", "mote\nkind"]},
+            "write": null,
+            "provide_patterns": ["bad\u{1b}]0;x\u{7}\npattern", "wiki/*\u{202e}"],
+            "call_patterns": ["\u{1b}[31m"]
+        });
+        let text = format_grant_json(&grants);
+        assert!(!has_unsafe_terminal_char(&text), "{text:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{7}'), "{text:?}");
+        assert_eq!(text.lines().count(), 4, "{text}");
+        assert!(text.contains("kinds: wiki [31m, mote kind"), "{text}");
+        assert!(text.contains("bad ]0;x  pattern"), "{text}");
+        let brief = format_grant_brief(&grants);
+        assert!(!brief.contains('\u{1b}'), "{brief:?}");
+        assert!(!brief.contains('\n'), "{brief:?}");
+        assert!(!has_unsafe_terminal_char(&brief), "{brief:?}");
+    }
+
+    #[test]
+    fn approval_and_revoke_summaries_sanitize_untrusted_names() {
+        let approve = interpreter_approve_summary(
+            "p1\u{1b}[31m",
+            Some("wiki/\u{202e}a\nb"),
+            "cd\u{1b}[0m",
+            false,
+            false,
+        );
+        assert!(!has_unsafe_terminal_char(&approve), "{approve:?}");
+        assert!(!approve.contains('\n'), "{approve:?}");
+        assert!(approve.contains("wiki/ a b"), "{approve}");
+        let revoke = interpreter_revoke_summary("p1\u{1b}[31m", Some("wiki/\u{202e}a\nb"));
+        assert!(!has_unsafe_terminal_char(&revoke), "{revoke:?}");
+        assert!(!revoke.contains('\n'), "{revoke:?}");
+        assert!(revoke.contains("wiki/ a b"), "{revoke}");
+    }
+
+    #[test]
+    fn client_errors_sanitize_untrusted_bodies() {
+        let error = ClientError::Api(harmion_client::ApiError {
+            status: 403,
+            code: Some(ApiErrorCode::Other("forbidden\u{1b}[31m".into())),
+            index: None,
+            body: br#"{"message":"bad\u001b[31m\u202e message"}"#.to_vec(),
+        });
+        let text = format_client_error(&error);
+        assert!(!has_unsafe_terminal_char(&text), "{text:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
     }
 }

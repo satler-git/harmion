@@ -12,6 +12,15 @@ class InterpreterAdminTest {
     private val digestA = "11".repeat(32)
     private val digestB = "22".repeat(32)
 
+    private fun String.hasUnsafeChar(): Boolean =
+        any { char ->
+            char.isISOControl() ||
+                char in '\u202A'..'\u202E' ||
+                char in '\u2066'..'\u2069' ||
+                char in '\u200E'..'\u200F' ||
+                char == '\u061C'
+        }
+
     private fun provider(
         id: String,
         name: String,
@@ -190,5 +199,75 @@ class InterpreterAdminTest {
                 expectedManifestDigests = mapOf("wiki/a" to digestA),
             )
         assertEquals(digestA, connection.getJSONObject("expected_manifest_digests").getString("wiki/a"))
+    }
+
+    @Test
+    fun providerFieldsAreSanitizedForDisplay() {
+        val raw =
+            provider("01", "wiki/\u202Ename", "approved", ownerName = "owner\u001bname")
+                .put("title", "Title\u001b[31m\nline")
+                .put("description", "Desc\u2066bidi\u2069")
+                .put("reads", JSONArray(listOf("wiki\u0007", "mote\u202E")))
+
+        val model =
+            parseInterpreterList(JSONObject().put("providers", JSONArray(listOf(raw))))
+        val view = model.providers.single()
+        assertFalse(view.name.hasUnsafeChar())
+        assertFalse(view.title.hasUnsafeChar())
+        assertFalse(view.description.hasUnsafeChar())
+        assertFalse(view.ownerDisplay.hasUnsafeChar())
+        assertTrue(view.reads.none { it.hasUnsafeChar() })
+        assertTrue(view.name.contains("wiki/name"))
+        assertTrue(view.title.contains("Title"))
+        assertTrue(view.description.contains("Descbidi"))
+        assertTrue(providerSummaryLines(view).none { it.hasUnsafeChar() })
+        assertFalse(ownerDisplay(raw).hasUnsafeChar())
+    }
+
+    @Test
+    fun connectionProviderLinesSanitizeManifestFields() {
+        val connection =
+            JSONObject()
+                .put(
+                    "providers",
+                    JSONArray(
+                        listOf(
+                            JSONObject()
+                                .put("name", "wiki/\u001boutline")
+                                .put("title", "Out\u202Eline\nX")
+                                .put("reads", JSONArray(listOf("wiki\u0007", "mote\u2066"))),
+                        ),
+                    ),
+                )
+
+        val lines = connectionProviderLines(connection)
+        assertTrue(lines.none { it.hasUnsafeChar() })
+        val text = lines.joinToString("|")
+        assertTrue(text.contains("wiki/outline"))
+        assertTrue(text.contains("OutlineX"))
+        assertTrue(text.contains("wiki, mote"))
+    }
+
+    @Test
+    fun pendingConnectionPlanFlagsActiveTombstoneName() {
+        val connection =
+            JSONObject()
+                .put("providers", JSONArray(listOf(JSONObject().put("name", "wiki/old"))))
+        val list =
+            JSONObject()
+                .put("providers", JSONArray())
+                .put("tombstones", JSONArray(listOf("wiki/old")))
+
+        val plan = connectionApprovalPlan(connection, list)
+        assertTrue(plan.providerNames.any { it in plan.tombstonedNames })
+    }
+
+    @Test
+    fun pendingApprovalRequiresVerifiedGrantAndInterpreterList() {
+        assertEquals(PendingConnectionRoute.APPROVAL_ACTIVITY, pendingConnectionRoute(true))
+        assertEquals(PendingConnectionRoute.UNVERIFIED, pendingConnectionRoute(false))
+        assertTrue(canApprovePendingConnection(interpreterListLoaded = true, hasVerifiedGrant = true))
+        assertFalse(canApprovePendingConnection(interpreterListLoaded = false, hasVerifiedGrant = true))
+        assertFalse(canApprovePendingConnection(interpreterListLoaded = true, hasVerifiedGrant = false))
     }
 }
