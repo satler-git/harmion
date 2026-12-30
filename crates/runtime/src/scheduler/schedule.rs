@@ -1,4 +1,4 @@
-use super::failures::is_reachability;
+use super::failures::{is_reachability, is_unreachable, retry_delay};
 use harmion_domain::NodeId;
 use harmion_node::{Error, storage::Transaction};
 use std::{
@@ -152,11 +152,11 @@ impl SyncSchedule {
     /// backoff.
     pub(super) fn seed(
         &mut self,
-        entries: impl IntoIterator<Item = (NodeId, Option<i64>, bool)>,
+        entries: impl IntoIterator<Item = (NodeId, Option<i64>, bool, bool)>,
         now_micros: i64,
         now: Instant,
     ) {
-        for (node, due_at, failed) in entries {
+        for (node, due_at, failed, unreachable) in entries {
             let next = match due_at {
                 Some(due_at) if due_at > now_micros => {
                     now + Duration::from_micros((due_at - now_micros) as u64)
@@ -167,7 +167,7 @@ impl SyncSchedule {
                 node,
                 Retry {
                     failures: u32::from(failed),
-                    reachability_streak: u32::from(failed),
+                    reachability_streak: u32::from(unreachable),
                     next,
                 },
             );
@@ -246,13 +246,11 @@ impl SyncSchedule {
         code: Option<&'static str>,
     ) {
         self.inflight.remove(&node);
-        let reachability_streak = if code.is_some_and(is_reachability) {
-            self.retries
-                .get(&node)
-                .map_or(1, |retry| retry.reachability_streak.saturating_add(1))
-        } else {
-            0
-        };
+        let previous_streak = self
+            .retries
+            .get(&node)
+            .map_or(0, |retry| retry.reachability_streak);
+        let reachability_streak = next_reachability_streak(previous_streak, code);
         self.retries.insert(
             node,
             Retry {
@@ -261,6 +259,49 @@ impl SyncSchedule {
                 next,
             },
         );
+    }
+
+    /// Applies the outcome of a caller-driven manual round to the in-memory
+    /// schedule. Manual rounds do not touch `inflight`: a scheduler round for
+    /// the same peer, if any, still reports through [`Self::complete`].
+    ///
+    /// A success clears the failure streak and places the next automatic
+    /// attempt one interval out, so a peer repaired by manual sync is no
+    /// longer excluded by an old backoff. A failure advances the same backoff
+    /// the scheduler would have applied. Pending recovery and pending saves
+    /// for a peer just synchronized are dropped so it is not repeated right
+    /// away for no new data.
+    pub(super) fn manual_complete(
+        &mut self,
+        node: NodeId,
+        code: Option<&'static str>,
+        now: Instant,
+        base: Duration,
+    ) {
+        let previous = self
+            .retries
+            .get(&node)
+            .map(|retry| (retry.failures, retry.reachability_streak));
+        let failures = match code {
+            None => 0,
+            Some(_) => previous.map_or(1, |(failures, _)| failures.saturating_add(1)),
+        };
+        let previous_streak = previous.map_or(0, |(_, streak)| streak);
+        let reachability_streak = next_reachability_streak(previous_streak, code);
+        let next = now + retry_delay(base, failures, code);
+        self.retries.insert(
+            node,
+            Retry {
+                failures,
+                reachability_streak,
+                next,
+            },
+        );
+        self.ready.retain(|ready| *ready != node);
+        if failures == 0 {
+            self.pending_recovery.remove(&node);
+            self.pending_saves.remove(&node);
+        }
     }
 
     /// Release every round the scheduler believes is running. The caller has
@@ -280,5 +321,15 @@ impl SyncSchedule {
             .values()
             .filter(|retry| retry.reachability_streak >= UNREACHABLE_AFTER_FAILURES)
             .count()
+    }
+}
+
+/// Advances the unreachable streak only for genuine unreachability. A capacity
+/// rate limit leaves the streak untouched; a success or a real failure resets it.
+fn next_reachability_streak(previous: u32, code: Option<&str>) -> u32 {
+    match code {
+        Some(code) if is_unreachable(code) => previous.saturating_add(1),
+        Some("capacity") => previous,
+        _ => 0,
     }
 }

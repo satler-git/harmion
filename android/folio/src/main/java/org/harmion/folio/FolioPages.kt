@@ -772,7 +772,7 @@ internal suspend fun FolioViewModel.applyDeletion(id: String) = pageSetMutex.wit
         } else {
             afterDeletion(state, id)
         }
-    _state.value = next
+    _state.publishState(next)
     recents.save(next.recentIds)
     recents.saveVisits(next.frecency)
 }

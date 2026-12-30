@@ -87,9 +87,9 @@ pub struct PageUpdate {
 /// open attachments and snippets. Ambiguous names resolve to nothing.
 #[derive(Debug, Clone, Default)]
 pub struct LinkResolver {
-    contents: BTreeMap<String, PageRef>,
-    by_title: BTreeMap<String, Vec<String>>,
-    by_alias: BTreeMap<String, Vec<String>>,
+    contents: Arc<BTreeMap<String, Arc<PageRef>>>,
+    by_title: Arc<BTreeMap<String, Vec<String>>>,
+    by_alias: Arc<BTreeMap<String, Vec<String>>>,
 }
 
 impl LinkResolver {
@@ -99,26 +99,7 @@ impl LinkResolver {
     {
         let mut resolver = Self::default();
         for page in pages {
-            if page.is_page() {
-                let title = page.title.trim();
-                if !title.is_empty() {
-                    let ids = resolver.by_title.entry(title.to_owned()).or_default();
-                    if !ids.contains(&page.id) {
-                        ids.push(page.id.clone());
-                    }
-                }
-                for alias in &page.aliases {
-                    let alias = alias.trim();
-                    if alias.is_empty() {
-                        continue;
-                    }
-                    let ids = resolver.by_alias.entry(alias.to_owned()).or_default();
-                    if !ids.contains(&page.id) {
-                        ids.push(page.id.clone());
-                    }
-                }
-            }
-            resolver.contents.insert(page.id.clone(), page);
+            resolver.upsert(page);
         }
         resolver
     }
@@ -129,7 +110,9 @@ impl LinkResolver {
         }
         let title = page.title.trim();
         if !title.is_empty() {
-            let ids = self.by_title.entry(title.to_owned()).or_default();
+            let ids = Arc::make_mut(&mut self.by_title)
+                .entry(title.to_owned())
+                .or_default();
             if !ids.contains(&page.id) {
                 ids.push(page.id.clone());
             }
@@ -139,7 +122,9 @@ impl LinkResolver {
             if alias.is_empty() {
                 continue;
             }
-            let ids = self.by_alias.entry(alias.to_owned()).or_default();
+            let ids = Arc::make_mut(&mut self.by_alias)
+                .entry(alias.to_owned())
+                .or_default();
             if !ids.contains(&page.id) {
                 ids.push(page.id.clone());
             }
@@ -151,34 +136,49 @@ impl LinkResolver {
             return;
         }
         let title = page.title.trim();
-        if !title.is_empty() {
-            remove_index_entry(&mut self.by_title, title, &page.id);
+        if !title.is_empty() && self.by_title.contains_key(title) {
+            remove_index_entry(Arc::make_mut(&mut self.by_title), title, &page.id);
         }
         for alias in &page.aliases {
             let alias = alias.trim();
             if alias.is_empty() {
                 continue;
             }
-            remove_index_entry(&mut self.by_alias, alias, &page.id);
+            if self.by_alias.contains_key(alias) {
+                remove_index_entry(Arc::make_mut(&mut self.by_alias), alias, &page.id);
+            }
         }
     }
 
     fn upsert(&mut self, page: PageRef) {
-        if let Some(old) = self.contents.remove(&page.id) {
+        if let Some(old) = self.contents.get(&page.id).cloned() {
+            if *old == page {
+                return;
+            }
+            if old.is_page() == page.is_page()
+                && old.title == page.title
+                && old.aliases == page.aliases
+            {
+                Arc::make_mut(&mut self.contents).insert(page.id.clone(), Arc::new(page));
+                return;
+            }
             self.unindex_page(&old);
         }
         self.index_page(&page);
-        self.contents.insert(page.id.clone(), page);
+        Arc::make_mut(&mut self.contents).insert(page.id.clone(), Arc::new(page));
     }
 
-    fn remove(&mut self, id: &str) -> Option<PageRef> {
-        let old = self.contents.remove(id)?;
+    fn remove(&mut self, id: &str) -> Option<Arc<PageRef>> {
+        if !self.contents.contains_key(id) {
+            return None;
+        }
+        let old = Arc::make_mut(&mut self.contents).remove(id)?;
         self.unindex_page(&old);
         Some(old)
     }
 
     pub fn page(&self, id: &str) -> Option<&PageRef> {
-        self.contents.get(id)
+        self.contents.get(id).map(|page| page.as_ref())
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -352,6 +352,49 @@ fn remove_index_entry(index: &mut BTreeMap<String, Vec<String>>, key: &str, id: 
     }
 }
 
+fn set_map_value<K, V>(map: &mut Arc<BTreeMap<K, V>>, key: K, value: V)
+where
+    K: Ord + Clone,
+    V: PartialEq + Clone,
+{
+    if map.get(&key) == Some(&value) {
+        return;
+    }
+    Arc::make_mut(map).insert(key, value);
+}
+
+fn add_sender(map: &mut Arc<BTreeMap<String, Vec<String>>>, target: String, id: &str) {
+    let present = map
+        .get(&target)
+        .is_some_and(|senders| senders.iter().any(|sender| sender == id));
+    if present {
+        return;
+    }
+    Arc::make_mut(map)
+        .entry(target)
+        .or_default()
+        .push(id.to_owned());
+}
+
+fn remove_sender_from(map: &mut Arc<BTreeMap<String, Vec<String>>>, target: &str, id: &str) {
+    let present = map
+        .get(target)
+        .is_some_and(|senders| senders.iter().any(|sender| sender == id));
+    if !present {
+        return;
+    }
+    let map = Arc::make_mut(map);
+    let empty = if let Some(senders) = map.get_mut(target) {
+        senders.retain(|sender| sender != id);
+        senders.is_empty()
+    } else {
+        false
+    };
+    if empty {
+        map.remove(target);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Related {
     pub page: String,
@@ -424,13 +467,13 @@ pub fn undirected_two_hop<G: TwoHopGraph + ?Sized>(graph: &G, id: &str) -> Vec<R
     related
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LinkAtom {
     raw: String,
     embed: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ParsedPage {
     links: Vec<LinkAtom>,
     /// Resolution keys this page's links query. A change to the resolver index
@@ -510,44 +553,47 @@ pub struct LinkGraph {
     resolver: LinkResolver,
     /// Authored link bodies in source order (non-embed), used by the editors to
     /// show unresolved and ambiguous links.
-    outgoing_raw: BTreeMap<String, Vec<String>>,
+    outgoing_raw: Arc<BTreeMap<String, Vec<String>>>,
     /// Distinct outgoing links that resolve to existing Content, in first-link
     /// order. Self-links are included, matching the server's `links.outgoing`.
-    outgoing: BTreeMap<String, Vec<String>>,
+    outgoing: Arc<BTreeMap<String, Vec<String>>>,
     /// Every resolved outgoing target including uncreated `missing:` nodes,
     /// used by undirected 2-hop routes.
-    edges: BTreeMap<String, Vec<String>>,
+    edges: Arc<BTreeMap<String, Vec<String>>>,
     /// Distinct existing senders; self-links are never backlinks.
-    incoming: BTreeMap<String, Vec<String>>,
+    incoming: Arc<BTreeMap<String, Vec<String>>>,
     /// Every sender including links to uncreated nodes.
-    incoming_all: BTreeMap<String, Vec<String>>,
+    incoming_all: Arc<BTreeMap<String, Vec<String>>>,
     /// First embedded attachment per page.
-    thumbnails: BTreeMap<String, String>,
+    thumbnails: Arc<BTreeMap<String, String>>,
     /// Parsed link source for each page body. Shared between snapshots so an
     /// incremental update never re-parses an unchanged body.
-    parsed: BTreeMap<String, Arc<ParsedPage>>,
+    parsed: Arc<BTreeMap<String, Arc<ParsedPage>>>,
     /// Authored resolution key -> source pages that query it.
-    dependents: BTreeMap<String, BTreeSet<String>>,
+    dependents: Arc<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl LinkGraph {
     pub fn new(pages: Vec<PageRef>, bodies: &BTreeMap<String, String>) -> Self {
         let resolver = LinkResolver::new(pages);
-        let mut graph = Self {
-            resolver,
-            ..Self::default()
-        };
+        let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut parsed: BTreeMap<String, Arc<ParsedPage>> = BTreeMap::new();
         for (id, body) in bodies {
-            let parsed = Arc::new(ParsedPage::new(body));
-            for key in &parsed.keys {
-                graph
-                    .dependents
+            let parsed_page = Arc::new(ParsedPage::new(body));
+            for key in &parsed_page.keys {
+                dependents
                     .entry(key.clone())
                     .or_default()
                     .insert(id.clone());
             }
-            graph.parsed.insert(id.clone(), parsed);
+            parsed.insert(id.clone(), parsed_page);
         }
+        let mut graph = Self {
+            resolver,
+            parsed: Arc::new(parsed),
+            dependents: Arc::new(dependents),
+            ..Self::default()
+        };
         let ids: Vec<String> = bodies.keys().cloned().collect();
         for id in ids {
             graph.resolve_and_store_source(&id);
@@ -580,7 +626,6 @@ impl LinkGraph {
 
         let mut dirty_keys = BTreeSet::new();
         let mut dirty_sources = BTreeSet::new();
-        dirty_sources.extend(updates.keys().cloned());
         dirty_sources.extend(removed.iter().cloned());
 
         for id in &removed {
@@ -611,17 +656,32 @@ impl LinkGraph {
         }
 
         for id in &removed {
-            if let Some(old) = self.parsed.remove(id) {
+            if let Some(old) = self.parsed.get(id).cloned() {
+                Arc::make_mut(&mut self.parsed).remove(id);
                 self.detach_dependencies(id, &old.keys);
             }
         }
+        let mut metadata_sources = BTreeSet::new();
         for (id, update) in &updates {
             let parsed = Arc::new(ParsedPage::new(&update.body));
-            if let Some(old) = self.parsed.get(id).cloned() {
-                self.detach_dependencies(id, &old.keys);
+            let old = self.parsed.get(id).cloned();
+            let links_changed = old.as_ref().is_none_or(|old| old.links != parsed.links);
+            let keys_changed = old.as_ref().is_none_or(|old| old.keys != parsed.keys);
+            if keys_changed {
+                if let Some(old) = &old {
+                    self.detach_dependencies(id, &old.keys);
+                }
+                self.attach_dependencies(id, &parsed.keys);
             }
-            self.attach_dependencies(id, &parsed.keys);
-            self.parsed.insert(id.clone(), parsed);
+            Arc::make_mut(&mut self.parsed).insert(id.clone(), parsed.clone());
+            if old.is_none()
+                || links_changed
+                || parsed.keys.iter().any(|key| dirty_keys.contains(key))
+            {
+                dirty_sources.insert(id.clone());
+            } else {
+                metadata_sources.insert(id.clone());
+            }
         }
 
         for id in &removed {
@@ -632,6 +692,13 @@ impl LinkGraph {
         }
 
         let mut touched_targets = BTreeSet::new();
+        // A metadata-only update keeps the same outgoing links, but its
+        // `updated_at` still orders incoming lists where it is a sender.
+        for id in &metadata_sources {
+            if let Some(edges) = self.edges.get(id) {
+                touched_targets.extend(edges.iter().cloned());
+            }
+        }
         for id in &dirty_sources {
             touched_targets.extend(self.remove_source_contributions(id));
         }
@@ -647,8 +714,12 @@ impl LinkGraph {
     }
 
     fn attach_dependencies(&mut self, id: &str, keys: &BTreeSet<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        let dependents = Arc::make_mut(&mut self.dependents);
         for key in keys {
-            self.dependents
+            dependents
                 .entry(key.clone())
                 .or_default()
                 .insert(id.to_owned());
@@ -656,47 +727,42 @@ impl LinkGraph {
     }
 
     fn detach_dependencies(&mut self, id: &str, keys: &BTreeSet<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        let dependents = Arc::make_mut(&mut self.dependents);
         for key in keys {
-            let empty = if let Some(sources) = self.dependents.get_mut(key) {
+            let empty = if let Some(sources) = dependents.get_mut(key) {
                 sources.remove(id);
                 sources.is_empty()
             } else {
                 false
             };
             if empty {
-                self.dependents.remove(key);
+                dependents.remove(key);
             }
         }
     }
 
     fn remove_source_contributions(&mut self, id: &str) -> BTreeSet<String> {
         let mut touched = BTreeSet::new();
-        if let Some(edges) = self.edges.remove(id) {
+        if let Some(edges) = self.edges.get(id).cloned() {
+            Arc::make_mut(&mut self.edges).remove(id);
             for target in edges {
                 touched.insert(target.clone());
-                let remove_incoming = if let Some(senders) = self.incoming.get_mut(&target) {
-                    senders.retain(|sender| sender != id);
-                    senders.is_empty()
-                } else {
-                    false
-                };
-                if remove_incoming {
-                    self.incoming.remove(&target);
-                }
-                let remove_all = if let Some(senders) = self.incoming_all.get_mut(&target) {
-                    senders.retain(|sender| sender != id);
-                    senders.is_empty()
-                } else {
-                    false
-                };
-                if remove_all {
-                    self.incoming_all.remove(&target);
-                }
+                remove_sender_from(&mut self.incoming, &target, id);
+                remove_sender_from(&mut self.incoming_all, &target, id);
             }
         }
-        self.outgoing_raw.remove(id);
-        self.outgoing.remove(id);
-        self.thumbnails.remove(id);
+        if self.outgoing_raw.contains_key(id) {
+            Arc::make_mut(&mut self.outgoing_raw).remove(id);
+        }
+        if self.outgoing.contains_key(id) {
+            Arc::make_mut(&mut self.outgoing).remove(id);
+        }
+        if self.thumbnails.contains_key(id) {
+            Arc::make_mut(&mut self.thumbnails).remove(id);
+        }
         touched
     }
 
@@ -732,26 +798,22 @@ impl LinkGraph {
                 outgoing.push(target.clone());
             }
         }
-        self.outgoing_raw.insert(id.to_owned(), raw_links);
-        self.outgoing.insert(id.to_owned(), outgoing);
-        self.edges.insert(id.to_owned(), edges.clone());
+        set_map_value(&mut self.outgoing_raw, id.to_owned(), raw_links);
+        set_map_value(&mut self.outgoing, id.to_owned(), outgoing);
+        set_map_value(&mut self.edges, id.to_owned(), edges.clone());
         if let Some(target) = thumbnail {
-            self.thumbnails.insert(id.to_owned(), target);
+            set_map_value(&mut self.thumbnails, id.to_owned(), target);
+        } else if self.thumbnails.contains_key(id) {
+            Arc::make_mut(&mut self.thumbnails).remove(id);
         }
         for target in edges {
             if target == id {
                 continue;
             }
             if !target.starts_with("missing:") {
-                let senders = self.incoming.entry(target.clone()).or_default();
-                if !senders.iter().any(|sender| sender == id) {
-                    senders.push(id.to_owned());
-                }
+                add_sender(&mut self.incoming, target.clone(), id);
             }
-            let senders = self.incoming_all.entry(target).or_default();
-            if !senders.iter().any(|sender| sender == id) {
-                senders.push(id.to_owned());
-            }
+            add_sender(&mut self.incoming_all, target, id);
         }
     }
 
@@ -767,7 +829,7 @@ impl LinkGraph {
 
     fn sort_incoming_targets(&mut self, targets: &BTreeSet<String>) {
         for target in targets {
-            if let Some(senders) = self.incoming.get(target) {
+            let sorted = self.incoming.get(target).map(|senders| {
                 let mut sorted = senders.clone();
                 sorted.sort_by(|left, right| {
                     let left_updated = self.resolver.page(left).map_or(0, |page| page.updated_at);
@@ -776,16 +838,22 @@ impl LinkGraph {
                         .cmp(&left_updated)
                         .then_with(|| left.cmp(right))
                 });
-                if sorted != *senders {
-                    self.incoming.insert(target.clone(), sorted);
-                }
+                sorted
+            });
+            if let Some(sorted) = sorted
+                && self.incoming.get(target) != Some(&sorted)
+            {
+                Arc::make_mut(&mut self.incoming).insert(target.clone(), sorted);
             }
-            if let Some(senders) = self.incoming_all.get(target) {
+            let sorted = self.incoming_all.get(target).map(|senders| {
                 let mut sorted = senders.clone();
                 sorted.sort();
-                if sorted != *senders {
-                    self.incoming_all.insert(target.clone(), sorted);
-                }
+                sorted
+            });
+            if let Some(sorted) = sorted
+                && self.incoming_all.get(target) != Some(&sorted)
+            {
+                Arc::make_mut(&mut self.incoming_all).insert(target.clone(), sorted);
             }
         }
     }
@@ -1503,6 +1571,105 @@ mod tests {
         assert_eq!(updated.links_of("source"), vec!["Target"]);
         assert_eq!(updated.targets_of("source"), vec!["missing:Target"]);
         assert!(updated.backlinks("target").is_empty());
+    }
+
+    #[test]
+    fn empty_delta_shares_every_internal_map() {
+        let graph = graph(
+            &[("source", "Source"), ("target", "Target")],
+            &[("source", "[[Target]]"), ("target", "[[Source]]")],
+        );
+        let next = graph.apply_delta(Vec::new(), Vec::new());
+        assert!(Arc::ptr_eq(
+            &graph.resolver.contents,
+            &next.resolver.contents
+        ));
+        assert!(Arc::ptr_eq(
+            &graph.resolver.by_title,
+            &next.resolver.by_title
+        ));
+        assert!(Arc::ptr_eq(
+            &graph.resolver.by_alias,
+            &next.resolver.by_alias
+        ));
+        assert!(Arc::ptr_eq(&graph.outgoing_raw, &next.outgoing_raw));
+        assert!(Arc::ptr_eq(&graph.outgoing, &next.outgoing));
+        assert!(Arc::ptr_eq(&graph.edges, &next.edges));
+        assert!(Arc::ptr_eq(&graph.incoming, &next.incoming));
+        assert!(Arc::ptr_eq(&graph.incoming_all, &next.incoming_all));
+        assert!(Arc::ptr_eq(&graph.thumbnails, &next.thumbnails));
+        assert!(Arc::ptr_eq(&graph.parsed, &next.parsed));
+        assert!(Arc::ptr_eq(&graph.dependents, &next.dependents));
+        assert!(Arc::ptr_eq(
+            graph.parsed.get("source").unwrap(),
+            next.parsed.get("source").unwrap()
+        ));
+    }
+
+    #[test]
+    fn metadata_only_delta_shares_unchanged_maps_and_page_refs() {
+        let mut target = page("target", "Target");
+        target.updated_at = 10;
+        let pages = BTreeMap::from([
+            ("source".to_owned(), page("source", "Source")),
+            ("target".to_owned(), target.clone()),
+        ]);
+        let bodies = BTreeMap::from([
+            ("source".to_owned(), "[[Target]]".to_owned()),
+            ("target".to_owned(), "[[Source]]".to_owned()),
+        ]);
+        let initial = LinkGraph::new(pages.values().cloned().collect(), &bodies);
+        let source_parsed = initial.parsed.get("source").cloned().unwrap();
+        let source_page_ref = initial.resolver.contents.get("source").cloned().unwrap();
+
+        target.updated_at = 99;
+        let updated = initial.apply_delta(
+            vec![PageUpdate {
+                page: target,
+                body: "[[Source]]".to_owned(),
+            }],
+            Vec::new(),
+        );
+
+        // The metadata change updates only the resolver contents map, and even
+        // there unchanged pages keep their shared PageRef allocation.
+        assert!(!Arc::ptr_eq(
+            &initial.resolver.contents,
+            &updated.resolver.contents
+        ));
+        assert!(Arc::ptr_eq(
+            &source_page_ref,
+            updated.resolver.contents.get("source").unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &initial.resolver.by_title,
+            &updated.resolver.by_title
+        ));
+        assert!(Arc::ptr_eq(
+            &initial.resolver.by_alias,
+            &updated.resolver.by_alias
+        ));
+        // Link topology did not change, so every derived map is shared.
+        assert!(Arc::ptr_eq(&initial.outgoing_raw, &updated.outgoing_raw));
+        assert!(Arc::ptr_eq(&initial.outgoing, &updated.outgoing));
+        assert!(Arc::ptr_eq(&initial.edges, &updated.edges));
+        assert!(Arc::ptr_eq(&initial.incoming, &updated.incoming));
+        assert!(Arc::ptr_eq(&initial.incoming_all, &updated.incoming_all));
+        assert!(Arc::ptr_eq(&initial.thumbnails, &updated.thumbnails));
+        assert!(Arc::ptr_eq(&initial.dependents, &updated.dependents));
+        // Unchanged bodies keep their parsed links; the updated body is parsed
+        // again as before.
+        assert!(Arc::ptr_eq(
+            &source_parsed,
+            updated.parsed.get("source").unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            initial.parsed.get("target").unwrap(),
+            updated.parsed.get("target").unwrap()
+        ));
+        assert_eq!(updated.backlinks("source"), vec!["target"]);
+        assert_eq!(updated.backlinks("target"), vec!["source"]);
+        assert_eq!(updated.page("target").unwrap().updated_at, 99);
     }
 
     #[test]

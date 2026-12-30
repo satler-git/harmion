@@ -8,6 +8,7 @@ import java.io.IOException
 import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -38,6 +39,94 @@ import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
 
+internal const val WATCHDOG_TIMEOUT_MILLIS = 35_000L
+internal const val PREVIOUS_CONNECTION_JOIN_MILLIS = 1_500L
+
+/**
+ * Arms a single timeout for the live subscription's first confirmation. Every
+ * subscription event that proves the node answered cancels it.
+ */
+internal class MoteWatchdog(
+    private val timeoutMillis: Long = WATCHDOG_TIMEOUT_MILLIS,
+    private val wait: suspend (Long) -> Unit = { delay(it) },
+    private val onTimeout: suspend () -> Unit,
+) {
+    private var job: Job? = null
+
+    fun arm(scope: CoroutineScope) {
+        cancel()
+        job =
+            scope.launch {
+                wait(timeoutMillis)
+                onTimeout()
+            }
+    }
+
+    fun cancel() {
+        job?.cancel()
+        job = null
+    }
+}
+
+/**
+ * Applies a disk snapshot to the current list. Once a live snapshot has been
+ * shown, a reconnect must reconcile the contents to the disk baseline without
+ * dropping the Ready connection state or flashing the cached presentation.
+ */
+internal fun reconcileSavedCaptures(
+    state: MoteUiState,
+    snapshot: CaptureSnapshot.Saved,
+): MoteUiState {
+    val items = snapshot.items
+    if (!state.snapshotLoaded) {
+        return state.copy(
+            captures = items,
+            cacheLoaded = true,
+            cacheSavedAtMicros = snapshot.savedAtMicros,
+            previews = state.previews.reconcile(items),
+        )
+    }
+    val incomingIds = items.mapTo(HashSet(items.size)) { it.id }
+    val removed = state.captures.mapNotNull { capture -> capture.id.takeUnless { it in incomingIds } }
+    val updated = applyCaptureChanges(state.captures, items, removed)
+    if (updated === state.captures) return state
+    return state.copy(
+        captures = updated,
+        previews = state.previews.reconcile(items, removed),
+    )
+}
+
+/** The next state for a differential event, or null when it changes nothing visible. */
+internal fun applyCaptureChangedState(
+    state: MoteUiState,
+    snapshot: CaptureSnapshot.Changed,
+): MoteUiState? {
+    val updated = applyCaptureChanges(state.captures, snapshot.upserted, snapshot.removedIds)
+    if (updated === state.captures && state.connection == MoteConnection.Ready) return null
+    return state.copy(
+        connection = MoteConnection.Ready,
+        captures = updated,
+        snapshotLoaded = true,
+        cacheLoaded = false,
+        cacheSavedAtMicros = snapshot.savedAtMicros,
+        previews = state.previews.reconcile(snapshot.upserted, snapshot.removedIds),
+    )
+}
+
+/**
+ * Disarms the watchdog before deciding whether the event is a no-op, so an
+ * unchanged Changed event can still early-return without leaving a stale
+ * timeout that later marks a healthy connection Unavailable.
+ */
+internal fun handleCaptureChanged(
+    state: MoteUiState,
+    snapshot: CaptureSnapshot.Changed,
+    watchdog: MoteWatchdog?,
+): MoteUiState? {
+    watchdog?.cancel()
+    return applyCaptureChangedState(state, snapshot)
+}
+
 internal fun MoteViewModel.onAppForeground() {
     if (appForeground) return
     appForeground = true
@@ -46,7 +135,21 @@ internal fun MoteViewModel.onAppForeground() {
 
 internal fun MoteViewModel.onAppBackground() {
     appForeground = false
-    cancelAutoReconnect()
+    val next =
+        MoteAppLifecycle.background(
+            connection = _state.value.connection,
+            cancelAutoReconnect = { cancelAutoReconnect() },
+            cancelConnection = { connectionJob?.cancel() },
+            cancelSyncPoll = {
+                syncPollJob?.cancel()
+                syncPollJob = null
+            },
+        )
+    if (next != _state.value.connection) {
+        // Returning to the foreground reopens this through the bounded
+        // reconnect policy; cached captures stay visible meanwhile.
+        updateConnection(next, preserveTransient = true)
+    }
 }
 
 internal fun MoteViewModel.connect() = startConnection(approve = false)
@@ -64,6 +167,23 @@ internal fun MoteViewModel.reconnect() {
 internal fun MoteViewModel.retryAuthorization() {
     cancelAutoReconnect()
     startConnection(approve = true, force = true)
+}
+
+private suspend fun MoteViewModel.registerConnectionSession(session: HarmionSession) {
+    withContext(NonCancellable) {
+        sessionUse.withLock { connectionSession = session }
+    }
+}
+
+/** Closes one opened session exactly once, releasing its native handle. */
+internal suspend fun MoteViewModel.closeConnectionSession(session: HarmionSession) {
+    withContext(NonCancellable) {
+        sessionUse.withLock {
+            if (!closedConnectionSessions.add(session)) return@withLock
+            if (connectionSession === session) connectionSession = null
+            runCatching { withContext(Dispatchers.IO) { session.close() } }
+        }
+    }
 }
 
 internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = false, quiet: Boolean = false) {
@@ -84,15 +204,45 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
         preserveTransient = quiet,
     )
     connectionJob = viewModelScope.launch {
-        // A cancelled native long-poll may not return promptly. Never let it block a fresh
-        // connection; the generation guard below keeps late results from publishing.
-        withTimeoutOrNull(1_500L) { previous?.cancelAndJoin() }
+        val previousSession = connectionSession
+        if (previous != null) {
+            previous.cancel()
+            val joined =
+                withTimeoutOrNull(PREVIOUS_CONNECTION_JOIN_MILLIS) { previous.join() } != null
+            if (!joined) {
+                // A cancelled native long-poll may not return promptly. Close
+                // the old session directly so its handle and refresh grant are
+                // released before a fresh session is opened (H-3).
+                previousSession?.let { closeConnectionSession(it) }
+                withTimeoutOrNull(PREVIOUS_CONNECTION_JOIN_MILLIS) { previous.join() }
+            }
+        }
+        // A superseded generation may have left its session registered.
+        connectionSession?.let { closeConnectionSession(it) }
         if (generation != connectionGeneration) return@launch
         val self = coroutineContext[Job]
+        val connectionScope = this
         var opened: HarmionSession? = null
         var bound: CaptureRepository? = null
-        var watchdog: Job? = null
+        var watchdog: MoteWatchdog? = null
         var phaseWatchdog: Job? = null
+        fun armWatchdog() {
+            // A resumed list can take 20 seconds to receive an idle reply.
+            val controller =
+                watchdog ?: MoteWatchdog(
+                    onTimeout = {
+                        if (generation == connectionGeneration) {
+                            updateConnection(
+                                MoteConnection.Unavailable,
+                                "Harmion から一覧を取得できませんでした。",
+                                preserveTransient = quiet,
+                            )
+                            self?.cancel()
+                        }
+                    },
+                ).also { watchdog = it }
+            controller.arm(connectionScope)
+        }
         try {
             phaseWatchdog = launch {
                 var loading = 0L
@@ -138,6 +288,8 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                 }
             }
             val session = withTimeout(8_000L) { Harmion.connect(getApplication()).also { opened = it } }
+            if (generation != connectionGeneration) return@launch
+            registerConnectionSession(session)
             // The preloaded file may belong to a node this app no longer
             // targets. Compare the local node identity before trusting it.
             cachedIdentity?.let { saved ->
@@ -180,21 +332,10 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
             updateConnection(MoteConnection.Ready, preserveTransient = quiet)
             refreshSearch()
             startSyncPolling(captures)
-            watchdog = launch {
-                // A resumed list can take 20 seconds to receive an idle reply.
-                delay(35_000L)
-                if (generation == connectionGeneration) {
-                    updateConnection(
-                        MoteConnection.Unavailable,
-                        "Harmion から一覧を取得できませんでした。",
-                        preserveTransient = quiet,
-                    )
-                    self?.cancel()
-                }
-            }
+            armWatchdog()
             captures.observe().retryWhen { failure, attempt ->
                 val retryable = (failure as? HarmionException)?.code in setOf("transport", "timeout", "reauthorize")
-                if (generation == connectionGeneration && retryable && attempt < 2L) {
+                if (appForeground && generation == connectionGeneration && retryable && attempt < 2L) {
                     // Reopen only the read subscription. Outstanding saves are never replayed here.
                     delay(650)
                     true
@@ -212,32 +353,18 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                             )
                         }
                     }
-                    // A flow restart can replay the stored snapshot. Once a live
-                    // snapshot has been shown, an older stored copy must not
-                    // rewind the list while the reconnection is in progress.
-                    is CaptureSnapshot.Saved -> if (!_state.value.snapshotLoaded) {
-                        change {
-                            copy(
-                                captures = snapshot.items,
-                                cacheLoaded = true,
-                                cacheSavedAtMicros = snapshot.savedAtMicros,
-                                previews = previews.reconcile(snapshot.items),
-                            )
+                    // A flow restart replays the disk snapshot, which can hold a
+                    // change committed after the UI became live but before the
+                    // previous subscription delivered it. Reconcile its contents
+                    // without dropping the Ready state or flashing the cache UI.
+                    is CaptureSnapshot.Saved -> {
+                        val next = reconcileSavedCaptures(_state.value, snapshot)
+                        if (next != _state.value) {
+                            change { reconcileSavedCaptures(this, snapshot) }
                         }
                     }
                     CaptureSnapshot.Refetching -> {
-                        watchdog?.cancel()
-                        watchdog = launch {
-                            delay(35_000L)
-                            if (generation == connectionGeneration) {
-                                updateConnection(
-                                    MoteConnection.Unavailable,
-                                    "Harmion から一覧を取得できませんでした。",
-                                    preserveTransient = quiet,
-                                )
-                                self?.cancel()
-                            }
-                        }
+                        armWatchdog()
                         change {
                             copy(
                                 cacheLoaded = cacheLoaded || snapshotLoaded,
@@ -268,29 +395,14 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                         }
                     }
                     is CaptureSnapshot.Changed -> {
-                        val updated =
-                            applyCaptureChanges(
-                                _state.value.captures,
-                                snapshot.upserted,
-                                snapshot.removedIds,
-                            )
-                        if (updated === _state.value.captures &&
-                            _state.value.connection == MoteConnection.Ready
-                        ) {
+                        val next = handleCaptureChanged(_state.value, snapshot, watchdog)
+                        watchdog = null
+                        if (next == null) {
                             return@collect
                         }
-                        watchdog?.cancel()
-                        watchdog = null
                         change {
-                            val captures =
-                                applyCaptureChanges(this.captures, snapshot.upserted, snapshot.removedIds)
-                            copy(
-                                connection = MoteConnection.Ready,
-                                captures = captures,
-                                snapshotLoaded = true,
-                                cacheLoaded = false,
-                                cacheSavedAtMicros = snapshot.savedAtMicros,
-                                previews = previews.reconcile(snapshot.upserted, snapshot.removedIds),
+                            val updated = applyCaptureChangedState(this, snapshot) ?: return@change this
+                            updated.copy(
                                 message = message.takeUnless { it == lastConnectionMessage },
                             )
                         }
@@ -343,11 +455,7 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                 syncPollJob?.cancel()
                 syncPollJob = null
             }
-            opened?.let { session ->
-                withContext(NonCancellable) {
-                    sessionUse.withLock { withContext(Dispatchers.IO) { session.close() } }
-                }
-            }
+            opened?.let { closeConnectionSession(it) }
         }
     }
 }
@@ -483,7 +591,7 @@ internal fun MoteViewModel.scheduleAutoReconnect() {
 internal fun MoteViewModel.startSyncPolling(captures: CaptureRepository) {
     syncPollJob?.cancel()
     syncPollJob = viewModelScope.launch {
-        while (repository === captures) {
+        while (isActive && appForeground && repository === captures) {
             runCatchingCancellable { captures.syncStatus() }
                 .onSuccess { status -> change { copy(sync = status.toSyncUi()) } }
             delay(5_000L)

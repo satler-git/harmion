@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::attachments::{self, Cas, MAX_ATTACHMENT_BYTES};
-use crate::backend::{NodeAdapter, NodeBackend, NodeSavedOperation};
+use crate::backend::{MetaBasis, MetaUpdate, NodeAdapter, NodeBackend, NodeSavedOperation};
 use crate::error::{RpcError, RpcResult};
 use crate::model::{
     Attribute, Content, EmbedView, LinksView, OutlineView, PageInfo, Summary, TwoHopView,
@@ -889,6 +889,9 @@ impl State {
                 snippet = node.create_content(&snippet)?;
             }
             match node.save_body(page_id, &page.body, &before_page.body) {
+                Ok(saved) if saved.status() == SaveStatus::Conflicted => {
+                    node_page_error = Some(saved.conflict_error(page_id));
+                }
                 Ok(saved) => node_page_saved = Some(saved),
                 Err(error) => node_page_error = Some(error),
             }
@@ -1007,6 +1010,13 @@ impl State {
         } else {
             None
         };
+        if let Some(saved) = &node_saved
+            && saved.status() == SaveStatus::Conflicted
+        {
+            let error = saved.conflict_error(id);
+            self.set_conflict(id, error.data.clone().unwrap_or_else(|| json!({})));
+            return Err(error);
+        }
         content.rev += 1;
         content.updated_at = now_micros();
         content.updated_label = "たった今".to_owned();
@@ -1131,6 +1141,7 @@ impl State {
                 conflicts: Vec::new(),
                 conflicts_omitted: false,
                 deletion_conflict: false,
+                stored_body: Some(content.body.clone()),
             });
             replacements.push((operation.id.clone(), content));
         }
@@ -1210,6 +1221,8 @@ impl State {
         }
         let mut updates = Vec::with_capacity(saved.len());
         let mut operations = Vec::with_capacity(saved.len());
+        let mut cleared = Vec::new();
+        let mut conflicted = Vec::new();
         for (operation, saved) in request.operations.iter().zip(saved) {
             let existing = self.contents.get(&operation.id).cloned();
             let rev = existing.as_ref().map_or(1, |content| content.rev + 1);
@@ -1221,6 +1234,8 @@ impl State {
                     .map_or_else(now_micros, |content| content.updated_at)
             };
             let status = saved.status();
+            let conflict_data =
+                (status == SaveStatus::Conflicted).then(|| saved.conflict_data(&operation.id));
             let mut content = if let Some(view) = saved.view {
                 Some(view)
             } else if let Some(mut content) = existing.clone() {
@@ -1234,6 +1249,12 @@ impl State {
                 // read/subscription will install the Content itself.
                 None
             };
+            let stored_body = (status == SaveStatus::Saved).then(|| {
+                content.as_ref().map_or_else(
+                    || normalize_body(&operation.body),
+                    |content| content.body.clone(),
+                )
+            });
             if let Some(content) = &mut content {
                 content.rev = rev;
                 content.updated_at = updated_at;
@@ -1254,12 +1275,13 @@ impl State {
                 conflicts: saved.conflicts,
                 conflicts_omitted: saved.conflicts_omitted,
                 deletion_conflict: saved.deletion_conflict,
+                stored_body,
             });
+            match conflict_data {
+                Some(data) => conflicted.push((operation.id.clone(), data)),
+                None => cleared.push(operation.id.clone()),
+            }
         }
-        let ids: Vec<String> = operations
-            .iter()
-            .map(|operation| operation.id.clone())
-            .collect();
         let receipt = self.transact(move |contents, receipts, sequence| {
             for (id, content) in updates {
                 contents.insert(id, content);
@@ -1279,8 +1301,11 @@ impl State {
             prune_receipts(receipts);
             Ok(receipt)
         })?;
-        for id in ids {
+        for id in cleared {
             self.clear_conflict(&id);
+        }
+        for (id, data) in conflicted {
+            self.set_conflict(&id, data);
         }
         Ok(receipt)
     }
@@ -1359,56 +1384,53 @@ impl State {
             self.set_conflict(id, conflict.clone());
             return Err(RpcError::conflict("revision conflict").with_data(conflict));
         }
+        let title = match title {
+            Some(title) => Some(checked_title(&title)?),
+            None => None,
+        };
+        let tags = tags.map(normalized_list);
+        let aliases = aliases.map(normalized_list);
         let attributes = match attributes {
             Some(attributes) => Some(normalized_attributes(attributes)?),
             None => None,
         };
+        let basis = MetaBasis {
+            title: content.title.clone(),
+            tags: content.tags.clone(),
+            aliases: content.aliases.clone(),
+            attributes: content.attributes.clone(),
+        };
+        // Build and validate the local result before the node call so an
+        // invalid request cannot change the node and a failed node edit cannot
+        // leave partial local state.
+        if let Some(title) = &title {
+            content.title = title.clone();
+        }
+        if let Some(tags) = &tags {
+            content.tags = tags.clone();
+        }
+        if let Some(aliases) = &aliases {
+            content.aliases = aliases.clone();
+        }
+        if let Some(attributes) = &attributes {
+            content.attributes = attributes.clone();
+        }
+        check_size(&content)?;
         let node_saved = if let Some(node) = self.node_handle() {
-            let mut node = node.lock().expect("node lock");
-            match attributes.as_deref() {
-                Some(attributes) => {
-                    let meta_saved = if title.is_some() || tags.is_some() || aliases.is_some() {
-                        Some(node.update_meta(
-                            id,
-                            &content.body,
-                            title.as_deref(),
-                            tags.as_deref(),
-                            aliases.as_deref(),
-                        )?)
-                    } else {
-                        None
-                    };
-                    let attribute_saved = node.update_attributes(id, &content.body, attributes)?;
-                    Some(if attribute_saved.update_id.is_empty() {
-                        meta_saved.unwrap_or(attribute_saved)
-                    } else {
-                        attribute_saved
-                    })
-                }
-                None => Some(node.update_meta(
-                    id,
-                    &content.body,
-                    title.as_deref(),
-                    tags.as_deref(),
-                    aliases.as_deref(),
-                )?),
-            }
+            Some(node.lock().expect("node lock").update_meta(
+                id,
+                &content.body,
+                &basis,
+                &MetaUpdate {
+                    title: title.as_deref(),
+                    tags: tags.as_deref(),
+                    aliases: aliases.as_deref(),
+                    attributes: attributes.as_deref(),
+                },
+            )?)
         } else {
             None
         };
-        if let Some(title) = title {
-            content.title = checked_title(&title)?;
-        }
-        if let Some(tags) = tags {
-            content.tags = normalized_list(tags);
-        }
-        if let Some(aliases) = aliases {
-            content.aliases = normalized_list(aliases);
-        }
-        if let Some(attributes) = attributes {
-            content.attributes = attributes;
-        }
-        check_size(&content)?;
         content.rev += 1;
         content.updated_at = now_micros();
         content.updated_label = "たった今".to_owned();

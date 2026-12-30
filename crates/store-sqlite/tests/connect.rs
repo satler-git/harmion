@@ -684,6 +684,44 @@ fn replaying_a_consumed_connection_code_revokes_the_family() {
 }
 
 #[test]
+fn replaying_an_expired_consumed_connection_code_still_revokes_the_family() {
+    let mut t = Test::new();
+    let started = connect::start(
+        &mut t.store,
+        &mut t.host,
+        offer("Code replay expiry", false),
+    )
+    .unwrap();
+    connect::approve(
+        &mut t.store,
+        &mut t.host,
+        harmion_node::access::Actor::Owner,
+        started.id,
+        allow(),
+    )
+    .unwrap();
+    let completion =
+        connect::complete(&mut t.store, &mut t.host, started.id, started.secret).unwrap();
+    let tokens =
+        oauth::exchange_connection_code(&mut t.store, &mut t.host, completion.app, completion.code)
+            .unwrap();
+    // Past the code TTL the expiry check used to run before reuse detection.
+    t.host.now += 60 * 1_000_000;
+    assert!(matches!(
+        oauth::exchange_connection_code(&mut t.store, &mut t.host, completion.app, completion.code),
+        Err(Error::OAuthInvalidGrant)
+    ));
+    assert!(matches!(
+        access::permissions(&mut t.store, &tokens.access, t.host.now),
+        Err(Error::Unauthenticated)
+    ));
+    assert!(matches!(
+        oauth::refresh(&mut t.store, &mut t.host, completion.app, tokens.refresh),
+        Err(Error::OAuthInvalidGrant)
+    ));
+}
+
+#[test]
 fn oauth_access_tokens_authenticate_with_pattern_grants() {
     use harmion_node::access::App;
     use harmion_protocol::AppId;

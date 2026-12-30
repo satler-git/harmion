@@ -3,7 +3,7 @@
 //! TLS here is ordinary WebPKI server authentication; the node signature over
 //! the canonical frame proves the pinned Harmion identity. Redirects are never
 //! followed: the client only accepts a 200 response bound to its live attempt.
-use crate::{Error, SharedStore, tls::TlsIdentity, transport};
+use crate::{ConnectionLimits, Error, SharedStore, tls::TlsIdentity, transport};
 use bytes::Bytes;
 
 use harmion_node::{
@@ -39,10 +39,21 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const DEADLINE: Duration = Duration::from_secs(45);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(600);
 const CONNECTION_LIMIT: usize = 128;
 const REQUEST_LIMIT: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTENT_TYPE: &str = "application/vnd.harmion.https-peer-v2";
+
+/// Default bounds for signed-HTTPS peer connections: a 45-second per-exchange
+/// deadline, a 60-second idle gap, and a 10-minute lifetime cap well above the
+/// 60-second round budget.
+pub const LIMITS: ConnectionLimits = ConnectionLimits {
+    exchange: DEADLINE,
+    idle: IDLE_TIMEOUT,
+    lifetime: CONNECTION_LIFETIME,
+};
 
 fn random_nonce() -> Result<Nonce, harmion_node::Error> {
     let mut bytes = [0; 32];
@@ -95,7 +106,22 @@ pub async fn serve<S: Store + ChallengeStore + Send + 'static>(
     store: SharedStore<S>,
     signer: Arc<MembershipSigner>,
     config: Config,
+    stop: watch::Receiver<bool>,
+) -> Result<(), Error> {
+    serve_with_limits(listener, identity, store, signer, config, stop, LIMITS).await
+}
+
+/// Signed-HTTPS peer server with explicit connection bounds. Production uses
+/// [`LIMITS`]; tests use shorter bounds to exercise reuse, idle closure and
+/// lifetime caps.
+pub async fn serve_with_limits<S: Store + ChallengeStore + Send + 'static>(
+    listener: TcpListener,
+    identity: Arc<TlsIdentity>,
+    store: SharedStore<S>,
+    signer: Arc<MembershipSigner>,
+    config: Config,
     mut stop: watch::Receiver<bool>,
+    limits: ConnectionLimits,
 ) -> Result<(), Error> {
     let accepted_host = authority(&config.origin)?;
     let acceptor = TlsAcceptor::from(Arc::new(identity.app_server_config()?));
@@ -128,24 +154,35 @@ pub async fn serve<S: Store + ChallengeStore + Send + 'static>(
         let request_slots = request_slots.clone();
         connections.spawn(async move {
             let _permit = permit;
-            let result = timeout(DEADLINE, async {
+            // The lifetime bounds the whole connection; each exchange and the
+            // idle gap between exchanges have their own limits.
+            let result = timeout(limits.lifetime, async {
                 let tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
                     .await
                     .map_err(|_| Error::Timeout)?
                     .map_err(transport)?;
                 let service = service_fn(move |request| {
-                    respond(
-                        store.clone(),
-                        signer.clone(),
-                        config.clone(),
-                        accepted_host.clone(),
-                        request_slots.clone(),
-                        request,
-                    )
+                    let store = store.clone();
+                    let signer = signer.clone();
+                    let config = config.clone();
+                    let accepted_host = accepted_host.clone();
+                    let request_slots = request_slots.clone();
+                    async move {
+                        match timeout(
+                            limits.exchange,
+                            respond(store, signer, config, accepted_host, request_slots, request),
+                        )
+                        .await
+                        {
+                            Ok(response) => response,
+                            Err(_) => Ok(generic(StatusCode::GATEWAY_TIMEOUT)),
+                        }
+                    }
                 });
                 hyper::server::conn::http1::Builder::new()
                     .timer(TokioTimer::new())
-                    .header_read_timeout(HANDSHAKE_TIMEOUT)
+                    // Also enforces the idle gap between keep-alive requests.
+                    .header_read_timeout(limits.idle)
                     .max_headers(32)
                     .max_buf_size(16 * 1024)
                     .serve_connection(TokioIo::new(tls), service)
@@ -457,21 +494,27 @@ impl SignedHttpsClient {
                 .map_err(transport)?;
             let attempt = async {
                 let sender = &mut connection.as_mut().expect("connection established").sender;
-                let response = sender.send_request(request).await.map_err(transport)?;
+                let response = sender
+                    .try_send_request(request)
+                    .await
+                    .map_err(|error| (error.message().is_some(), transport(error.into_error())))?;
                 let status = response.status();
                 let body = Limited::new(response.into_body(), MAX_FRAME_BYTES)
                     .collect()
                     .await
-                    .map_err(transport)?
+                    .map_err(|error| (false, transport(error)))?
                     .to_bytes();
-                Ok::<_, Error>((status, body))
+                Ok::<_, (bool, Error)>((status, body))
             }
             .await;
             match attempt {
                 Ok(result) => return Ok(result),
-                Err(error) => {
+                Err((unsent, error)) => {
                     *connection = None;
-                    if reused && repeat_if_stale && !retried_stale {
+                    // Only a message that was never serialized onto the stale
+                    // connection may be resent. A request whose result is
+                    // unknown after transmission is never repeated.
+                    if reused && unsent && repeat_if_stale && !retried_stale {
                         retried_stale = true;
                         continue;
                     }
@@ -522,10 +565,22 @@ pub struct SignedHttpsSession {
     peer: Peer,
     server_key: [u8; 32],
     connection: Option<ClientConnection>,
+    limits: ConnectionLimits,
 }
 
 impl SignedHttpsSession {
     pub fn new(client: SignedHttpsClient, local: Identity, peer: &Peer) -> Result<Self, Error> {
+        Self::with_limits(client, local, peer, LIMITS)
+    }
+
+    /// Session with explicit bounds. The connection itself is not subject to a
+    /// fixed lifetime; `exchange` bounds each exchange.
+    pub fn with_limits(
+        client: SignedHttpsClient,
+        local: Identity,
+        peer: &Peer,
+        limits: ConnectionLimits,
+    ) -> Result<Self, Error> {
         let PeerKey::SignedHttps(server_key) = &peer.key else {
             return Err(Error::Node(harmion_node::Error::IdentityMismatch));
         };
@@ -538,6 +593,7 @@ impl SignedHttpsSession {
             peer: peer.clone(),
             server_key: *server_key,
             connection: None,
+            limits,
         })
     }
 
@@ -559,6 +615,12 @@ impl SignedHttpsSession {
             audience: peer.node,
             origin: origin.clone(),
         };
+        let expected = Common {
+            cluster: local.cluster,
+            sender: peer.node,
+            audience: local.node,
+            origin: origin.clone(),
+        };
         let challenge_request =
             self.client
                 .signer
@@ -574,29 +636,34 @@ impl SignedHttpsSession {
             .await?;
         // A challenge-route error is signed but never a success.
         if status != StatusCode::OK {
-            let frame = Frame::decode(&body).ok();
-            if let Some(frame) = frame {
-                https_peer::verify_frame(&frame, &server_key)
-                    .map_err(|_| Error::InvalidResponse)?;
-                if let Body::ChallengeError { error, .. } = &frame.body
-                    && error.code == ErrorCode::Capacity
-                {
-                    return Err(Error::Capacity {
-                        retry_after_ms: error.retry_after_ms,
-                    });
-                }
+            let frame = Frame::decode(&body).map_err(|_| Error::InvalidResponse)?;
+            https_peer::verify_frame(&frame, &server_key).map_err(|_| Error::InvalidResponse)?;
+            if frame.common != expected {
+                return Err(Error::InvalidResponse);
+            }
+            let Body::ChallengeError {
+                challenge_request_hash,
+                client_nonce,
+                error,
+            } = &frame.body
+            else {
+                return Err(Error::InvalidResponse);
+            };
+            // Bound to this live challenge attempt: a signed Capacity frame
+            // from another attempt or request is a replay and is rejected.
+            if *challenge_request_hash != challenge_request.hash()? || *client_nonce != nonce {
+                return Err(Error::InvalidResponse);
+            }
+            if error.code == ErrorCode::Capacity {
+                return Err(Error::Capacity {
+                    retry_after_ms: error.retry_after_ms,
+                });
             }
             return Err(Error::InvalidResponse);
         }
         let challenge = Frame::decode(&body)?;
         https_peer::verify_frame(&challenge, &server_key)
             .map_err(|_| Error::Node(harmion_node::Error::InvalidSignature))?;
-        let expected = Common {
-            cluster: local.cluster,
-            sender: peer.node,
-            audience: local.node,
-            origin: origin.clone(),
-        };
         if challenge.common != expected {
             return Err(Error::InvalidResponse);
         }
@@ -649,6 +716,9 @@ impl SignedHttpsSession {
         let frame = Frame::decode(&body).map_err(|_| Error::InvalidResponse)?;
         https_peer::verify_frame(&frame, &server_key)
             .map_err(|_| Error::Node(harmion_node::Error::InvalidSignature))?;
+        if frame.common != expected {
+            return Err(Error::InvalidResponse);
+        }
         let Body::Response {
             context: bound,
             result,
@@ -694,9 +764,15 @@ impl SignedHttpsSession {
     }
 
     async fn run(&mut self, command: PeerCommand) -> Result<PeerReply, Error> {
-        timeout(DEADLINE, self.exchange_command(command))
-            .await
-            .map_err(|_| Error::Timeout)?
+        match timeout(self.limits.exchange, self.exchange_command(command)).await {
+            Ok(result) => result,
+            Err(_) => {
+                // A timed-out exchange leaves the connection in an unknown
+                // state; discard it instead of reusing it for the next one.
+                self.connection = None;
+                Err(Error::Timeout)
+            }
+        }
     }
 }
 

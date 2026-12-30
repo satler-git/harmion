@@ -129,15 +129,11 @@ pub fn status(tx: &mut dyn Transaction) -> Result<OwnerStatus, Error> {
             revoked: credential.revoked,
         })
         .collect();
-    let audit_entries = tx.owner_audit_entries(32)?;
-    let audit_valid = audit_entries
-        .iter()
-        .all(|entry| audit_entry_hash(entry.prev_hash, entry) == entry.entry_hash)
-        && audit_entries
-            .windows(2)
-            .all(|pair| pair[0].prev_hash == pair[1].entry_hash);
+    let audit_entries = tx.owner_audit_entries(u32::MAX)?;
+    let audit_valid = audit_chain_valid(&audit_entries);
     let audit = audit_entries
         .into_iter()
+        .take(32)
         .map(|entry| OwnerAuditView {
             seq: entry.seq.to_string(),
             at: entry.at.to_string(),
@@ -159,6 +155,37 @@ pub fn status(tx: &mut dyn Transaction) -> Result<OwnerStatus, Error> {
         audit,
         audit_valid,
     })
+}
+
+/// The audit chain is valid only when every entry from genesis is present,
+/// sequence numbers are contiguous, and each entry links to its predecessor.
+fn audit_chain_valid(entries: &[OwnerAudit]) -> bool {
+    let Some(oldest) = entries.last() else {
+        return true;
+    };
+    if oldest.seq != 1 || oldest.prev_hash != [0; 32] {
+        return false;
+    }
+    let mut previous: Option<&OwnerAudit> = None;
+    for entry in entries {
+        if entry.seq == 0 || audit_entry_hash(entry.prev_hash, entry) != entry.entry_hash {
+            return false;
+        }
+        if let Some(newer) = previous
+            && (entry.seq.checked_add(1) != Some(newer.seq) || newer.prev_hash != entry.entry_hash)
+        {
+            return false;
+        }
+        previous = Some(entry);
+    }
+    true
+}
+
+/// Whether the management plane may perform the unauthenticated initial
+/// `owner-enroll` bootstrap. A restored node has `enforce=true` with zero
+/// credentials and must only be re-enrolled offline from the host.
+pub fn allows_management_bootstrap(tx: &mut dyn Transaction) -> Result<bool, Error> {
+    Ok(!tx.owner_policy()?.enforce && tx.owner_credentials()?.is_empty())
 }
 
 /// Issue a single-use challenge for one owner-required operation.
@@ -251,25 +278,120 @@ pub fn authorize(
         return Err(Error::Forbidden);
     }
     let policy = tx.owner_policy()?;
+    let args_hash = protocol::args_hash(body);
     if !policy.enforce {
+        append_audit(
+            tx,
+            OwnerAudit {
+                seq: 0,
+                at: now,
+                actor: actor.to_owned(),
+                operation: operation.to_owned(),
+                target: derive_target(operation, body),
+                args_hash,
+                credential: None,
+                challenge: challenge_id,
+                session: None,
+                result: "not-enforced".to_owned(),
+                prev_hash: [0; 32],
+                entry_hash: [0; 32],
+            },
+        )?;
         return Ok(());
     }
-    let challenge_id = challenge_id.ok_or(Error::OwnerAssertionRequired)?;
-    let signature = signature.ok_or(Error::OwnerAssertionRequired)?;
-    let challenge = tx
-        .owner_challenge(challenge_id)?
-        .ok_or(Error::OwnerChallengeExpired)?;
+    let Some(challenge_id) = challenge_id else {
+        return deny_authorization(
+            tx,
+            actor,
+            operation,
+            args_hash,
+            None,
+            None,
+            None,
+            now,
+            Error::OwnerAssertionRequired,
+        );
+    };
+    let Some(signature) = signature else {
+        return deny_authorization(
+            tx,
+            actor,
+            operation,
+            args_hash,
+            Some(challenge_id),
+            None,
+            None,
+            now,
+            Error::OwnerAssertionRequired,
+        );
+    };
+    let Some(challenge) = tx.owner_challenge(challenge_id)? else {
+        return deny_authorization(
+            tx,
+            actor,
+            operation,
+            args_hash,
+            Some(challenge_id),
+            None,
+            None,
+            now,
+            Error::OwnerChallengeExpired,
+        );
+    };
     if challenge.used_at.is_some() {
-        return Err(Error::OwnerChallengeUsed);
+        return deny_authorization(
+            tx,
+            actor,
+            operation,
+            args_hash,
+            Some(challenge_id),
+            challenge.target,
+            challenge.session,
+            now,
+            Error::OwnerChallengeUsed,
+        );
     }
     if challenge.expires_at <= now || challenge.issued_at > now {
-        return Err(Error::OwnerChallengeExpired);
+        return deny_authorization(
+            tx,
+            actor,
+            operation,
+            args_hash,
+            Some(challenge_id),
+            challenge.target,
+            challenge.session,
+            now,
+            Error::OwnerChallengeExpired,
+        );
     }
     if challenge.app != principal.app.id
         || challenge.operation != operation
-        || challenge.args_hash != protocol::args_hash(body)
+        || challenge.args_hash != args_hash
     {
-        return Err(Error::OwnerAssertionInvalid);
+        return deny_authorization(
+            tx,
+            actor,
+            operation,
+            args_hash,
+            Some(challenge_id),
+            challenge.target,
+            challenge.session,
+            now,
+            Error::OwnerAssertionInvalid,
+        );
+    }
+    if !target_and_session_match(&challenge, operation, body) {
+        return deny_authorization(
+            tx,
+            actor,
+            operation,
+            args_hash,
+            Some(challenge_id),
+            challenge.target,
+            challenge.session,
+            now,
+            Error::OwnerAssertionInvalid,
+        );
     }
     let identity = tx.identity();
     let statement = protocol::statement(
@@ -284,7 +406,17 @@ pub fn authorize(
         challenge.expires_at,
     );
     if protocol::statement_hash(&statement) != challenge.statement_hash {
-        return Err(Error::CorruptLog);
+        return deny_authorization(
+            tx,
+            actor,
+            operation,
+            args_hash,
+            Some(challenge_id),
+            challenge.target,
+            challenge.session,
+            now,
+            Error::CorruptLog,
+        );
     }
     let active: Vec<OwnerCredential> = tx
         .owner_credentials()?
@@ -292,15 +424,50 @@ pub fn authorize(
         .filter(|credential| !credential.revoked)
         .collect();
     if active.is_empty() {
-        return Err(Error::OwnerAssertionRequired);
+        return deny_authorization(
+            tx,
+            actor,
+            operation,
+            args_hash,
+            Some(challenge_id),
+            challenge.target,
+            challenge.session,
+            now,
+            Error::OwnerAssertionRequired,
+        );
     }
     let keys: Vec<String> = active
         .iter()
         .map(|credential| credential.public_key.clone())
         .collect();
-    let used_key = verify_ssh(&keys, &statement, signature)?;
+    let used_key = match verify_ssh(&keys, &statement, signature) {
+        Ok(key) => key,
+        Err(error) => {
+            return deny_authorization(
+                tx,
+                actor,
+                operation,
+                args_hash,
+                Some(challenge_id),
+                challenge.target,
+                challenge.session,
+                now,
+                error,
+            );
+        }
+    };
     if !tx.consume_owner_challenge(challenge_id, now)? {
-        return Err(Error::OwnerChallengeUsed);
+        return deny_authorization(
+            tx,
+            actor,
+            operation,
+            args_hash,
+            Some(challenge_id),
+            challenge.target,
+            challenge.session,
+            now,
+            Error::OwnerChallengeUsed,
+        );
     }
     let mut used_credential = None;
     if let Some(mut used) = active
@@ -329,6 +496,99 @@ pub fn authorize(
         },
     )?;
     Ok(())
+}
+
+/// Record the outcome of an already-authorized management operation.
+pub fn record_management_result(
+    tx: &mut dyn Transaction,
+    actor: &str,
+    operation: &str,
+    body: &[u8],
+    result: &str,
+    now: i64,
+) -> Result<(), Error> {
+    append_audit(
+        tx,
+        OwnerAudit {
+            seq: 0,
+            at: now,
+            actor: actor.to_owned(),
+            operation: operation.to_owned(),
+            target: derive_target(operation, body),
+            args_hash: protocol::args_hash(body),
+            credential: None,
+            challenge: None,
+            session: None,
+            result: result.to_owned(),
+            prev_hash: [0; 32],
+            entry_hash: [0; 32],
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deny_authorization(
+    tx: &mut dyn Transaction,
+    actor: &str,
+    operation: &str,
+    args_hash: [u8; 32],
+    challenge: Option<[u8; 32]>,
+    target: Option<[u8; 32]>,
+    session: Option<[u8; 32]>,
+    now: i64,
+    error: Error,
+) -> Result<(), Error> {
+    append_audit(
+        tx,
+        OwnerAudit {
+            seq: 0,
+            at: now,
+            actor: actor.to_owned(),
+            operation: operation.to_owned(),
+            target,
+            args_hash,
+            credential: None,
+            challenge,
+            session,
+            result: "denied".to_owned(),
+            prev_hash: [0; 32],
+            entry_hash: [0; 32],
+        },
+    )?;
+    Err(error)
+}
+
+/// Reject a signed challenge whose recorded target or session contradicts the
+/// actual operation body. A recorded target must equal the target derived from
+/// the body; an absent target remains bound by the body hash alone.
+fn target_and_session_match(challenge: &OwnerChallenge, operation: &str, body: &[u8]) -> bool {
+    if let Some(recorded) = challenge.target
+        && derive_target(operation, body) != Some(recorded)
+    {
+        return false;
+    }
+    if challenge.session.is_some() {
+        return challenge.session == json_hex_field(body, "session");
+    }
+    true
+}
+
+fn derive_target(operation: &str, body: &[u8]) -> Option<[u8; 32]> {
+    match operation {
+        "retire" | "confirm-retirement" | "dismiss-retirement" => body.try_into().ok(),
+        "owner-revoke" => json_hex_field(body, "credential"),
+        "interpreter-approve" => json_hex_field(body, "provider_id"),
+        "interpreter-revoke" => json_hex_field(body, "provider_id"),
+        "change-grants" => json_hex_field(body, "app_id"),
+        "connect-approve" => json_hex_field(body, "connection_id"),
+        _ => None,
+    }
+}
+
+fn json_hex_field(body: &[u8], field: &str) -> Option<[u8; 32]> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let text = value.get(field)?.as_str()?;
+    harmion_protocol::unhex::<32>(text).ok()
 }
 
 /// Register the first owner credential. Host-only: called while the daemon is

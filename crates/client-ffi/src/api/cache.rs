@@ -8,10 +8,10 @@ struct CachePrincipalSpec {
     client_id: String,
 }
 
-fn cache_contents(contents: &BTreeMap<ContentId, Value>) -> serde_json::Map<String, Value> {
+fn cache_contents(contents: BTreeMap<ContentId, Value>) -> serde_json::Map<String, Value> {
     contents
-        .iter()
-        .map(|(id, value)| (harmion_protocol::hex(&id.0), value.clone()))
+        .into_iter()
+        .map(|(id, value)| (harmion_protocol::hex(&id.0), value))
         .collect()
 }
 
@@ -99,7 +99,7 @@ pub fn cache_open(directory: &str, principal_json: &str, condition_json: &str) -
         "cache": id,
         "state": state,
         "saved_at_micros": snapshot.saved_at_micros,
-        "items": cache_contents(&snapshot.contents),
+        "items": cache_contents(snapshot.contents),
     }))
 }
 
@@ -163,7 +163,7 @@ pub fn cache_next(handle: u64, cache: u64) -> String {
             stored,
         } => ok(json!({
             "kind": "snapshot_end",
-            "contents": cache_contents(&contents),
+            "contents": cache_contents(contents),
             "saved_at_micros": saved_at_micros,
             "stored": stored,
         })),
@@ -177,7 +177,7 @@ pub fn cache_next(handle: u64, cache: u64) -> String {
             "kind": "changes",
             "upserted": upserted.iter().map(|id| harmion_protocol::hex(&id.0)).collect::<Vec<_>>(),
             "removed": removed.iter().map(|id| harmion_protocol::hex(&id.0)).collect::<Vec<_>>(),
-            "contents": cache_contents(&contents),
+            "contents": cache_contents(contents),
             "saved_at_micros": saved_at_micros,
             "stored": stored,
         })),

@@ -1,7 +1,7 @@
 use super::failures::retry_delay;
-use super::is_reachability;
 use super::policy::{BlockReason, PolicyGate, SyncControl, SyncGate, SyncTrigger};
 use super::schedule::{MAX_BACKOFF_MICROS, SyncSchedule, restore_due_micros, retry_due_micros};
+use super::{is_reachability, is_unreachable};
 use harmion_domain::NodeId;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -36,6 +36,13 @@ fn only_reachability_codes_are_unreachable() {
     for code in ["timeout", "transport_error", "capacity"] {
         assert!(is_reachability(code), "{code}");
     }
+    for code in ["timeout", "transport_error"] {
+        assert!(is_unreachable(code), "{code}");
+    }
+    assert!(
+        !is_unreachable("capacity"),
+        "a temporary rate limit is not an offline peer"
+    );
     for code in [
         "invalid_response",
         "record_rejected",
@@ -117,9 +124,10 @@ fn a_peer_becomes_unreachable_after_three_reachability_failures() {
     assert_eq!(schedule.unreachable(), 0);
     schedule.complete(node, 2, now, Some("transport_error"));
     assert_eq!(schedule.unreachable(), 0);
-    schedule.complete(node, 3, now, Some("capacity"));
+    schedule.complete(node, 3, now, Some("timeout"));
     assert_eq!(schedule.unreachable(), 1);
-    schedule.complete(node, 4, now, Some("timeout"));
+    // Capacity neither advances nor clears the unreachable streak.
+    schedule.complete(node, 4, now, Some("capacity"));
     assert_eq!(schedule.unreachable(), 1);
     // A real failure ends the streak: the next timeout starts over.
     schedule.complete(node, 5, now, Some("record_rejected"));
@@ -129,6 +137,34 @@ fn a_peer_becomes_unreachable_after_three_reachability_failures() {
     // A success clears it too.
     schedule.complete(node, 0, now, None);
     assert_eq!(schedule.unreachable(), 0);
+}
+
+#[test]
+fn consecutive_capacity_failures_keep_a_peer_reachable() {
+    let node = NodeId([1; 32]);
+    let peers = BTreeSet::from([node]);
+    let now = Instant::now();
+    let retry = now + Duration::from_secs(15);
+    let mut schedule = SyncSchedule::default();
+    assert_eq!(schedule.start_ready(peers.clone(), false, now), [node]);
+    for failures in 1..=3 {
+        schedule.complete(node, failures, retry, Some("capacity"));
+        assert_eq!(
+            schedule.unreachable(),
+            0,
+            "capacity round {failures} is not an offline peer"
+        );
+    }
+    // Capacity keeps its short backoff instead of retrying immediately.
+    assert!(schedule.start_ready(peers.clone(), false, now).is_empty());
+    assert_eq!(schedule.start_ready(peers, false, retry), [node]);
+
+    // The manual path uses the same separation.
+    let mut manual = SyncSchedule::default();
+    for _ in 0..3 {
+        manual.manual_complete(node, Some("capacity"), now, Duration::from_secs(1800));
+        assert_eq!(manual.unreachable(), 0);
+    }
 }
 
 #[test]
@@ -328,10 +364,12 @@ fn cold_start_restores_only_a_failure_window() {
                 failed,
                 restore_due_micros(Some(&failure), interval, now_micros),
                 true,
+                true,
             ),
             (
                 succeeded,
                 restore_due_micros(None, interval, now_micros),
+                false,
                 false,
             ),
         ],
@@ -388,6 +426,7 @@ fn inbound_contact_clears_backoff_for_a_pending_save() {
         [(
             node,
             retry_due_micros(Some(&failure), None, interval, now_micros),
+            true,
             true,
         )],
         now_micros,

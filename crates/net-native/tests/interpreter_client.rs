@@ -23,8 +23,17 @@ use support::OwnerApi;
 use support::raw::manifest;
 
 fn temp_socket(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "harmion-interpreter-client-{name}-{}-{}.sock",
+    // Unix socket paths are limited to SUN_LEN (108 bytes). `nix develop`
+    // exports a long TMPDIR such as `/tmp/nix-shell.XXXXXX`, which leaves too
+    // little room for a descriptive test socket name, so use a short path
+    // directly under `/tmp` with compact pid/nanos fields.
+    let base = if std::path::Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let path = base.join(format!(
+        "hic-{name}-{}-{:x}.sock",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

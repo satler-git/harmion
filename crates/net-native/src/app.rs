@@ -23,10 +23,12 @@ use tokio_rustls::TlsAcceptor;
 use crate::Body;
 use crate::interpreter::{Service, switching_protocols, validate_upgrade};
 const DEADLINE: Duration = Duration::from_secs(60);
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Idle TCP/TLS connections are cheap to hold, so the connection cap is larger
 /// than the number of requests the node will process at once.
 const CONNECTION_LIMIT: usize = 128;
 const REQUEST_LIMIT: usize = 16;
+const PUBLIC_REQUEST_LIMIT: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct RequestContext<S> {
@@ -39,6 +41,9 @@ struct RequestContext<S> {
     /// Bounds request processing, not idle connections: a client that opens a
     /// TLS connection and sends nothing must not consume a request slot.
     request_slots: Arc<Semaphore>,
+    /// Unauthenticated public endpoints get their own bounded pool so they
+    /// cannot starve the authenticated App API request slots.
+    public_slots: Arc<Semaphore>,
 }
 
 pub async fn serve<S: Store + Send + 'static>(
@@ -57,6 +62,7 @@ pub async fn serve<S: Store + Send + 'static>(
         interpreter,
         frontier: crate::frontier::Service::new(),
         request_slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
+        public_slots: Arc::new(Semaphore::new(PUBLIC_REQUEST_LIMIT)),
     });
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -126,6 +132,7 @@ pub async fn serve_tls<S: Store + Send + 'static>(
         interpreter,
         frontier: crate::frontier::Service::new(),
         request_slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
+        public_slots: Arc::new(Semaphore::new(PUBLIC_REQUEST_LIMIT)),
     });
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -289,15 +296,20 @@ fn read_mode(headers: &hyper::HeaderMap) -> Result<ReadMode, ()> {
 
 async fn respond<S: Store + Send + 'static>(
     context: Arc<RequestContext<S>>,
-    _activity: watch::Sender<()>,
+    activity: watch::Sender<()>,
     mut request: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
-    let Ok(_request_permit) = context.request_slots.clone().try_acquire_owned() else {
+    let _ = activity.send(());
+    let provider_upgrade =
+        request.method() == hyper::Method::GET && request.uri().path() == "/provider/v2/connect";
+    if !crate::peer::single_host(request.headers(), harmion_protocol::TLS_NAME)
+        || (request.headers().contains_key("origin") && !provider_upgrade)
+    {
         return Ok(response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error":"capacity"}),
+            StatusCode::BAD_REQUEST,
+            json!({"error":"invalid_request"}),
         ));
-    };
+    }
     if request.uri().query().is_some() {
         return Ok(response(
             StatusCode::BAD_REQUEST,
@@ -321,6 +333,12 @@ async fn respond<S: Store + Send + 'static>(
         }
         let Some(credential) = credential else {
             return Ok(failure(harmion_node::Error::Unauthenticated.into()));
+        };
+        let Ok(_request_permit) = context.request_slots.clone().try_acquire_owned() else {
+            return Ok(response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"capacity"}),
+            ));
         };
         let auth = credential.clone();
         let caller = match context
@@ -390,6 +408,11 @@ async fn respond<S: Store + Send + 'static>(
             ));
         }
     };
+    let public = operation == "oauth-token"
+        || matches!(
+            operation.as_str(),
+            "connect-start" | "connect-status" | "connect-cancel" | "connect-complete"
+        );
     let limit = if operation == "original-prepare" {
         let Some(auth) = credential.clone() else {
             return Ok(failure(harmion_node::Error::Unauthenticated.into()));
@@ -415,11 +438,19 @@ async fn respond<S: Store + Send + 'static>(
     } else if operation == "connect-start" {
         harmion_protocol::connect::MAX_OFFER_BYTES
     } else {
+        if !public && credential.is_none() {
+            return Ok(failure(harmion_node::Error::Unauthenticated.into()));
+        }
         MAX_RECORD_BYTES
     };
-    let body = match Limited::new(request.into_body(), limit).collect().await {
-        Ok(body) => body.to_bytes(),
-        Err(_) => {
+    let body = match timeout(
+        BODY_TIMEOUT,
+        Limited::new(request.into_body(), limit).collect(),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body.to_bytes(),
+        Ok(Err(_)) => {
             if operation == "interpreter-call" {
                 return Ok(failure(
                     harmion_node::Error::InterpreterInputTooLarge.into(),
@@ -433,10 +464,23 @@ async fn respond<S: Store + Send + 'static>(
                 json!({"error":"invalid_body"}),
             ));
         }
+        Err(_) => {
+            return Ok(response(
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error":"timeout"}),
+            ));
+        }
     };
+    let _ = activity.send(());
     // The local token endpoint and connection requests do not require an app
     // credential: the code/refresh token or one-time request secret is the proof.
     if operation == "oauth-token" {
+        let Ok(_public_permit) = context.public_slots.clone().try_acquire_owned() else {
+            return Ok(response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"capacity"}),
+            ));
+        };
         return Ok(
             match crate::connect::handle_token(&context.store, &body).await {
                 Ok(value) => response(StatusCode::OK, value),
@@ -451,6 +495,12 @@ async fn respond<S: Store + Send + 'static>(
         operation.as_str(),
         "connect-start" | "connect-status" | "connect-cancel" | "connect-complete"
     ) {
+        let Ok(_public_permit) = context.public_slots.clone().try_acquire_owned() else {
+            return Ok(response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"capacity"}),
+            ));
+        };
         return Ok(
             match crate::connect::handle_public(&context.store, &operation, body.to_vec()).await {
                 Ok(value) => response(StatusCode::OK, value),
@@ -460,6 +510,12 @@ async fn respond<S: Store + Send + 'static>(
     }
     let Some(credential) = credential else {
         return Ok(failure(harmion_node::Error::Unauthenticated.into()));
+    };
+    let Ok(_request_permit) = context.request_slots.clone().try_acquire_owned() else {
+        return Ok(response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"capacity"}),
+        ));
     };
     if operation == "frontier" {
         let outcome = crate::frontier::current(&context.store, credential, &body).await;

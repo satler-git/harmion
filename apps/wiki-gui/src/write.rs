@@ -90,10 +90,11 @@ pub(crate) struct OperationReceipt {
     pub(crate) conflicts_omitted: bool,
     #[serde(default)]
     pub(crate) deletion_conflict: bool,
-    /// The source's canonical body for an accepted write. This is local
-    /// metadata, not part of the wire receipt: the server contract deliberately
-    /// does not require a view. The local server knows its own normalization.
-    #[serde(skip)]
+    /// The body the server actually stored for an accepted write. A newer
+    /// server sends it in the receipt so the client never has to guess the
+    /// server's normalization; older servers omit it and the source falls back
+    /// to its own canonical body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stored_body: Option<String>,
 }
 

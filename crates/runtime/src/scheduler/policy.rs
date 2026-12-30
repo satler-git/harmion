@@ -1,5 +1,9 @@
+use harmion_domain::NodeId;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 /// Why sync was requested. The trigger is diagnostic only; it never bypasses
 /// the gate and never expands what is synchronized.
@@ -11,6 +15,20 @@ pub enum SyncTrigger {
     AppConnect,
     NetworkReturn,
     Manual,
+}
+
+/// Outcome of a caller-driven (manual) round for one peer, handed to the
+/// scheduler so its in-memory backoff and status stay consistent with the
+/// persisted round diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManualOutcome {
+    /// The round synchronized with the peer.
+    Success,
+    /// The peer is retired or membership-conflicted; clear its backoff without
+    /// reporting a successful round.
+    Cleared,
+    /// The round failed with this stable diagnostic code.
+    Failure(&'static str),
 }
 
 impl SyncTrigger {
@@ -126,6 +144,7 @@ impl SyncGate for PolicyGate {
 #[derive(Debug, Default)]
 pub struct SyncControl {
     pending: Mutex<BTreeSet<SyncTrigger>>,
+    manual: Mutex<BTreeMap<NodeId, ManualOutcome>>,
     wake: tokio::sync::Notify,
 }
 
@@ -139,8 +158,22 @@ impl SyncControl {
         self.wake.notified().await;
     }
 
+    /// Records the outcome of a caller-driven manual round for one peer and
+    /// wakes the scheduler so it can refresh that peer's in-memory state.
+    pub(crate) fn record_manual(&self, node: NodeId, outcome: ManualOutcome) {
+        self.manual
+            .lock()
+            .expect("manual sync outcomes")
+            .insert(node, outcome);
+        self.wake.notify_waiters();
+    }
+
     pub(super) fn take(&self) -> BTreeSet<SyncTrigger> {
         std::mem::take(&mut *self.pending.lock().expect("sync triggers"))
+    }
+
+    pub(super) fn take_manual(&self) -> BTreeMap<NodeId, ManualOutcome> {
+        std::mem::take(&mut *self.manual.lock().expect("manual sync outcomes"))
     }
 
     #[cfg(test)]

@@ -96,18 +96,42 @@ pub(crate) async fn session_exchange_retrying(
     deadline: Duration,
     command: &PeerCommand,
 ) -> Result<PeerReply, Error> {
+    // One cumulative budget for this logical exchange, including every
+    // capacity retry and wait. Each attempt and wait decision only receives
+    // what remains, so repeated slow 429 answers cannot exceed `deadline`.
+    let limit = tokio::time::Instant::now() + deadline;
     let mut retries = 0u32;
     let mut waited = Duration::ZERO;
+    let mut last_capacity = None;
     loop {
-        match session_exchange_within(session, deadline, command.clone()).await {
+        let remaining = limit.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(match last_capacity {
+                Some(retry_after_ms) => Error::Capacity { retry_after_ms },
+                None => Error::Timeout,
+            });
+        }
+        match session_exchange_within(session, remaining, command.clone()).await {
             Err(Error::Capacity { retry_after_ms }) if retries < MAX_CAPACITY_RETRIES => {
+                last_capacity = Some(retry_after_ms);
                 let wait = Duration::from_millis(u64::from(retry_after_ms)).min(MAX_CAPACITY_WAIT);
-                if wait >= deadline || waited.saturating_add(wait) > MAX_CAPACITY_TOTAL_WAIT {
+                let remaining = limit.saturating_duration_since(tokio::time::Instant::now());
+                if wait >= remaining || waited.saturating_add(wait) > MAX_CAPACITY_TOTAL_WAIT {
                     return Err(Error::Capacity { retry_after_ms });
                 }
                 waited = waited.saturating_add(wait);
                 retries += 1;
                 tokio::time::sleep(wait).await;
+                if tokio::time::Instant::now() >= limit {
+                    return Err(Error::Capacity { retry_after_ms });
+                }
+            }
+            Err(Error::Timeout)
+                if last_capacity.is_some() && tokio::time::Instant::now() >= limit =>
+            {
+                return Err(Error::Capacity {
+                    retry_after_ms: last_capacity.expect("checked"),
+                });
             }
             result => return result,
         }

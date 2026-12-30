@@ -435,3 +435,202 @@ fn revoking_the_last_credential_is_allowed_when_recovery_is_configured() {
     let status = test.store.transaction(|tx| owner::status(tx)).unwrap();
     assert!(status.credentials[0].revoked);
 }
+
+#[test]
+fn audit_valid_checks_the_whole_chain_including_genesis_and_sequence() {
+    let mut test = Test::new();
+    test.enroll();
+    for index in 0..40u8 {
+        let enforce = index.is_multiple_of(2);
+        test.store
+            .transaction(|tx| owner::set_enforce(tx, enforce, "test", 200 + i64::from(index)))
+            .unwrap();
+    }
+    let status = test.store.transaction(|tx| owner::status(tx)).unwrap();
+    assert!(status.audit_valid);
+    assert_eq!(status.audit.len(), 32);
+
+    // Corrupt an entry older than the recent 32-entry window. The returned
+    // window still looks internally consistent, but the full chain is broken.
+    let db = rusqlite::Connection::open(test.path.join("node.db")).unwrap();
+    db.execute("UPDATE owner_audit SET result='tampered' WHERE seq=1", [])
+        .unwrap();
+    drop(db);
+    let status = test.store.transaction(|tx| owner::status(tx)).unwrap();
+    assert!(!status.audit_valid);
+
+    // Restore the entry and remove one in the middle to create a sequence gap.
+    let db = rusqlite::Connection::open(test.path.join("node.db")).unwrap();
+    db.execute("UPDATE owner_audit SET result='enrolled' WHERE seq=1", [])
+        .unwrap();
+    db.execute("DELETE FROM owner_audit WHERE seq=2", [])
+        .unwrap();
+    drop(db);
+    let status = test.store.transaction(|tx| owner::status(tx)).unwrap();
+    assert!(!status.audit_valid);
+}
+
+#[test]
+fn issuing_challenges_at_capacity_evicts_the_oldest_instead_of_locking_out() {
+    let mut test = Test::new();
+    test.enroll();
+    let first = test.challenge("export", b"{}");
+    let first_id = harmion_protocol::unhex(&first.challenge).unwrap();
+    for _ in 1..=owner::MAX_PENDING_CHALLENGES {
+        test.challenge("export", b"{}");
+    }
+    // The 17th issuance must succeed by evicting the oldest unused challenge.
+    let latest = test.challenge("export", b"{}");
+    let latest_id = harmion_protocol::unhex(&latest.challenge).unwrap();
+    let (first_present, latest_present) = test
+        .store
+        .transaction(|tx| {
+            Ok((
+                tx.owner_challenge(first_id)?.is_some(),
+                tx.owner_challenge(latest_id)?.is_some(),
+            ))
+        })
+        .unwrap();
+    assert!(!first_present);
+    assert!(latest_present);
+}
+
+#[test]
+fn signed_challenge_rejects_target_or_session_contradicting_the_body() {
+    let mut test = Test::new();
+    test.enroll();
+
+    let body = [2u8; 32];
+    let request = ChallengeRequest {
+        operation: "retire".into(),
+        target: Some(hex(&[1u8; 32])),
+        args_sha256: hex(&harmion_protocol::owner::args_hash(&body)),
+        session: None,
+    };
+    let id = test.host.random_bytes().unwrap();
+    let challenge = test
+        .store
+        .transaction(move |tx| owner::challenge(tx, Actor::Owner, request, id, 200))
+        .unwrap();
+    let challenge_id = harmion_protocol::unhex(&challenge.challenge).unwrap();
+    let signature = test.sign(&statement(&challenge));
+    let _credential = test.admin.clone();
+    let error = test
+        .store
+        .transaction(move |tx| {
+            owner::authorize(
+                tx,
+                Actor::Owner,
+                "retire",
+                &body,
+                Some(challenge_id),
+                Some(&signature),
+                "test",
+                200,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::OwnerAssertionInvalid));
+
+    let body = br#"{"enforce":true}"#;
+    let request = ChallengeRequest {
+        operation: "owner-enforce".into(),
+        target: None,
+        args_sha256: hex(&harmion_protocol::owner::args_hash(body)),
+        session: Some(hex(&[5u8; 32])),
+    };
+    let id = test.host.random_bytes().unwrap();
+    let challenge = test
+        .store
+        .transaction(move |tx| owner::challenge(tx, Actor::Owner, request, id, 200))
+        .unwrap();
+    let challenge_id = harmion_protocol::unhex(&challenge.challenge).unwrap();
+    let signature = test.sign(&statement(&challenge));
+    let _credential = test.admin.clone();
+    let error = test
+        .store
+        .transaction(move |tx| {
+            owner::authorize(
+                tx,
+                Actor::Owner,
+                "owner-enforce",
+                body,
+                Some(challenge_id),
+                Some(&signature),
+                "test",
+                200,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::OwnerAssertionInvalid));
+}
+
+#[test]
+fn interpreter_revoke_target_must_match_the_body_provider_id() {
+    let mut test = Test::new();
+    test.enroll();
+
+    let provider_id = [9u8; 32];
+    let body = format!(r#"{{"provider_id":"{}"}}"#, hex(&provider_id)).into_bytes();
+
+    let request = ChallengeRequest {
+        operation: "interpreter-revoke".into(),
+        target: Some(hex(&provider_id)),
+        args_sha256: hex(&harmion_protocol::owner::args_hash(&body)),
+        session: None,
+    };
+    let id = test.host.random_bytes().unwrap();
+    let challenge = test
+        .store
+        .transaction(move |tx| owner::challenge(tx, Actor::Owner, request, id, 200))
+        .unwrap();
+    let challenge_id = harmion_protocol::unhex(&challenge.challenge).unwrap();
+    let signature = test.sign(&statement(&challenge));
+    let _credential = test.admin.clone();
+    test.store
+        .transaction(move |tx| {
+            owner::authorize(
+                tx,
+                Actor::Owner,
+                "interpreter-revoke",
+                &body,
+                Some(challenge_id),
+                Some(&signature),
+                "test",
+                200,
+            )
+        })
+        .unwrap();
+
+    let body = format!(r#"{{"provider_id":"{}"}}"#, hex(&provider_id)).into_bytes();
+    let request = ChallengeRequest {
+        operation: "interpreter-revoke".into(),
+        target: Some(hex(&[1u8; 32])),
+        args_sha256: hex(&harmion_protocol::owner::args_hash(&body)),
+        session: None,
+    };
+    let id = test.host.random_bytes().unwrap();
+    let challenge = test
+        .store
+        .transaction(move |tx| owner::challenge(tx, Actor::Owner, request, id, 200))
+        .unwrap();
+    let challenge_id = harmion_protocol::unhex(&challenge.challenge).unwrap();
+    let signature = test.sign(&statement(&challenge));
+    let _credential = test.admin.clone();
+    let error = test
+        .store
+        .transaction(move |tx| {
+            owner::authorize(
+                tx,
+                Actor::Owner,
+                "interpreter-revoke",
+                &body,
+                Some(challenge_id),
+                Some(&signature),
+                "test",
+                200,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::OwnerAssertionInvalid));
+}

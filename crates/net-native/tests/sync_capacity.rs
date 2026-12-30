@@ -180,6 +180,31 @@ impl PeerTransport for Flaky<'_> {
     }
 }
 
+/// Returns a slow Capacity answer forever, counting how many attempts reached
+/// the transport.
+struct SlowCapacity<'a> {
+    #[allow(dead_code)]
+    inner: InProcess<'a>,
+    delay: Duration,
+    retry_after_ms: u32,
+    attempts: AtomicU32,
+}
+
+impl PeerTransport for SlowCapacity<'_> {
+    async fn exchange(
+        &self,
+        _local: Identity,
+        _peer: &Peer,
+        _command: PeerCommand,
+    ) -> Result<PeerReply, Error> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Err(Error::Capacity {
+            retry_after_ms: self.retry_after_ms,
+        })
+    }
+}
+
 #[tokio::test]
 async fn page_capacity_waits_and_resumes_from_the_same_cursor() {
     let a = Node::new(2);
@@ -264,4 +289,42 @@ async fn repeated_capacity_is_bounded_and_ends_the_round() {
     assert_eq!(transport.page_attempts.load(Ordering::SeqCst), 4);
     assert_eq!(transport.status_count.load(Ordering::SeqCst), 1);
     assert_eq!(transport.cursor_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn repeated_slow_capacity_answers_stay_within_one_cumulative_deadline() {
+    let a = Node::new(2);
+    let b = Node::new(3);
+    a.approve(&b).await;
+    b.approve(&a).await;
+    let deadline = Duration::from_millis(600);
+    let transport = SlowCapacity {
+        inner: InProcess {
+            local: &a,
+            remote: &b,
+        },
+        delay: Duration::from_millis(180),
+        retry_after_ms: 60,
+        attempts: AtomicU32::new(0),
+    };
+    let started = std::time::Instant::now();
+    let error = sync::sync_once_within(&a.store, &transport, b.identity.node, deadline)
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(error, Error::Capacity { retry_after_ms: 60 }),
+        "the budget is exhausted by retrying a Capacity answer: {error:?}"
+    );
+    // Old behaviour gave each attempt a fresh deadline and waited the full
+    // retry_after each time (about 900ms for four attempts). The single
+    // cumulative budget must bound the whole loop.
+    assert!(
+        elapsed <= deadline + Duration::from_millis(220),
+        "cumulative capacity retries exceeded the single deadline: {elapsed:?}"
+    );
+    assert!(
+        transport.attempts.load(Ordering::SeqCst) <= 3,
+        "no attempt may start after the cumulative budget is spent"
+    );
 }

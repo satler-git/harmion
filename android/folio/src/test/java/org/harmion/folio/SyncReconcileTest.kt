@@ -305,7 +305,7 @@ class SyncReconcileTest {
         assertTrue(cached.cached)
         assertTrue(shouldPublishCachedSnapshot(live = false, stateLive = false, preloaded = false))
         assertFalse(shouldPublishCachedSnapshot(live = false, stateLive = false, preloaded = true))
-        assertFalse(shouldPublishCachedSnapshot(live = false, stateLive = true, preloaded = false))
+        assertTrue(shouldPublishCachedSnapshot(live = false, stateLive = true, preloaded = false))
         assertTrue(shouldPublishCachedSnapshot(live = true, stateLive = true, preloaded = true))
 
         flow.mergePageSnapshot(listOf(saved), live = true) { LinkIndex(it) }

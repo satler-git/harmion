@@ -499,6 +499,7 @@ pub fn peer_dispatch(
         return peer_response(400, Vec::new(), false, false);
     }
     let (mut store, identity) = open(&handle, cluster, node, epoch, schema_token)?;
+    let initialized = store.initialized();
     let signer = signer(seed)?;
     let config = Config {
         origin: origin.to_owned(),
@@ -523,7 +524,12 @@ pub fn peer_dispatch(
         },
         signing_key,
     );
-    peer_response(result.status, result.body, result.data, result.wrote)
+    peer_response(
+        result.status,
+        result.body,
+        result.data,
+        result.wrote || initialized,
+    )
 }
 
 fn peer_response(status: u16, body: Vec<u8>, data: bool, wrote: bool) -> Result<JsValue, JsValue> {

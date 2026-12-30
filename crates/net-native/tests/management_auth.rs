@@ -210,5 +210,116 @@ async fn failed_owner_enrollment_leaves_challenge_consumed_and_audit() {
             entry["operation"] == "owner-enroll" && entry["result"] == "authorized"
         })
     );
+    assert!(
+        audit
+            .iter()
+            .any(|entry| { entry["operation"] == "owner-enroll" && entry["result"] == "failed" })
+    );
+    let _ = std::fs::remove_dir_all(&keys);
+}
+
+#[tokio::test]
+async fn restored_node_rejects_unsigned_management_enrollment() {
+    let keys = std::env::temp_dir().join(format!("harmion-mgmt-restored-{}", std::process::id()));
+    std::fs::create_dir_all(&keys).unwrap();
+    let primary = key(&keys, "primary");
+    let mut db = SqliteStore::open(":memory:", identity()).unwrap();
+    db.transaction(|tx| owner::require_rebootstrap(tx, 100))
+        .unwrap();
+    let (api, store, _tls) = start(db).await;
+    let body = serde_json::to_vec(&json!({"public_key": primary, "label": "primary"})).unwrap();
+    assert!(matches!(
+        api.call("owner-enroll", &body).await,
+        Err(error) if error.is_status(403)
+    ));
+    let status = api.management().owner_status().await.unwrap();
+    assert_eq!(status["enforce"], true);
+    assert_eq!(status["credentials"].as_array().unwrap().len(), 0);
+    assert!(
+        status["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["operation"] == "owner-enroll" && entry["result"] == "denied" })
+    );
+
+    // The host-only offline enrollment path remains available.
+    let public = primary;
+    store
+        .run(move |s| {
+            s.transaction(|tx| {
+                owner::enroll_initial(tx, &public, "primary", &[7; 32], [9; 32], 200)
+            })
+        })
+        .await
+        .unwrap();
+    let status = api.management().owner_status().await.unwrap();
+    assert_eq!(status["credentials"].as_array().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&keys);
+}
+
+#[tokio::test]
+async fn owner_audit_records_unenforced_denied_and_outcome_entries() {
+    let keys = std::env::temp_dir().join(format!("harmion-mgmt-audit-{}", std::process::id()));
+    std::fs::create_dir_all(&keys).unwrap();
+    let primary = key(&keys, "primary");
+    let mut db = SqliteStore::open(":memory:", identity()).unwrap();
+    db.transaction(|tx| owner::enroll_initial(tx, &primary, "primary", &[7; 32], [9; 32], 100))
+        .unwrap();
+    db.transaction(|tx| owner::set_enforce(tx, false, "test", 110))
+        .unwrap();
+    let (api, _store, _tls) = start(db).await;
+
+    // enforce=0 R2 execution is recorded and the operation outcome is distinct.
+    let disable = serde_json::to_vec(&json!({"enforce": false})).unwrap();
+    api.call("owner-enforce", &disable).await.unwrap();
+    let status = api.management().owner_status().await.unwrap();
+    let audit = status["audit"].as_array().unwrap();
+    assert!(audit.iter().any(|entry| {
+        entry["operation"] == "owner-enforce" && entry["result"] == "not-enforced"
+    }));
+    assert!(
+        audit.iter().any(|entry| {
+            entry["operation"] == "owner-enforce" && entry["result"] == "succeeded"
+        })
+    );
+    assert_eq!(status["audit_valid"], true);
+
+    // Re-enable enforcement, then verify a rejected assertion is recorded.
+    let enable = serde_json::to_vec(&json!({"enforce": true})).unwrap();
+    api.call("owner-enforce", &enable).await.unwrap();
+    assert!(matches!(
+        api.call("owner-rotate-recovery", &[]).await,
+        Err(error) if error.is_status(403)
+    ));
+    let status = api.management().owner_status().await.unwrap();
+    let audit = status["audit"].as_array().unwrap();
+    assert!(audit.iter().any(|entry| {
+        entry["operation"] == "owner-rotate-recovery" && entry["result"] == "denied"
+    }));
+    assert_eq!(status["audit_valid"], true);
+
+    // A valid authorization whose operation body fails is recorded as failed.
+    let signer = SshSigner::new(keys.join("primary.pub"));
+    let duplicate =
+        serde_json::to_vec(&json!({"public_key": primary, "label": "duplicate"})).unwrap();
+    assert!(
+        api.call_owner("owner-enroll", &duplicate, None, None, &signer)
+            .await
+            .is_err()
+    );
+    let status = api.management().owner_status().await.unwrap();
+    let audit = status["audit"].as_array().unwrap();
+    assert!(
+        audit.iter().any(|entry| {
+            entry["operation"] == "owner-enroll" && entry["result"] == "authorized"
+        })
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|entry| { entry["operation"] == "owner-enroll" && entry["result"] == "failed" })
+    );
+    assert_eq!(status["audit_valid"], true);
     let _ = std::fs::remove_dir_all(&keys);
 }

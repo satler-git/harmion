@@ -82,11 +82,7 @@ internal fun HarmionSession.observeEvents(
         } finally {
             subscription?.let { live ->
                 withContext(NonCancellable + Dispatchers.IO) {
-                    try {
-                        bridge.unsubscribe(live.handle, live.id)
-                    } finally {
-                        bridge.close(live.handle)
-                    }
+                    live.resource.release()
                 }
             }
         }
@@ -96,6 +92,7 @@ internal fun HarmionSession.observeEvents(
 
 /** Each subscription owns an independent native handle until its final unsubscribe. */
 private data class LiveSubscription(
+    val resource: SessionResource,
     val handle: Long,
     val id: Long,
     val identity: AuthorizationIdentity,
@@ -107,14 +104,29 @@ private suspend fun HarmionSession.openSubscription(auth: CheckedAuthorization, 
     var refreshed = false
     while (true) {
         currentCoroutineContext().ensureActive()
-        val ownedHandle = connect(current)
+        val resource =
+            trackResource()
+                ?: throw HarmionException("node_unavailable", "the Harmion session is closed")
         try {
+            val ownedHandle = connect(current)
+            if (!resource.attachClient(ownedHandle)) {
+                throw HarmionException("node_unavailable", "the Harmion session is closed")
+            }
             val id = nativeReply(bridge.subscribe(ownedHandle, condition)) {
                 it.getLong("subscription")
             }
-            return LiveSubscription(ownedHandle, id, current.stored.identity(), current.stored.accessToken)
+            if (!resource.attachSubscription(id)) {
+                throw HarmionException("node_unavailable", "the Harmion session is closed")
+            }
+            return LiveSubscription(
+                resource = resource,
+                handle = ownedHandle,
+                id = id,
+                identity = current.stored.identity(),
+                accessToken = current.stored.accessToken,
+            )
         } catch (error: Throwable) {
-            runCatching { bridge.close(ownedHandle) }
+            resource.release()
             if (error is HarmionException && error.code == "http_401") {
                 clearConnectionCache()
                 if (refreshed) {

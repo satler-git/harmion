@@ -105,7 +105,7 @@ fn connection_tokens_use_persisted_deadlines_and_expire_access() {
 }
 
 #[test]
-fn replaying_a_just_rotated_refresh_token_does_not_revoke_the_family() {
+fn replaying_a_consumed_refresh_token_revokes_the_whole_family() {
     use harmion_node::{access, oauth};
     let mut t = Test::new();
     let (client, tokens) = connection_tokens(&mut t);
@@ -118,23 +118,18 @@ fn replaying_a_just_rotated_refresh_token_does_not_revoke_the_family() {
 
     // The first rotation consumes the original refresh token.
     let rotated = oauth::refresh(&mut t.store, &mut t.host, client, tokens.refresh).unwrap();
-    // Retrying with that token inside the grace window is a lost response, not
-    // reuse: it gets a fresh pair and the family survives.
-    let replayed = oauth::refresh(&mut t.store, &mut t.host, client, tokens.refresh).unwrap();
-    assert_eq!(
-        access::permissions(&mut t.store, &replayed.access, t.host.now).unwrap(),
-        read_write()
-    );
-    oauth::refresh(&mut t.store, &mut t.host, client, rotated.refresh).unwrap();
-
-    // Past the window the same presentation is reuse and revokes the family.
-    t.host.now += oauth::REFRESH_REPLAY_GRACE + 1;
+    // Re-presenting the consumed token, even immediately, is reuse: it must
+    // not fork the family or issue a second independent refresh token.
     assert!(matches!(
         oauth::refresh(&mut t.store, &mut t.host, client, tokens.refresh),
         Err(Error::OAuthInvalidGrant)
     ));
     assert!(matches!(
-        oauth::refresh(&mut t.store, &mut t.host, client, replayed.refresh),
+        access::permissions(&mut t.store, &rotated.access, t.host.now),
+        Err(Error::Unauthenticated)
+    ));
+    assert!(matches!(
+        oauth::refresh(&mut t.store, &mut t.host, client, rotated.refresh),
         Err(Error::OAuthInvalidGrant)
     ));
     let now = t.host.now;

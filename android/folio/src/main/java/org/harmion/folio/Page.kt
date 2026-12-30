@@ -7,7 +7,9 @@ import org.harmion.folio.core.plainExcerpt
 import org.harmion.folio.core.isVisibleProperty as coreIsVisibleProperty
 import org.harmion.folio.core.LinkGraphHandle as CoreLinkGraph
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -75,6 +77,80 @@ data class Link(val target: String) {
 data class Related(val page: String, val via: String, val weight: Int)
 
 /**
+ * One native link-graph handle shared by every index derived from it. The
+ * handle is closed only when the last index owner and every in-flight reader
+ * have released it, so a Compose render or a background reconcile holding a
+ * superseded index can never reach a freed UniFFI object.
+ */
+private class LinkGraphLease(
+    private val graph: CoreLinkGraph,
+    references: Int = 1,
+) {
+    private val refs = AtomicInteger(references)
+    private val released = AtomicBoolean(false)
+
+    val isReleased: Boolean get() = released.get()
+
+    fun retain(): Boolean {
+        while (true) {
+            val current = refs.get()
+            if (current <= 0) return false
+            if (refs.compareAndSet(current, current + 1)) return true
+        }
+    }
+
+    fun release() {
+        if (refs.decrementAndGet() == 0 && released.compareAndSet(false, true)) {
+            runCatching { graph.close() }
+        }
+    }
+
+    /** Leases the graph for one call; returns [fallback] once the handle is freed. */
+    fun <T> use(fallback: () -> T, block: (CoreLinkGraph) -> T): T {
+        if (!retain()) return fallback()
+        return try {
+            block(graph)
+        } finally {
+            release()
+        }
+    }
+
+    fun applyDelta(upserted: List<CorePageUpdate>, removed: List<String>): LinkGraphLease? {
+        if (!retain()) return null
+        return try {
+            LinkGraphLease(graph.applyDelta(upserted, removed))
+        } finally {
+            release()
+        }
+    }
+}
+
+/** Per-page link totals precomputed once per graph build/update (H-5). */
+private class LinkCounts(
+    val links: Map<String, Int>,
+    val backlinks: Map<String, Int>,
+) {
+    companion object {
+        val EMPTY = LinkCounts(emptyMap(), emptyMap())
+
+        fun from(ids: Collection<String>, graph: LinkGraphLease): LinkCounts {
+            if (ids.isEmpty()) return EMPTY
+            val links = HashMap<String, Int>(ids.size)
+            val backlinks = HashMap<String, Int>(ids.size)
+            for (id in ids) {
+                val (outgoing, incoming) =
+                    graph.use({ 0 to 0 }) { handle ->
+                        handle.linksOf(id).size to handle.backlinks(id).size
+                    }
+                links[id] = outgoing
+                backlinks[id] = incoming
+            }
+            return LinkCounts(links, backlinks)
+        }
+    }
+}
+
+/**
  * Link graph over the pages the app holds. Rebuilt whenever the page set changes;
  * the bodies are the source of truth, so nothing here is persisted.
  *
@@ -84,23 +160,48 @@ data class Related(val page: String, val via: String, val weight: Int)
  */
 class LinkIndex private constructor(
     private val byId: Map<String, Page>,
-    private val graph: CoreLinkGraph,
+    private val graph: LinkGraphLease,
     /**
      * Pages whose only link-graph-visible change was `updatedAt` while they
      * had no graph edges. Their body and metadata are sent with the next
      * delta before it can create an edge involving them.
      */
     private val pending: Map<String, Page>,
+    precomputedCounts: LinkCounts? = null,
 ) {
+    private val counts: LinkCounts = precomputedCounts ?: LinkCounts.from(byId.keys, graph)
+    private val closed = AtomicBoolean(false)
+
     constructor(pages: List<Page>) : this(
         byId = pages.associateBy { it.id },
         graph =
-            CoreLinkGraph(
-                pages.map(::coreRef),
-                pages.associate { it.id to it.body },
+            LinkGraphLease(
+                CoreLinkGraph(
+                    pages.map(::coreRef),
+                    pages.associate { it.id to it.body },
+                ),
             ),
         pending = emptyMap(),
     )
+
+    /**
+     * Releases this index's ownership of the native graph. In-flight readers
+     * keep the handle alive; once it is freed, graph-backed calls return safe
+     * in-memory fallbacks instead of touching the freed handle.
+     */
+    fun close() {
+        if (closed.compareAndSet(false, true)) graph.release()
+    }
+
+    internal val isClosed: Boolean get() = closed.get()
+
+    internal val isGraphReleased: Boolean get() = graph.isReleased
+
+    internal fun retainGraphForTest(): Boolean = graph.retain()
+
+    internal fun releaseGraphForTest() {
+        graph.release()
+    }
 
     /** Changes whenever a new index is built; diagnostic correlation id. */
     val generation: Long = NEXT_GENERATION.getAndIncrement()
@@ -111,30 +212,45 @@ class LinkIndex private constructor(
     fun page(id: String): Page? = byId[id]
 
     /** How many ordinary pages match this title or alias; more than one is ambiguous. */
-    fun titleCount(title: String): Int = candidates(title).size
+    fun titleCount(title: String): Int = graph.use({ 0 }) { it.titleCount(title) }
 
     /**
      * Ordinary pages carrying exactly [title], oldest creation first then
      * Content ID (D-58), as ordered by wiki-core.
      */
     fun pagesWithTitle(title: String): List<Page> =
-        graph.titleCandidates(title).mapNotNull(byId::get).filter { it.isNormalPage }
+        graph.use({ emptyList() }) { it.titleCandidates(title) }
+            .mapNotNull(byId::get)
+            .filter { it.isNormalPage }
 
     /** Matching pages for an authored target in the shared resolution branch, D-58 order. */
     fun candidates(target: String): List<Page> =
-        graph.candidates(target).mapNotNull(byId::get).filter { it.isNormalPage }
+        graph.use({ emptyList() }) { it.candidates(target) }
+            .mapNotNull(byId::get)
+            .filter { it.isNormalPage }
 
     /** Canonical id for an authored target, or null when it is missing or ambiguous. */
     fun resolve(target: String): String? {
-        val id = graph.resolve(target) ?: return null
+        val id = graph.use<String?>({ null }) { it.resolve(target) } ?: return null
         val page = byId[id]
         if (page?.isSettings == true && explicitContentId(target) == null) return null
         return id
     }
 
-    fun linksOf(id: String): List<Link> = graph.linksOf(id).map(::Link)
+    fun linksOf(id: String): List<Link> =
+        graph.use({ emptyList() }) { it.linksOf(id) }.map(::Link)
 
-    fun backlinks(id: String): List<Page> = graph.backlinks(id).mapNotNull(byId::get)
+    fun backlinks(id: String): List<Page> =
+        graph.use({ emptyList() }) { it.backlinks(id) }.mapNotNull(byId::get)
+
+    /** Outgoing link count, precomputed at graph build/update time. */
+    fun linkCount(id: String): Int = counts.links[id] ?: 0
+
+    /** Incoming link count, precomputed at graph build/update time. */
+    fun backlinkCount(id: String): Int = counts.backlinks[id] ?: 0
+
+    /** Outgoing plus incoming link count for list sorting and display. */
+    fun linkTotal(id: String): Int = linkCount(id) + backlinkCount(id)
 
     /**
      * Pages two steps away in the link graph, excluding direct neighbours (those
@@ -142,7 +258,8 @@ class LinkIndex private constructor(
      * intermediate pages reach them, then deterministically.
      */
     fun related(id: String, limit: Int = 40): List<Related> =
-        graph.related(id, limit).map { Related(it.page, it.via, it.weight) }
+        graph.use({ emptyList() }) { it.related(id, limit) }
+            .map { Related(it.page, it.via, it.weight) }
 
     /**
      * Build the next index from only the pages that differ from this one.
@@ -177,8 +294,8 @@ class LinkIndex private constructor(
                     old.createdAt != page.createdAt
             val updatedAtChanged = old.updatedAt != page.updatedAt
             val linked =
-                graph.linksOf(page.id).isNotEmpty() ||
-                    graph.backlinks(page.id).isNotEmpty()
+                (counts.links[page.id] ?: 0) > 0 ||
+                    (counts.backlinks[page.id] ?: 0) > 0
             if (fieldsChanged || updatedAtChanged) {
                 upsertCandidates += page
             }
@@ -202,7 +319,22 @@ class LinkIndex private constructor(
             for (id in removed) nextPending.remove(id)
             for (page in upsertCandidates) nextPending[page.id] = page
             if (mapChanged) {
-                return LinkIndex(nextById, graph, nextPending)
+                return if (graph.retain()) {
+                    LinkIndex(nextById, graph, nextPending, counts)
+                } else {
+                    // This index already released its graph; rebuild from
+                    // the pages still held in memory.
+                    LinkIndex(
+                        nextById,
+                        LinkGraphLease(
+                            CoreLinkGraph(
+                                nextById.values.map(::coreRef),
+                                nextById.mapValues { it.value.body },
+                            ),
+                        ),
+                        nextPending,
+                    )
+                }
             }
             return this
         }
@@ -221,13 +353,16 @@ class LinkIndex private constructor(
         for (id in pending.keys) {
             if (id !in targetIds && id !in removedIds && id !in included) removedIds += id
         }
-        val nextGraph =
-            if (upserted.isEmpty() && removedIds.isEmpty()) graph
-            else graph.applyDelta(upserted, removedIds)
-        if (!mapChanged && upserted.isEmpty() && removedIds.isEmpty() && pending.isEmpty()) {
-            return this
-        }
-        return LinkIndex(nextById, nextGraph, emptyMap())
+        val nextGraph = graph.applyDelta(upserted, removedIds)
+        val heldGraph =
+            nextGraph ?: LinkGraphLease(
+                CoreLinkGraph(
+                    nextById.values.map(::coreRef),
+                    nextById.mapValues { it.value.body },
+                ),
+            )
+        // A changed graph changes link counts; recompute them once off the UI.
+        return LinkIndex(nextById, heldGraph, emptyMap())
     }
 
     private companion object {

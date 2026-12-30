@@ -1747,9 +1747,8 @@ mod tests {
             &mut self,
             _id: &str,
             _expected_body: &str,
-            _title: Option<&str>,
-            _tags: Option<&[String]>,
-            _aliases: Option<&[String]>,
+            _basis: &crate::backend::MetaBasis,
+            _update: &crate::backend::MetaUpdate<'_>,
         ) -> RpcResult<crate::backend::NodeSavedOperation> {
             Err(RpcError::unsupported("blocking-node"))
         }
@@ -1880,22 +1879,24 @@ mod tests {
             &mut self,
             id: &str,
             expected_body: &str,
-            title: Option<&str>,
-            tags: Option<&[String]>,
-            aliases: Option<&[String]>,
+            _basis: &crate::backend::MetaBasis,
+            update: &crate::backend::MetaUpdate<'_>,
         ) -> RpcResult<crate::backend::NodeSavedOperation> {
             let mut state = self.state.lock().expect("echo node lock");
             if state.content.id != id || state.content.body != expected_body {
                 return Err(RpcError::conflict("node content changed"));
             }
-            if let Some(title) = title {
+            if let Some(title) = update.title {
                 state.content.title = title.to_owned();
             }
-            if let Some(tags) = tags {
+            if let Some(tags) = update.tags {
                 state.content.tags = tags.to_vec();
             }
-            if let Some(aliases) = aliases {
+            if let Some(aliases) = update.aliases {
                 state.content.aliases = aliases.to_vec();
+            }
+            if let Some(attributes) = update.attributes {
+                state.content.attributes = attributes.to_vec();
             }
             let (update_id, edit_token) = state.mint(false);
             let saved = state.saved(update_id, edit_token, Some(state.content.clone()));
@@ -1964,9 +1965,8 @@ mod tests {
             &mut self,
             _id: &str,
             _expected_body: &str,
-            _title: Option<&str>,
-            _tags: Option<&[String]>,
-            _aliases: Option<&[String]>,
+            _basis: &crate::backend::MetaBasis,
+            _update: &crate::backend::MetaUpdate<'_>,
         ) -> RpcResult<crate::backend::NodeSavedOperation> {
             Err(RpcError::unsupported("delayed-attachment-node"))
         }

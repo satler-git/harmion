@@ -106,36 +106,9 @@ internal fun FolioViewModel.clearCachedPages() {
     preloadedHandoff.discard()
     unresolvedBodyWrites.clear()
     pendingCreates.clear()
-    if (!state.cached && !state.live && state.pages.isEmpty()) return
+    if (!state.cached && !state.live && state.pages.isEmpty() && state.index.pageCount == 0) return
     positions.clear()
-    _state.value =
-        state.copy(
-            tabs = emptyList(),
-            activeTab = null,
-            pages = emptyList(),
-            index = LinkIndex(emptyList()),
-            cached = false,
-            live = false,
-            open = null,
-            history = emptyList(),
-            forward = emptyList(),
-            search = false,
-            searchQuery = "",
-            searchResults = emptyList(),
-            searchLoading = false,
-            searchFailed = false,
-            searchNeedsCreate = false,
-            searchReturn = null,
-            editing = false,
-            draft = null,
-            savedBody = null,
-            editToken = null,
-            saving = false,
-            finishing = false,
-            saveFailed = false,
-            externalChange = false,
-            deletedRemotely = false,
-        )
+    _state.publishState(clearedPagesState(state))
 }
 
 internal suspend fun FolioViewModel.runSession(forceAuthorize: Boolean) {
@@ -285,6 +258,9 @@ internal fun FolioViewModel.retry() = start(forceAuthorize = _state.value.status
 /** The activity left the foreground. Its socket may be frozen or closed. */
 internal fun FolioViewModel.onBackground() {
     backgrounded = true
+    // Collection embeds keep their reader counts, but every live subscription
+    // job stops while the app is in the background (H-6).
+    stopCollectionReads(collections.values)
     // Stop the subscription/retry loop. Otherwise its ensureRunning calls
     // keep refreshing the node lease and defeat the background grace.
     // An approval screen transition leaves the activity briefly, but the
@@ -303,7 +279,10 @@ internal fun FolioViewModel.onForeground() {
     if (!backgrounded) return
     backgrounded = false
     session?.setForeground(true)
-    if (!foregroundResumesSession(approvalInFlight) || !reconnectOnReturn(_state.value.status)) return
+    if (!foregroundResumesSession(approvalInFlight)) return
+    // Only collections a composable still reads are resumed (H-6).
+    resumeCollectionReads(collections.values, session)
+    if (!reconnectOnReturn(_state.value.status)) return
     resyncWhenLive = true
     // The init loader calls start() once drafts and recents are in memory; a
     // foreground that lands before it must not open a session against an empty
@@ -381,7 +360,7 @@ internal suspend fun FolioViewModel.observeCached(initial: HarmionSession) {
                                 preloaded = preloadedCache,
                             )
                         ) {
-                            if (!event.live) preloadedCache = true
+                            if (!event.live && !_state.value.live) preloadedCache = true
                             paged(event.items).let { pages ->
                                 cachedIdentity = identity
                                 publish(pages, live = event.live, confirmCreates = event.live)
@@ -397,18 +376,21 @@ internal suspend fun FolioViewModel.observeCached(initial: HarmionSession) {
 }
 
 internal suspend fun FolioViewModel.rebind(identity: AuthorizationIdentity): HarmionSession {
+    // Close the previous subscription and session before opening the
+    // replacement, so two node connections and refresh grants never overlap
+    // (H-2/H-3).
+    writeMutex.withLock { closeSession() }
     val opened = withTimeout(CONNECT_TIMEOUT_MS) { Harmion.connect(getApplication()) }
+    var adopted = false
     try {
         if (withTimeout(STATUS_TIMEOUT_MS) { opened.authorizationIdentity() } != identity) {
             throw HarmionException("not_authorized", "the authorization identity changed")
         }
-        writeMutex.withLock {
-            closeSession()
-            session = opened
-        }
+        writeMutex.withLock { session = opened }
+        adopted = true
         return opened
     } finally {
-        if (session !== opened) {
+        if (!adopted) {
             withContext(NonCancellable + Dispatchers.IO) { opened.close() }
         }
     }
@@ -428,6 +410,47 @@ internal fun changedPages(
         items[id]?.let(convert)?.takeIf { it.id == id }
     }
 
+internal data class PageDeltaResult(
+    val pages: List<Page>,
+    val changed: Boolean,
+)
+
+/** Merge only the changed and removed pages into the current live page set. */
+internal fun applyPageDelta(
+    state: FolioViewModel.State,
+    changedPages: List<Page>,
+    removedIds: List<String>,
+    pendingIds: Set<String>,
+): PageDeltaResult {
+    val removed = removedIds.toSet()
+    val effective =
+        changedPages.filter { page ->
+            page.id !in removed &&
+                (page.id in pendingIds || state.index.page(page.id) != page)
+        }
+    val effectiveRemoved =
+        removedIds.any { id -> id in pendingIds || state.index.page(id) != null }
+    if (effective.isEmpty() && !effectiveRemoved) {
+        return PageDeltaResult(state.pages, changed = false)
+    }
+    val changedById = effective.associateBy(Page::id)
+    // Pending local creates are re-added by publishLocked unless the node
+    // explicitly changed or removed that ID in this event.
+    val base = state.pages.filterNot { it.id in pendingIds }
+    val baseIds = HashSet<String>(base.size)
+    val incoming = ArrayList<Page>(base.size + effective.size)
+    for (page in base) {
+        baseIds += page.id
+        if (page.id in removed) continue
+        incoming += changedById[page.id] ?: page
+    }
+    for (page in effective) {
+        if (page.id in removed || page.id in baseIds) continue
+        incoming += page
+    }
+    return PageDeltaResult(incoming, changed = true)
+}
+
 /**
  * Apply a differential subscription event. Only [changedPages] are converted
  * by the caller; existing unchanged [Page] instances stay in the page set.
@@ -439,36 +462,14 @@ internal suspend fun FolioViewModel.publishDelta(
 ) {
     pageSetMutex.withLock {
         val state = _state.value
-        val removed = removedIds.toSet()
         val pendingIds = pendingCreates.keys.toSet()
-        val effective =
-            changedPages.filter { page ->
-                page.id !in removed &&
-                    (page.id in pendingIds || state.index.page(page.id) != page)
-            }
-        val effectiveRemoved =
-            removedIds.any { id -> id in pendingIds || state.index.page(id) != null }
-        if (effective.isEmpty() && !effectiveRemoved) {
+        val delta = applyPageDelta(state, changedPages, removedIds, pendingIds)
+        if (!delta.changed) {
             if (live && !state.live) publishLocked(state.pages, live, confirmCreates = false)
             return@publishDelta
         }
-        for (id in removed) pendingCreates.remove(id)
-        val changedById = effective.associateBy(Page::id)
-        // Pending local creates are re-added by publishLocked unless the node
-        // explicitly changed or removed that ID in this event.
-        val base = state.pages.filterNot { it.id in pendingIds }
-        val baseIds = HashSet<String>(base.size)
-        val incoming = ArrayList<Page>(base.size + effective.size)
-        for (page in base) {
-            baseIds += page.id
-            if (page.id in removed) continue
-            incoming += changedById[page.id] ?: page
-        }
-        for (page in effective) {
-            if (page.id in removed || page.id in baseIds) continue
-            incoming += page
-        }
-        publishLocked(incoming, live, confirmCreates = true)
+        for (id in removedIds) pendingCreates.remove(id)
+        publishLocked(delta.pages, live, confirmCreates = true)
     }
 }
 
@@ -490,7 +491,6 @@ internal suspend fun FolioViewModel.publishLocked(
     live: Boolean,
     confirmCreates: Boolean,
 ) {
-    if (!live && _state.value.live) return
     // A snapshot captured before a create can arrive after it. Keep the page
     // the app just made until the node's snapshot includes it. Only a live
     // subscription snapshot confirms it; local saves must not.
@@ -555,7 +555,6 @@ internal suspend fun FolioViewModel.publishLocked(
         ) { merged, previousIndex ->
             withContext(Dispatchers.Default) { previousIndex.reconcile(merged) }
         }
-    if (!live && previous.live) return
     if ((watchedRemote(previous) && !previous.externalChange) ||
         (previous.editing && previous.open != null && sorted.none { it.id == previous.open })
     ) editEpoch++
@@ -749,7 +748,7 @@ internal fun FolioViewModel.publishFailure(code: String?) {
         preloadedHandoff.discard()
         // A denial or expired approval ends this principal's reads; do not keep
         // showing what the previous grant allowed.
-        _state.value =
+        _state.publishState(
             state.copy(
                 status = status,
                 tabs = emptyList(),
@@ -772,7 +771,8 @@ internal fun FolioViewModel.publishFailure(code: String?) {
                 saveFailed = false,
                 externalChange = false,
                 deletedRemotely = false,
-            )
+            ),
+        )
         return
     }
     _state.value =
@@ -787,6 +787,8 @@ internal fun FolioViewModel.publishFailure(code: String?) {
 internal suspend fun FolioViewModel.closeSession() {
     searchJob?.cancel()
     searchJob = null
+    stopCollectionReads(collections.values)
+    collections.clear()
     val current = session ?: return
     session = null
     preloadedHandoff.discard()

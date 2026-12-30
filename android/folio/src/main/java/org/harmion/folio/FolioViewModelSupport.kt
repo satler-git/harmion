@@ -17,7 +17,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -93,14 +92,15 @@ internal fun foregroundResumesSession(approvalInFlight: Boolean): Boolean = !app
 
 /**
  * The stored snapshot is shown once. A repeated non-live copy from the SDK flow
- * must not republish what the preload already displayed, and only a live
- * snapshot may replace a live page set.
+ * must not republish what the preload already displayed. A non-live copy is
+ * still applied to an already-live page set so a change committed to the disk
+ * cache while the UI was live is reconciled instead of dropped.
  */
 internal fun shouldPublishCachedSnapshot(
     live: Boolean,
     stateLive: Boolean,
     preloaded: Boolean,
-): Boolean = live || (!stateLive && !preloaded)
+): Boolean = live || stateLive || !preloaded
 
 /** The node answers a stale or missing edit token with one of these. */
 internal val TOKEN_RETRY_CODES =
@@ -232,9 +232,11 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
     live: Boolean,
     writeLog: WriteLog = WriteLog(),
     buildIndex: suspend (List<Page>, LinkIndex) -> LinkIndex,
-): FolioViewModel.State =
-    getAndUpdate { state ->
-        if (!live && state.live) return@getAndUpdate state
+): FolioViewModel.State {
+    suspend fun merge(state: FolioViewModel.State): FolioViewModel.State {
+        // A non-live disk snapshot may still carry a committed change the UI
+        // missed. Merge its contents while keeping an already-live connection
+        // state and presentation untouched.
         val openId = state.open
         val openIncoming = openId?.let { id -> pages.firstOrNull { it.id == id } }
         val localOpen = openId?.let(state.index::page)
@@ -330,7 +332,7 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
             } else {
                 state.editToken
             }
-        state.copy(
+        return state.copy(
             status = if (live) FolioViewModel.Status.Ready else state.status,
             pages = mergedPages,
             index = mergedIndex,
@@ -379,3 +381,64 @@ internal suspend fun MutableStateFlow<FolioViewModel.State>.mergePageSnapshot(
             live = state.live || live,
         )
     }
+    while (true) {
+        val previous = value
+        val next = merge(previous)
+        if (compareAndSet(previous, next)) {
+            // The state now owns [next]; the superseded graph is released once
+            // any reader still using it has returned.
+            if (previous.index !== next.index) previous.index.close()
+            return next
+        }
+        // Another state won the race; drop the index this attempt built.
+        if (next.index !== previous.index) next.index.close()
+    }
+}
+
+/**
+ * Publishes a state that may carry a new link index and releases the index it
+ * superseded. In-flight readers keep the native graph alive until they return.
+ */
+internal fun MutableStateFlow<FolioViewModel.State>.publishState(
+    next: FolioViewModel.State,
+): FolioViewModel.State {
+    val previous = value
+    value = next
+    if (previous.index !== next.index) previous.index.close()
+    return next
+}
+
+/** State with every cached page dropped; callers publish it through [publishState]. */
+internal fun clearedPagesState(state: FolioViewModel.State): FolioViewModel.State =
+    state.copy(
+        tabs = emptyList(),
+        activeTab = null,
+        pages = emptyList(),
+        index = LinkIndex(emptyList()),
+        cached = false,
+        live = false,
+        open = null,
+        history = emptyList(),
+        forward = emptyList(),
+        search = false,
+        searchQuery = "",
+        searchResults = emptyList(),
+        searchLoading = false,
+        searchFailed = false,
+        searchNeedsCreate = false,
+        searchReturn = null,
+        editing = false,
+        draft = null,
+        savedBody = null,
+        editToken = null,
+        saving = false,
+        finishing = false,
+        saveFailed = false,
+        externalChange = false,
+        deletedRemotely = false,
+    )
+
+/** Releases the link graph owned by the current state (ViewModel disposal). */
+internal fun MutableStateFlow<FolioViewModel.State>.closeStateIndex() {
+    value.index.close()
+}

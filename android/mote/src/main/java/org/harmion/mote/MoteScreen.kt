@@ -53,6 +53,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.foundation.interaction.DragInteraction
 import kotlinx.coroutines.launch
@@ -77,7 +78,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun MoteScreen(
@@ -184,7 +187,36 @@ internal fun MoteScreen(
     var homeDockExpandedHeight by rememberSaveable { mutableStateOf(0) }
     var detailDockHeight by rememberSaveable { mutableStateOf(0) }
     val allCaptures = state.captures
-    val byId = remember(allCaptures) { allCaptures.associateBy(Capture::id) }
+    val localLongId = state.longCapture?.captureId
+    // The timeline projection, filtering, sorting and ID map are derived on
+    // Dispatchers.Default so a full page of captures never runs on the main
+    // thread during composition (M-1).
+    val timeline by
+        produceState(
+            initialValue = TimelineDerivation(emptyList(), emptyMap()),
+            allCaptures,
+            state.sending,
+            archiveView,
+            pinnedOnly,
+            nowMicros,
+            state.previews,
+            localLongId,
+        ) {
+            value =
+                withContext(Dispatchers.Default) {
+                    deriveTimeline(
+                        captures = allCaptures,
+                        sending = state.sending,
+                        previews = state.previews,
+                        archiveView = archiveView,
+                        pinnedOnly = pinnedOnly,
+                        nowMicros = nowMicros,
+                        localLongId = localLongId,
+                    )
+                }
+        }
+    val byId = timeline.byId
+    val filtered = timeline.entries
     val selected = selectedId?.let(byId::get)
     val menuCapture = menuTargetId?.let(byId::get)
     val snoozeTarget = snoozeTargetId?.let(byId::get)
@@ -200,26 +232,6 @@ internal fun MoteScreen(
         wikiSelection.all { it.canCopyToWiki(nowMicros) && it.id !in state.previews.ids }
     val imeVisible = WindowInsets.isImeVisible
     var pendingLongOpen by remember { mutableStateOf(false) }
-    val localLongId = state.longCapture?.captureId
-    val filtered = remember(
-        allCaptures,
-        state.sending,
-        archiveView,
-        pinnedOnly,
-        nowMicros,
-        state.previews,
-        localLongId,
-    ) {
-        buildTimelineEntries(
-            captures = allCaptures,
-            sending = state.sending,
-            previews = state.previews,
-            archiveView = archiveView,
-            pinnedOnly = pinnedOnly,
-            nowMicros = nowMicros,
-            localLongId = localLongId,
-        )
-    }
     val timeOf: (Capture) -> Long? = remember(archiveView, nowMicros) {
         { capture -> capture.displayTime(archiveView, nowMicros) }
     }
@@ -252,14 +264,14 @@ internal fun MoteScreen(
     val currentDockPadding by rememberUpdatedState(dockPadding)
 
     LaunchedEffect(state.captures, nowMicros) {
-        // Wake at the nearest deadline instead of polling the whole minute.
+        // Only a future snooze needs the clock to tick; without one the
+        // derivation stays valid and no periodic work runs (M-1).
         val nearest = state.captures.asSequence()
+            .filter { it.isSnoozed(nowMicros) }
             .mapNotNull { it.snoozedUntilMicros }
-            .filter { it > nowMicros }
             .minOrNull()
-        val waitMillis = nearest
-            ?.let { ((it - nowMicros) / 1_000L).coerceIn(250L, 30_000L) }
-            ?: 30_000L
+            ?: return@LaunchedEffect
+        val waitMillis = ((nearest - nowMicros) / 1_000L).coerceIn(250L, 30_000L)
         delay(waitMillis)
         nowMicros = System.currentTimeMillis() * 1_000L
     }
@@ -410,13 +422,16 @@ internal fun MoteScreen(
             pendingReplyJumpId = null
             return@LaunchedEffect
         }
-        val index = timelineItemIndex(
-            filtered,
-            id,
-            ZoneId.systemDefault(),
-            groupByDay = archiveView != ArchiveView.Archived,
-            timeOf = { it.displayTime(archiveView, nowMicros) },
-        )
+        val index =
+            withContext(Dispatchers.Default) {
+                timelineItemIndex(
+                    filtered,
+                    id,
+                    ZoneId.systemDefault(),
+                    groupByDay = archiveView != ArchiveView.Archived,
+                    timeOf = { it.displayTime(archiveView, nowMicros) },
+                )
+            }
         if (index == null) {
             // While a filter change settles the target may legitimately be absent. If it
             // already matches the filters, it is hidden by the local session projection;
@@ -440,13 +455,16 @@ internal fun MoteScreen(
         // Let a filter change and the new list settle before measuring what is on screen.
         withFrameNanos { }
         withFrameNanos { }
-        val index = timelineItemIndex(
-            latestFiltered,
-            request.id,
-            ZoneId.systemDefault(),
-            groupByDay = latestArchiveView != ArchiveView.Archived,
-            timeOf = { it.displayTime(latestArchiveView, latestNowMicros) },
-        )
+        val index =
+            withContext(Dispatchers.Default) {
+                timelineItemIndex(
+                    latestFiltered,
+                    request.id,
+                    ZoneId.systemDefault(),
+                    groupByDay = latestArchiveView != ArchiveView.Archived,
+                    timeOf = { it.displayTime(latestArchiveView, latestNowMicros) },
+                )
+            }
         if (index == null) {
             replyScroll = null
             return@LaunchedEffect

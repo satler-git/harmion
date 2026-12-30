@@ -54,7 +54,7 @@ fun linkCandidates(
                     page.id,
                     page.title,
                     page.updatedAt,
-                    index?.let { it.linksOf(page.id).size + it.backlinks(page.id).size } ?: 0,
+                    index?.linkTotal(page.id) ?: 0,
                 )
             }
     return coreRankLinkCandidates(candidates, query, limit).mapNotNull { byId[it.id] }

@@ -632,8 +632,26 @@ impl Transaction for SqlTransaction<'_> {
         self.sql
             .execute(
                 "DELETE FROM owner_challenges
-                 WHERE expires_at<?1 OR (used_at IS NOT NULL AND used_at<?2)",
+                 WHERE expires_at<=?1 OR (used_at IS NOT NULL AND used_at<?2)",
                 params![now, now.saturating_sub(86_400_000_000)],
+            )
+            .map_err(db)?;
+        // Keep the pending window bounded without letting a burst of issued
+        // challenges permanently deny new ones: evict the oldest unused
+        // challenge per app once the reservation is full.
+        let keep = i64::from(harmion_node::owner::MAX_PENDING_CHALLENGES.saturating_sub(1));
+        self.sql
+            .execute(
+                "DELETE FROM owner_challenges
+                 WHERE used_at IS NULL AND expires_at>?1
+                   AND id NOT IN (
+                       SELECT id FROM owner_challenges AS newer
+                       WHERE newer.app=owner_challenges.app
+                         AND newer.used_at IS NULL AND newer.expires_at>?1
+                       ORDER BY newer.issued_at DESC, newer.id DESC
+                       LIMIT ?2
+                   )",
+                params![now, keep],
             )
             .map_err(db)?;
         Ok(())

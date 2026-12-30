@@ -1,6 +1,8 @@
 use crate::{Error, storage::Transaction};
 use harmion_domain::{Content, ContentSnapshot};
-use harmion_protocol::interpreter::patterns_match;
+use harmion_protocol::interpreter::{
+    MAX_KIND_BYTES, contains_unsafe_text, patterns_match, validate_patterns,
+};
 use harmion_protocol::{AppId, FilterSpec, GrantSpec};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -260,7 +262,21 @@ pub fn permissions(
 /// Validate grant values constructed outside a typed OAuth scope.
 pub fn validate_grants(grants: &Grants) -> Result<(), Error> {
     let spec = GrantSpec::from(grants.clone());
-    harmion_protocol::validate_grant_spec(&spec).map_err(|_| Error::InvalidRequest)
+    // Large persisted read/write kind sets are supported (they are stored in
+    // the `app_kinds` table instead of bound per query), so only the kinds
+    // themselves are validated here, without the wire-level `MAX_READS` cap.
+    for filter in [&spec.read, &spec.write] {
+        if let Some(FilterSpec::Kinds { kinds }) = filter
+            && kinds.iter().any(|kind| {
+                kind.is_empty() || kind.len() > MAX_KIND_BYTES || contains_unsafe_text(kind)
+            })
+        {
+            return Err(Error::InvalidRequest);
+        }
+    }
+    validate_patterns(&spec.provide_patterns).map_err(|_| Error::InvalidRequest)?;
+    validate_patterns(&spec.call_patterns).map_err(|_| Error::InvalidRequest)?;
+    Ok(())
 }
 
 #[cfg(test)]
