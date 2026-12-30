@@ -14,7 +14,7 @@ use harmion_client::{ApiErrorCode, Error as ClientError};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{Catalog, CatalogEntry, CatalogSnapshot, InterpreterApi};
-use crate::error::{ToolResult, map_client_error, map_provider_error};
+use crate::error::{ErrorContext, ToolResult, map_client_error_in, map_provider_error};
 
 /// Convert the catalog snapshot's entries into MCP tool definitions.
 pub fn list_tools(snapshot: &CatalogSnapshot) -> Vec<Value> {
@@ -108,7 +108,7 @@ pub async fn call_interpreter(
             )
             .with_meta(meta)
         }
-        Err(error) => map_client_error(&error).with_meta(meta),
+        Err(error) => map_client_error_in(ErrorContext::InterpreterCall, &error).with_meta(meta),
     }
 }
 

@@ -24,7 +24,7 @@ use harmion_client::{QueryPage, random_id};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::error::{ToolResult, map_client_error};
+use crate::error::{ErrorContext, ToolResult, map_client_error_in};
 use crate::tools::HarmionDataApi;
 
 /// Default page size for `harmion_search` and `harmion_query`.
@@ -314,7 +314,7 @@ async fn call_search(args: &Map<String, Value>, api: &dyn HarmionDataApi) -> Too
         let cursor = try_tool!(parse_hex32(cursor, "cursor"));
         return match api.search_next(SearchCursor(cursor), limit).await {
             Ok(page) => ToolResult::json(page_json(&page)),
-            Err(error) => map_client_error(&error),
+            Err(error) => map_client_error_in(ErrorContext::Read, &error),
         };
     }
     let text = try_tool!(required_str(args, "text"));
@@ -322,7 +322,7 @@ async fn call_search(args: &Map<String, Value>, api: &dyn HarmionDataApi) -> Too
     let fields = try_tool!(parse_search_fields_arg(args));
     match api.search(text.to_owned(), fields, condition, limit).await {
         Ok(page) => ToolResult::json(page_json(&page)),
-        Err(error) => map_client_error(&error),
+        Err(error) => map_client_error_in(ErrorContext::Read, &error),
     }
 }
 
@@ -353,7 +353,7 @@ async fn call_get(
     let display_only = read_only || include_edit_token == Some(false);
     match api.get(content_id, display_only).await {
         Ok(value) => ToolResult::json(value),
-        Err(error) => map_client_error(&error),
+        Err(error) => map_client_error_in(ErrorContext::Read, &error),
     }
 }
 
@@ -375,7 +375,7 @@ async fn call_query(
     };
     match page {
         Ok(page) => ToolResult::json(query_page_json(page)),
-        Err(error) => map_client_error(&error),
+        Err(error) => map_client_error_in(ErrorContext::Read, &error),
     }
 }
 
@@ -401,7 +401,7 @@ async fn call_create(args: &Map<String, Value>, api: &dyn HarmionDataApi) -> Too
     };
     match api.save(request).await {
         Ok(value) => ToolResult::json(value),
-        Err(error) => map_client_error(&error),
+        Err(error) => map_client_error_in(ErrorContext::Write, &error),
     }
 }
 
@@ -431,7 +431,7 @@ async fn call_edit(args: &Map<String, Value>, api: &dyn HarmionDataApi) -> ToolR
     };
     match api.save(request).await {
         Ok(value) => ToolResult::json(value),
-        Err(error) => map_client_error(&error),
+        Err(error) => map_client_error_in(ErrorContext::Write, &error),
     }
 }
 
@@ -450,7 +450,7 @@ async fn call_delete(args: &Map<String, Value>, api: &dyn HarmionDataApi) -> Too
     };
     match api.save(request).await {
         Ok(value) => ToolResult::json(value),
-        Err(error) => map_client_error(&error),
+        Err(error) => map_client_error_in(ErrorContext::Write, &error),
     }
 }
 

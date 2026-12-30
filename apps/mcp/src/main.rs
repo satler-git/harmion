@@ -1,14 +1,24 @@
 //! CLI entry point for the Harmion MCP server.
 //!
-//! Step 1 provides `connect` and `status`; `serve` accepts its Step 2 CLI
-//! contract and exits with an explicit not-yet-implemented error.
+//! `connect` obtains credentials, `status` inspects the visible tools, and
+//! `serve` runs the Streamable HTTP `/mcp` endpoint backed by a local node.
 
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use harmion_mcp::auth::{self, ClientFactory, Credentials};
-use harmion_mcp::catalog::Catalog;
+use harmion_mcp::adapters::{FactoryDataApi, FactoryInterpreterApi};
+use harmion_mcp::auth::{self, ClientFactory, Credentials, WriteAccess};
+use harmion_mcp::catalog::{Catalog, InterpreterApi};
 use harmion_mcp::connect::{ConnectOptions, OfferOptions, connect as run_connect};
+use harmion_mcp::server::{
+    self, ServerContext, generate_token, resolve_token, validate_bind_security,
+};
+use harmion_mcp::service::McpService;
+use harmion_mcp::tools::HarmionDataApi;
+use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
 #[command(name = "harmion-mcp", about = "Harmion MCP server")]
@@ -61,7 +71,7 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
-    /// Serve the Streamable HTTP MCP endpoint on `/mcp` (implemented in Step 2).
+    /// Serve the Streamable HTTP MCP endpoint on `/mcp`.
     Serve {
         /// Harmion node directory (contains connection.json).
         #[arg(long)]
@@ -69,12 +79,18 @@ enum Command {
         /// Directory holding credentials.json (defaults to --node).
         #[arg(long)]
         state_dir: Option<PathBuf>,
-        /// Listen address; loopback only by default.
+        /// Listen address; loopback by default.
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: String,
-        /// Bearer token required on /mcp (Step 2 defines omission semantics).
+        /// Bearer token required on /mcp (falls back to HARMION_MCP_TOKEN, or a generated token printed to stderr).
         #[arg(long)]
         token: Option<String>,
+        /// Allow requests without a bearer token. Only permitted on loopback addresses.
+        #[arg(long)]
+        allow_unauthenticated: bool,
+        /// Hide the write tools and reject write calls even if credentials grant write.
+        #[arg(long)]
+        read_only: bool,
     },
 }
 
@@ -113,10 +129,161 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let state_dir = state_dir.unwrap_or_else(|| node.clone());
             status(&node, state_dir)
         }
-        Command::Serve { bind, .. } => Err(format!(
-            "harmion-mcp serve is not implemented in Step 1; the Streamable HTTP endpoint (/mcp on {bind}) is planned for Step 2"
-        )
-        .into()),
+        Command::Serve {
+            node,
+            state_dir,
+            bind,
+            token,
+            allow_unauthenticated,
+            read_only,
+        } => {
+            let state_dir = state_dir.unwrap_or_else(|| node.clone());
+            serve(
+                node,
+                state_dir,
+                &bind,
+                token,
+                allow_unauthenticated,
+                read_only,
+            )
+        }
+    }
+}
+
+fn serve(
+    node: PathBuf,
+    state_dir: PathBuf,
+    bind: &str,
+    token: Option<String>,
+    allow_unauthenticated: bool,
+    read_only_flag: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = parse_bind(bind)?;
+    validate_bind_security(addr, allow_unauthenticated)?;
+
+    let info = auth::connection_info(&node)?;
+    let credentials = Credentials::load(&state_dir)?;
+    let read_only = read_only_flag || matches!(credentials.write_access(), WriteAccess::None);
+    let factory = ClientFactory::new(info, &state_dir);
+
+    let auth_token = if allow_unauthenticated {
+        eprintln!(
+            "harmion-mcp: warning: authentication disabled (--allow-unauthenticated is only allowed on loopback)"
+        );
+        None
+    } else {
+        match resolve_token(token)? {
+            Some(token) => Some(token),
+            None => {
+                let token = generate_token()?;
+                eprintln!("harmion-mcp: generated bearer token: {token}");
+                Some(token)
+            }
+        }
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(serve_async(
+        addr,
+        factory,
+        auth_token,
+        allow_unauthenticated,
+        read_only,
+    ))
+}
+
+fn parse_bind(bind: &str) -> Result<SocketAddr, String> {
+    if let Ok(addr) = bind.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    bind.to_socket_addrs()
+        .map_err(|error| format!("cannot resolve --bind {bind:?}: {error}"))?
+        .next()
+        .ok_or_else(|| format!("--bind {bind:?} resolved to no address"))
+}
+
+async fn serve_async(
+    addr: SocketAddr,
+    factory: ClientFactory,
+    auth_token: Option<String>,
+    allow_unauthenticated: bool,
+    read_only: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = Arc::new(Catalog::new());
+    let interpreter_api: Arc<dyn InterpreterApi> =
+        Arc::new(FactoryInterpreterApi::new(factory.clone()));
+    let data_api: Arc<dyn HarmionDataApi> = Arc::new(FactoryDataApi::new(factory));
+
+    catalog
+        .sync(interpreter_api.as_ref())
+        .await
+        .map_err(|error| {
+            format!(
+                "interpreter catalog initial sync failed: {error}; check the local node and saved credentials"
+            )
+        })?;
+    let watch_handle = catalog.spawn_watch(Arc::clone(&interpreter_api));
+
+    let service = Arc::new(McpService::new(
+        Arc::clone(&catalog),
+        data_api,
+        interpreter_api,
+        read_only,
+    ));
+    let context = if allow_unauthenticated {
+        ServerContext::unauthenticated(Arc::clone(&catalog), service)
+    } else {
+        let token = auth_token
+            .as_deref()
+            .ok_or("bearer token is required (or pass --allow-unauthenticated on loopback)")?;
+        ServerContext::with_token(Arc::clone(&catalog), service, token)
+    };
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?;
+    eprintln!("harmion-mcp listening on http://{local}/mcp");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = server::serve(listener, Arc::new(context), shutdown_rx);
+    tokio::pin!(server);
+    let signal = wait_for_signal();
+    tokio::pin!(signal);
+    let server_result = tokio::select! {
+        result = &mut server => result,
+        signal_result = &mut signal => {
+            if let Err(error) = signal_result {
+                eprintln!("harmion-mcp: cannot watch shutdown signals: {error}");
+            }
+            let _ = shutdown_tx.send(true);
+            match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
+                Ok(result) => result,
+                Err(_) => {
+                    eprintln!("harmion-mcp: shutdown timed out; closing");
+                    Ok(())
+                }
+            }
+        }
+    };
+    drop(watch_handle);
+    server_result.map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+    eprintln!("harmion-mcp stopped");
+    Ok(())
+}
+
+async fn wait_for_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
     }
 }
 
@@ -252,11 +419,72 @@ mod tests {
         let cli =
             Cli::try_parse_from(["harmion-mcp", "serve", "--node", "/tmp/harmion-node"]).unwrap();
         match cli.command {
-            Command::Serve { bind, token, .. } => {
+            Command::Serve {
+                node,
+                state_dir,
+                bind,
+                token,
+                allow_unauthenticated,
+                read_only,
+            } => {
+                assert_eq!(node, PathBuf::from("/tmp/harmion-node"));
+                assert_eq!(state_dir, None);
                 assert_eq!(bind, "127.0.0.1:8787");
                 assert_eq!(token, None);
+                assert!(!allow_unauthenticated);
+                assert!(!read_only);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn serve_accepts_security_and_read_only_flags() {
+        let cli = Cli::try_parse_from([
+            "harmion-mcp",
+            "serve",
+            "--node",
+            "/tmp/n",
+            "--state-dir",
+            "/tmp/state",
+            "--bind",
+            "127.0.0.1:9999",
+            "--token",
+            "secret",
+            "--read-only",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Serve {
+                state_dir,
+                bind,
+                token,
+                allow_unauthenticated,
+                read_only,
+                ..
+            } => {
+                assert_eq!(state_dir, Some(PathBuf::from("/tmp/state")));
+                assert_eq!(bind, "127.0.0.1:9999");
+                assert_eq!(token.as_deref(), Some("secret"));
+                assert!(!allow_unauthenticated);
+                assert!(read_only);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "harmion-mcp",
+            "serve",
+            "--node",
+            "/tmp/n",
+            "--allow-unauthenticated",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Serve {
+                allow_unauthenticated: true,
+                ..
+            }
+        ));
     }
 }

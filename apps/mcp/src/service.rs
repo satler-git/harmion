@@ -127,8 +127,11 @@ impl McpService {
         request_key: &str,
     ) -> Result<Option<CancelResponse>, ClientError> {
         let invocation_id = {
-            let invocations = self.lock_invocations();
-            invocations.get(request_key).copied()
+            let mut invocations = self.lock_invocations();
+            // Remove before the network round trip: a canceled invocation is
+            // no longer something another cancel/cleanup should target, and a
+            // dropped caller future must not leave a stale entry behind.
+            invocations.remove(request_key)
         };
         let Some(invocation_id) = invocation_id else {
             return Ok(None);

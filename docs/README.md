@@ -73,7 +73,7 @@
 | [folio/status.md](apps/folio/status.md) | Folio の実装状況（唯一の実装状況） | 実装済み |
 | [folio/text-buffer.md](apps/folio/text-buffer.md) | Desktop の本文バッファとビューの分離・同期・ライフサイクル | 設計 |
 | [folio/core-boundary.md](apps/folio/core-boundary.md) | 文書セマンティクスを core と Kotlin のどちらに置くか | 設計 |
-| [mcp/design.md](apps/mcp/design.md) | Harmion MCP サーバーの設計（権限境界・トランスポート・ツール契約・カタログ同期） | 設計 |
+| [mcp/design.md](apps/mcp/design.md) | Harmion MCP サーバーの設計（権限境界・トランスポート・ツール契約・カタログ同期） | 実装済み（サーバー本体完了。配布は次ステップ） |
 
 Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書は実装開始時に作る。
 
@@ -95,6 +95,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-30-harmion-mcp-server.md](records/2026-12-30-harmion-mcp-server.md) | Harmion MCP サーバー（A-3）Step 1〜2b の実装と実ノード E2E（2026-12-30） |
 | [2026-12-30-wiki-links-provider.md](records/2026-12-30-wiki-links-provider.md) | built-in Provider `wiki/links` と Folio の汎用引数パーサ（W-13）（2026-12-30） |
 | [2026-12-30-interpreter-v2-and-audit-hardening.md](records/2026-12-30-interpreter-v2-and-audit-hardening.md) | Interpreter v2 完了と敵対的監査修正（2026-12-30） |
 | [2026-12-29-folio-core-drift-audit.md](records/2026-12-29-folio-core-drift-audit.md) | Folio 文書セマンティクスの core 境界ドリフト棚卸し（2026-12-29） |

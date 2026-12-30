@@ -166,8 +166,28 @@ impl ToolResult {
 
 /// Map any client failure into a structured tool execution error.
 pub fn map_client_error(error: &ClientError) -> ToolResult {
+    map_client_error_in(ErrorContext::Write, error)
+}
+
+/// The operation whose permission boundary produced a node error.
+///
+/// A 403 means different things depending on the call: a denied write is
+/// governed by `Write<Filter>` (normally the `agent` kind), while a denied
+/// read or Interpreter call is governed by `Read<Filter>` / `call_patterns`.
+/// The context keeps the guidance from pointing a reader or caller at the
+/// wrong grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorContext {
+    Read,
+    Write,
+    InterpreterCall,
+}
+
+/// Map any client failure into a structured tool execution error, using the
+/// permission context of the operation.
+pub fn map_client_error_in(context: ErrorContext, error: &ClientError) -> ToolResult {
     match error {
-        ClientError::Api(api) => map_api_error(api),
+        ClientError::Api(api) => map_api_error_in(context, api),
         ClientError::OAuth(reason) => {
             let message = if reason == "invalid_grant" {
                 "OAuth refresh failed: the saved connection is no longer valid; run `harmion-mcp connect` again".to_owned()
@@ -219,6 +239,11 @@ pub fn map_client_error(error: &ClientError) -> ToolResult {
 
 /// Map a node App API error response.
 pub fn map_api_error(api: &ApiError) -> ToolResult {
+    map_api_error_in(ErrorContext::Write, api)
+}
+
+/// Map a node App API error response using the operation's permission context.
+pub fn map_api_error_in(context: ErrorContext, api: &ApiError) -> ToolResult {
     let (code, code_was_missing) = match &api.code {
         Some(code) => (code.as_str().to_owned(), false),
         None => (status_fallback_code(api.status).to_owned(), true),
@@ -227,13 +252,26 @@ pub fn map_api_error(api: &ApiError) -> ToolResult {
     let details = Some(api_details(api, server_message.as_deref()));
     match api.status {
         403 if code_was_missing || api.code == Some(ApiErrorCode::Forbidden) => {
-            let mut message = String::from(
-                "write denied: this action is outside the connection's granted permissions. \
-                 The connection can only write content whose kinds stay within the granted write \
-                 kinds (the default MCP connection grants write only for \"agent\"). Existing \
-                 content without \"agent\" cannot be edited or deleted; create content with kinds \
-                 including \"agent\" (for a Folio page use kinds [\"wiki\", \"agent\"]).",
-            );
+            let mut message = String::from(match context {
+                ErrorContext::Write => {
+                    "write denied: this action is outside the connection's granted write filter. \
+                     The connection can only write content whose kinds stay within the granted \
+                     write kinds (the default MCP connection grants write only for \"agent\"). \
+                     Existing content without \"agent\" cannot be edited or deleted; create \
+                     content with kinds including \"agent\" (for a Folio page use kinds \
+                     [\"wiki\", \"agent\"])."
+                }
+                ErrorContext::Read => {
+                    "read denied: this content is outside the connection's granted read filter. \
+                     The connection's Read<Filter> does not include the content's kinds; reconnect \
+                     with a wider read grant if needed."
+                }
+                ErrorContext::InterpreterCall => {
+                    "interpreter call denied: this connection is not allowed to call this \
+                     Interpreter provider. Check the connection's call_patterns grant, the \
+                     provider namespace and whether the provider is approved and connected."
+                }
+            });
             if let Some(server) = &server_message {
                 message.push_str(&format!(" Node response: {server}"));
             }
@@ -422,6 +460,35 @@ mod tests {
                 .unwrap()
                 .contains("write outside grant")
         );
+    }
+
+    #[test]
+    fn forbidden_read_and_interpreter_messages_do_not_point_at_agent() {
+        let read = map_client_error_in(
+            ErrorContext::Read,
+            &api_error(
+                403,
+                Some(ApiErrorCode::Forbidden),
+                r#"{"error":"forbidden"}"#,
+            ),
+        );
+        let payload = error_payload(&read);
+        assert_eq!(payload["code"], "forbidden");
+        let message = payload["message"].as_str().unwrap();
+        assert!(message.contains("read denied"), "{message}");
+        assert!(message.contains("Read<Filter>"), "{message}");
+        assert!(!message.contains("agent"), "{message}");
+
+        let call = map_client_error_in(
+            ErrorContext::InterpreterCall,
+            &api_error(403, None, "call pattern denied"),
+        );
+        let payload = error_payload(&call);
+        assert_eq!(payload["code"], "forbidden");
+        let message = payload["message"].as_str().unwrap();
+        assert!(message.contains("interpreter call denied"), "{message}");
+        assert!(message.contains("call_patterns"), "{message}");
+        assert!(!message.contains("agent"), "{message}");
     }
 
     #[test]
