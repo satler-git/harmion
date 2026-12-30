@@ -94,6 +94,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-30-wiki-links-provider.md](records/2026-12-30-wiki-links-provider.md) | built-in Provider `wiki/links` と Folio の汎用引数パーサ（W-13）（2026-12-30） |
 | [2026-12-30-interpreter-v2-and-audit-hardening.md](records/2026-12-30-interpreter-v2-and-audit-hardening.md) | Interpreter v2 完了と敵対的監査修正（2026-12-30） |
 | [2026-12-29-folio-core-drift-audit.md](records/2026-12-29-folio-core-drift-audit.md) | Folio 文書セマンティクスの core 境界ドリフト棚卸し（2026-12-29） |
 | [2026-12-27-crate2nix-packages.md](records/2026-12-27-crate2nix-packages.md) | native package を crate2nix に移行（2026-12-27） |

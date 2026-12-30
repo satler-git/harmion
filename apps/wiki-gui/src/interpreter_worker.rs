@@ -590,7 +590,7 @@ mod tests {
             fingerprint: index as u64,
             request: InterpreterCallRequest {
                 invocation_id: format!("{index:064x}"),
-                provider: "wiki/backlinks".to_owned(),
+                provider: "wiki/links".to_owned(),
                 input: json!({"id": "p1"}),
                 no_cache: false,
             },
@@ -839,12 +839,12 @@ mod tests {
         let old = InterpreterList {
             watch_epoch: "aa".repeat(32),
             sequence: "4".to_owned(),
-            providers: vec![provider("wiki/backlinks", &"11".repeat(32))],
+            providers: vec![provider("wiki/links", &"11".repeat(32))],
         };
         let new = InterpreterList {
             watch_epoch: "bb".repeat(32),
             sequence: "0".to_owned(),
-            providers: vec![provider("wiki/backlinks", &"22".repeat(32))],
+            providers: vec![provider("wiki/links", &"22".repeat(32))],
         };
         let transport = ScriptedTransport::new(
             vec![Ok(old), Ok(new)],

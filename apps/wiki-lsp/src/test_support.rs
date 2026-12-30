@@ -244,23 +244,41 @@ pub fn contents() -> Vec<Value> {
 pub fn providers() -> Vec<Value> {
     vec![
         provider_entry(
-            "wiki/backlinks",
-            "Wiki Backlinks",
-            "Return the pages and snippets that link to a Wiki Content.",
+            "wiki/links",
+            "Wiki Links",
+            "Return the outgoing links, backlinks and 2-hop routes of a Wiki Content.",
             &["wiki"],
             json!({
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "description": "Wiki Content ID"}
+                    "id": {"type": "string", "description": "Wiki Content ID"},
+                    "include": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["outgoing", "backlinks", "two_hop"]
+                        },
+                        "minItems": 1,
+                        "uniqueItems": true,
+                        "default": ["outgoing", "backlinks", "two_hop"],
+                        "description": "Sections to return (default: all)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 50,
+                        "description": "Maximum items per requested section (1..=200)"
+                    }
                 },
                 "required": ["id"],
                 "additionalProperties": false
             }),
             json!({
-                "type": "array",
-                "description": "Backlinking Wiki Content summaries"
+                "type": "object",
+                "description": "Outgoing links, backlinks and 2-hop routes"
             }),
-            json!([{"summary": "Backlinks of a page", "input": {"id": "p-home"}}]),
+            json!([{"summary": "Links of a page", "input": {"id": "p-home"}}]),
         ),
         provider_entry(
             "wiki/outline",

@@ -11434,14 +11434,14 @@ fn palette_selection_survives_debounced_results_for_the_same_query() {
 }
 #[test]
 fn an_interpreter_embed_shows_the_provider_display_and_decoration_does_not_call_it() {
-    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
-    source.set_provider_result("wiki/backlinks", "# Links\n\n- [[Two]]", "text/markdown");
+    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/links()]\n")]);
+    source.set_provider_result("wiki/links", "# Links\n\n- [[Two]]", "text/markdown");
     let state = FolioState::new(source.clone(), true);
     let mut ui = mount(state.clone());
 
     let calls = source.provider_calls.borrow();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].provider, "wiki/backlinks");
+    assert_eq!(calls[0].provider, "wiki/links");
     assert_eq!(calls[0].input, json!({"id": "p1"}));
     assert!(!calls[0].no_cache);
     assert_invocation_id(&calls[0].invocation_id);
@@ -11454,7 +11454,7 @@ fn an_interpreter_embed_shows_the_provider_display_and_decoration_does_not_call_
         "the provider name is on the cap: {text}"
     );
     assert!(
-        text.contains("backlinks"),
+        text.contains("links"),
         "the provider kind is on the cap: {text}"
     );
 
@@ -11522,7 +11522,7 @@ fn an_interpreter_error_and_unavailable_provider_show_a_quiet_line_with_only_rer
     assert_eq!(source.provider_calls.borrow().len(), 1);
     ui.update();
 
-    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
+    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/links()]\n")]);
     source.fail_provider(InterpreterCallError::Unavailable {
         code: Some(503),
         contract_code: "interpreter_unavailable".to_owned(),
@@ -11534,7 +11534,7 @@ fn an_interpreter_error_and_unavailable_provider_show_a_quiet_line_with_only_rer
     let text = visible_text();
     assert!(text.contains("未接続"), "{text}");
     assert!(text.contains("wiki"), "{text}");
-    assert!(text.contains("backlinks"), "{text}");
+    assert!(text.contains("links"), "{text}");
     assert!(text.contains(&icons::REFRESH.ch.to_string()), "{text}");
     assert!(
         !text.contains(&icons::MORE_HORIZ.ch.to_string()),
@@ -11577,14 +11577,14 @@ fn rerunning_an_interpreter_calls_the_provider_again_and_updates_the_display() {
 #[test]
 fn editing_the_host_body_waits_for_the_save_to_re_run_its_interpreter_and_cache_keys_include_args()
 {
-    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks(a: 1)]\n")]);
-    source.set_provider_result("wiki/backlinks", "result", "text/plain");
+    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/links(limit: 2)]\n")]);
+    source.set_provider_result("wiki/links", "result", "text/plain");
     let state = FolioState::new(source.clone(), true);
     let mut ui = mount(state.clone());
     let calls = source.provider_calls.borrow();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].provider, "wiki/backlinks");
-    assert_eq!(calls[0].input, json!({"id": "p1"}));
+    assert_eq!(calls[0].provider, "wiki/links");
+    assert_eq!(calls[0].input, json!({"id": "p1", "limit": 2}));
     drop(calls);
     let buffer = buffer_of(&state, "p1");
     let body = buffer.text.get_untracked();
@@ -11604,15 +11604,18 @@ fn editing_the_host_body_waits_for_the_save_to_re_run_its_interpreter_and_cache_
         2,
         "the save changes the page revision and re-runs the provider"
     );
-    assert_eq!(source.provider_calls.borrow()[1].input, json!({"id": "p1"}));
+    assert_eq!(
+        source.provider_calls.borrow()[1].input,
+        json!({"id": "p1", "limit": 2})
+    );
 
     let first = EmbedRef::Interpreter {
-        provider: "wiki/backlinks".to_owned(),
-        args: "a: 1".to_owned(),
+        provider: "wiki/links".to_owned(),
+        args: "limit: 2".to_owned(),
     };
     let second = EmbedRef::Interpreter {
-        provider: "wiki/backlinks".to_owned(),
-        args: "a: 2".to_owned(),
+        provider: "wiki/links".to_owned(),
+        args: "limit: 3".to_owned(),
     };
     assert_ne!(
         embed_cache_key(&first),
@@ -11735,16 +11738,16 @@ fn interpreter_data_is_only_pretty_printed_for_the_empty_displays_fallback() {
 #[test]
 fn an_interpreter_re_resolves_when_another_page_changes_or_is_removed() {
     let source = FakeSource::new(&[
-        ("p1", "One", "intro\n\n![wiki/backlinks()]\n"),
+        ("p1", "One", "intro\n\n![wiki/links()]\n"),
         ("p2", "Two", "other page"),
     ]);
-    source.set_provider_result("wiki/backlinks", "first", "text/plain");
+    source.set_provider_result("wiki/links", "first", "text/plain");
     let state = FolioState::new(source.clone(), true);
     let mut ui = mount(state.clone());
     assert!(visible_text().contains("first"), "{}", visible_text());
     assert_eq!(source.provider_calls.borrow().len(), 1);
 
-    source.set_provider_result("wiki/backlinks", "second", "text/plain");
+    source.set_provider_result("wiki/links", "second", "text/plain");
     source.external_save("p2", "changed elsewhere");
     state.refresh_summaries();
     ui.update();
@@ -11756,7 +11759,7 @@ fn an_interpreter_re_resolves_when_another_page_changes_or_is_removed() {
     assert!(visible_text().contains("second"), "{}", visible_text());
     assert!(!visible_text().contains("first"), "{}", visible_text());
 
-    source.set_provider_result("wiki/backlinks", "third", "text/plain");
+    source.set_provider_result("wiki/links", "third", "text/plain");
     source.remove_page("p2");
     state.refresh_summaries();
     ui.update();
@@ -11770,16 +11773,16 @@ fn an_interpreter_re_resolves_when_another_page_changes_or_is_removed() {
 
 #[test]
 fn an_interpreter_partial_answer_is_marked() {
-    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
-    source.set_provider_result_with_partial("wiki/backlinks", "partial result", "text/plain", true);
+    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/links()]\n")]);
+    source.set_provider_result_with_partial("wiki/links", "partial result", "text/plain", true);
     let state = FolioState::new(source.clone(), true);
     let _ui = mount(state.clone());
     let text = visible_text();
     assert!(text.contains("partial result"), "{text}");
     assert!(text.contains("一部"), "a partial answer is marked: {text}");
 
-    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
-    source.set_provider_result("wiki/backlinks", "complete", "text/plain");
+    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/links()]\n")]);
+    source.set_provider_result("wiki/links", "complete", "text/plain");
     let state = FolioState::new(source.clone(), true);
     let mut ui = mount(state.clone());
     let text = visible_text();
@@ -11791,8 +11794,102 @@ fn an_interpreter_partial_answer_is_marked() {
 }
 
 #[test]
+fn a_limited_links_answer_marks_partial_and_renders_markdown() {
+    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/links(limit: 1)]\n")]);
+    source.set_provider_result_with_partial(
+        "wiki/links",
+        "# Links\n\n- [[Two]]",
+        "text/markdown",
+        true,
+    );
+    let state = FolioState::new(source.clone(), true);
+    let _ui = mount(state.clone());
+    let calls = source.provider_calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].input,
+        json!({"id": "p1", "limit": 1}),
+        "the parsed args are sent with the owner id"
+    );
+    drop(calls);
+    let text = visible_text();
+    assert!(text.contains("一部"), "partial is marked: {text}");
+    assert!(
+        text.contains("Links"),
+        "the markdown heading is rendered: {text}"
+    );
+    assert!(
+        text.contains("Two"),
+        "the markdown wiki link is resolved: {text}"
+    );
+    assert!(
+        !text.contains("# Links"),
+        "markdown source is not shown raw: {text}"
+    );
+}
+
+#[test]
+fn malformed_interpreter_args_show_a_quiet_invalid_input_without_calling_the_provider() {
+    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/links(limit:)]\n")]);
+    let state = FolioState::new(source.clone(), true);
+    let _ui = mount(state.clone());
+    assert!(
+        source.provider_calls.borrow().is_empty(),
+        "malformed args never reach the provider"
+    );
+    let text = visible_text();
+    assert!(text.contains("引数が不正です"), "{text}");
+    assert!(text.contains("invalid_input"), "{text}");
+    assert!(text.contains(&icons::REFRESH.ch.to_string()), "{text}");
+    assert!(
+        !text.contains(&icons::MORE_HORIZ.ch.to_string()),
+        "an invalid args line offers only rerun: {text}"
+    );
+    with_doc(|document| {
+        let mut stack: Vec<NodeId> = document.root.into_iter().collect();
+        while let Some(id) = stack.pop() {
+            if let NodeKind::Text(node) = &document.nodes[id].kind
+                && node.text.contains("引数が不正です")
+            {
+                let color = document.nodes[id].computed.color;
+                assert_ne!(color, DANGER, "the error uses no danger color");
+                assert!(
+                    color == TEXT_MUTED || color == TEXT_FAINT,
+                    "the error stays quiet: {color:?}"
+                );
+            }
+            stack.extend(document.nodes[id].children.iter().copied());
+        }
+    });
+    assert_eq!(
+        state.status.get_untracked(),
+        Source::Server,
+        "a local args error keeps the connection healthy"
+    );
+}
+
+#[test]
+fn an_interpreter_explicit_id_replaces_the_owner_id() {
+    let source = FakeSource::new(&[(
+        "p1",
+        "One",
+        "intro\n\n![wiki/links(id: p-explicit, limit: 2)]\n",
+    )]);
+    source.set_provider_result("wiki/links", "result", "text/plain");
+    let state = FolioState::new(source.clone(), true);
+    let _ui = mount(state.clone());
+    let calls = source.provider_calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].input,
+        json!({"id": "p-explicit", "limit": 2}),
+        "an explicit id is not overwritten by the owner page"
+    );
+}
+
+#[test]
 fn an_interpreter_block_shows_running_and_cancel_uses_interpreter_cancel() {
-    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
+    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/links()]\n")]);
     let runner = ManualInterpreterRunner::new();
     let state = FolioState::new_with_interpreter_runner(source.clone(), true, runner.clone());
     let mut ui = mount(state.clone());
@@ -11808,7 +11905,7 @@ fn an_interpreter_block_shows_running_and_cancel_uses_interpreter_cancel() {
         "the UI thread does not block on the provider"
     );
     let request = runner.requests.borrow()[0].clone();
-    assert_eq!(request.request.provider, "wiki/backlinks");
+    assert_eq!(request.request.provider, "wiki/links");
     assert_eq!(request.request.input, json!({"id": "p1"}));
     assert!(!request.request.no_cache);
     assert_invocation_id(&request.request.invocation_id);
@@ -11832,7 +11929,7 @@ fn an_interpreter_block_shows_running_and_cancel_uses_interpreter_cancel() {
 
 #[test]
 fn an_async_interpreter_result_and_mismatch_update_the_block() {
-    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
+    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/links()]\n")]);
     let runner = ManualInterpreterRunner::new();
     let state = FolioState::new_with_interpreter_runner(source.clone(), true, runner.clone());
     let mut ui = mount(state.clone());
@@ -11893,7 +11990,7 @@ fn an_async_interpreter_result_and_mismatch_update_the_block() {
 #[test]
 fn closing_a_tab_cancels_its_inflight_interpreter_calls() {
     let source = FakeSource::new(&[
-        ("p1", "One", "intro\n\n![wiki/backlinks()]\n"),
+        ("p1", "One", "intro\n\n![wiki/links()]\n"),
         ("p2", "Two", "second"),
     ]);
     let runner = ManualInterpreterRunner::new();
@@ -12261,8 +12358,8 @@ fn a_failed_delete_keeps_the_dialog_open_with_a_short_message() {
 
 #[test]
 fn an_interpreter_embed_stays_inside_the_editor_column() {
-    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/backlinks()]\n")]);
-    source.set_provider_result("wiki/backlinks", "# Links\n\n- [[Two]]", "text/markdown");
+    let source = FakeSource::new(&[("p1", "One", "intro\n\n![wiki/links()]\n")]);
+    source.set_provider_result("wiki/links", "# Links\n\n- [[Two]]", "text/markdown");
     let state = FolioState::new(source, true);
     let mut ui = mount(state.clone());
     ui.handle_event(WindowEvent::Resized {

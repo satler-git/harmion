@@ -4761,12 +4761,12 @@ fn opening_embed_menus_does_not_move_the_more_button() {
     let interpreter = Proof::new();
     interpreter
         .source
-        .set("intro\n\n![wiki/backlinks()]\n".to_owned());
+        .set("intro\n\n![wiki/links()]\n".to_owned());
     interpreter.resolver.insert(
-        &interpreter_embed("wiki/backlinks", ""),
+        &interpreter_embed("wiki/links", ""),
         EmbedState::Resolved(EmbedContent {
             id: String::new(),
-            title: "wiki/backlinks".to_owned(),
+            title: "wiki/links".to_owned(),
             kind: "interpreter".to_owned(),
             language: "text/plain".to_owned(),
             body: "linked pages".to_owned(),
@@ -5184,13 +5184,13 @@ fn unlinking_a_query_deletes_its_line_and_one_undo_restores_it() {
 #[test]
 fn unlinking_an_interpreter_deletes_its_line_and_one_undo_restores_it() {
     let proof = Proof::new();
-    let source = "intro\n![wiki/backlinks()]\nafter\n";
+    let source = "intro\n![wiki/links()]\nafter\n";
     proof.source.set(source.to_owned());
     proof.resolver.insert(
-        &interpreter_embed("wiki/backlinks", ""),
+        &interpreter_embed("wiki/links", ""),
         EmbedState::Resolved(EmbedContent {
             id: String::new(),
-            title: "wiki/backlinks".to_owned(),
+            title: "wiki/links".to_owned(),
             kind: "interpreter".to_owned(),
             language: "text/plain".to_owned(),
             body: "linked pages".to_owned(),
@@ -5495,9 +5495,7 @@ fn interpreter_embed(provider: &str, args: &str) -> EmbedRef {
 #[test]
 fn an_unresolved_interpreter_has_a_quiet_placeholder_without_a_menu() {
     let proof = Proof::new();
-    proof
-        .source
-        .set("intro\n\n![wiki/backlinks()]\n".to_owned());
+    proof.source.set("intro\n\n![wiki/links()]\n".to_owned());
     let mut ui = mount(proof.clone());
     proof.host.focus();
     proof.editor.select(0, 0);
@@ -5506,7 +5504,7 @@ fn an_unresolved_interpreter_has_a_quiet_placeholder_without_a_menu() {
     let texts = text_nodes(&proof);
     assert!(texts.iter().any(|text| text == "参照不可"), "{texts:?}");
     assert!(texts.iter().any(|text| text == "wiki"), "{texts:?}");
-    assert!(texts.iter().any(|text| text == "backlinks"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "links"), "{texts:?}");
     assert!(
         !texts
             .iter()
@@ -5582,14 +5580,12 @@ fn an_interpreter_depth_four_fallback_is_plain_text_not_a_link() {
 #[test]
 fn an_interpreter_block_has_a_rounded_bottom_body() {
     let proof = Proof::new();
-    proof
-        .source
-        .set("intro\n\n![wiki/backlinks()]\n".to_owned());
+    proof.source.set("intro\n\n![wiki/links()]\n".to_owned());
     proof.resolver.insert(
-        &interpreter_embed("wiki/backlinks", ""),
+        &interpreter_embed("wiki/links", ""),
         EmbedState::Resolved(EmbedContent {
             id: String::new(),
-            title: "wiki/backlinks".to_owned(),
+            title: "wiki/links".to_owned(),
             kind: "interpreter".to_owned(),
             language: "text/plain".to_owned(),
             body: "linked pages".to_owned(),
@@ -5865,12 +5861,10 @@ fn interpreter_many_lines_render_as_a_single_block_text_node() {
 #[test]
 fn interpreter_running_block_offers_cancel_and_reports_it() {
     let proof = Proof::new();
-    proof
-        .source
-        .set("intro\n\n![wiki/backlinks()]\n".to_owned());
+    proof.source.set("intro\n\n![wiki/links()]\n".to_owned());
     let invocation_id = "ef".repeat(32);
     proof.resolver.insert(
-        &interpreter_embed("wiki/backlinks", ""),
+        &interpreter_embed("wiki/links", ""),
         EmbedState::InterpreterRunning {
             invocation_id: invocation_id.clone(),
         },

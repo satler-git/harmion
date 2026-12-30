@@ -6,6 +6,8 @@
 正となる実装: 現行は [Interpreter v2契約](../../contracts/interpreter-v2.md)。以下は v1 当時の参照。
 
 > 2026-12-30: このメモは Interpreter v1 時点の現状と検討課題を保存した履歴である。現行仕様は [interpreter-v2.md](../../contracts/interpreter-v2.md)、実装は B1〜B9b で v2 に移行済み。以下の v1 記述・リンクは当時の検討経緯として残す。
+>
+> 2026-12-30 追記: W-13 で built-in Provider は `wiki/links` / `wiki/outline` / `wiki/transclude` の3種になった（`wiki/links` は廃止）。全3種は manifest schema で入力を厳格検証し、`wiki/links` は `include` / `limit` と `partial`、時刻非依存の決定論ソートを持つ。Folio GUI は `![provider(args)]` の汎用引数パーサを持ち、不正な args は RPC を送らず静かな `invalid_input` を表示する。
 
 このメモは、Interpreterの現状を一枚に整理し、[architecture.md](architecture.md)・[requirements.md](requirements.md)・[domain.md](domain.md) と併せて仕様改善を相談するための材料である。個々の判断や契約の詳細は各正本を参照する。
 
@@ -43,8 +45,8 @@
 
 - **nativeはv1のローカル初期スライスが実装済み。** 契約の型と検証、node の登録・承認・セッション・呼び出し、net-native の App API（HTTP over UDS、Android SDK は暫定 pinned loopback HTTPS）・Provider WebSocket、Rust SDK・CLI・管理プレーンの一覧/定義表示/承認・TUI の接続承認画面が入っている（ブラウザ OAuth origin・OAuth ticket・管理 Web は削除）（[R52](../records/implementation-review.md#L451)、[R53](../records/implementation-review.md#L461)、[R54](../records/implementation-review.md#L472)、[R55](../records/implementation-review.md#L480)、[R64](../records/implementation-review.md#L576)、[R74](../records/implementation-review.md#L690)）。ストリーミング入力の実装とテストもある（[interpreter_stream.rs](../../crates/net-native/tests/interpreter_stream.rs)）。
 - **実行できる範囲は限られる。** Worker/DOはInterpreterと統合接続を提供せず、App APIはfail closed（[R52の限界](../records/implementation-review.md#L459)）。Androidの提供元常駐・実行方式は未検証と明記されている（[requirements §7.3](requirements.md#L260)）。
-- **提供元の実装は少ない。** リポジトリ内で実際に登録・接続する提供元は、wiki-serverの`wiki/backlinks`、`wiki/outline`、`wiki/transclude`の3つ（[provider.rs](../../apps/wiki-server/src/provider.rs#L19)、[provider_loop.rs](../../apps/wiki-server/src/provider_loop.rs)）。提供元を書くための公式SDKはRustの`ProviderClient`だけで、WebやAndroid向けのProvider SDKはこのリポジトリにない。
-- **呼び出し元も限られる。** 通常アプリがnodeの`interpreter-call`を呼ぶ実装はリポジトリ内に見当たらず、CLIの`interpreter-call`（`--app-token-file`で通常のアプリ資格情報を渡す）とテストが主。wiki-guiの埋め込み表示はwiki-serverのローカル`provider_call` RPCを使っており、nodeのInterpreter API経由ではない（[wiki-gui](../../apps/wiki-gui/src/source.rs)、[CLI](../../apps/cli/src/main.rs#L349)）。
+- **提供元の実装は少ない。** リポジトリ内で実際に登録・接続する提供元は、wiki-serverの`wiki/links`、`wiki/outline`、`wiki/transclude`の3つ（[provider.rs](../../apps/wiki-server/src/provider.rs#L19)、[provider_loop.rs](../../apps/wiki-server/src/provider_loop.rs)）。提供元を書くための公式SDKはRustの`ProviderClient`だけで、WebやAndroid向けのProvider SDKはこのリポジトリにない。
+- **呼び出し元も限られる。** 通常アプリがnodeの`interpreter-call`を呼ぶ実装はリポジトリ内に見当たらず、CLIの`interpreter-call`（`--app-token-file`で通常のアプリ資格情報を渡す）とテストが主。wiki-guiの埋め込み表示はwiki-serverのローカルInterpreter v2橋渡しを使い、非node構成では旧`provider_call`へフォールバックする（[wiki-gui](../../apps/wiki-gui/src/source.rs)、[CLI](../../apps/cli/src/main.rs#L349)）。
 - **利用を後押しする決定がない。** D-8でLedgerの計算はInterpreterから外れ、要件上もInterpreterは任意で、最初の実証アプリは未確定。アーキテクチャの優先順でもInterpreterは後回し。仕組みはあるが、最初の具体的な利用アプリと用途が決まっていない。
 
 ## 4. 文書と実装のずれ・未決事項

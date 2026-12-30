@@ -780,18 +780,16 @@ fn interpreter_call_pins_provider_and_sends_displays() {
             "alt": "graph"
         }
     ]);
-    let (socket, requests, handle) = mock_interpreter_server(
-        "call-pins",
-        2,
-        move |index, request| match index {
+    let (socket, requests, handle) =
+        mock_interpreter_server("call-pins", 2, move |index, request| match index {
             0 => {
                 assert_eq!(request["method"], "interpreter-describe");
-                assert_eq!(request["params"]["name"], "wiki/backlinks");
-                json!({"id": 1, "result": provider_description("wiki/backlinks", &digest_for_handler)})
+                assert_eq!(request["params"]["name"], "wiki/links");
+                json!({"id": 1, "result": provider_description("wiki/links", &digest_for_handler)})
             }
             _ => {
                 assert_eq!(request["method"], "interpreter-call");
-                assert_eq!(request["params"]["provider"], "wiki/backlinks");
+                assert_eq!(request["params"]["provider"], "wiki/links");
                 assert_eq!(request["params"]["provider_id"], "ab".repeat(32));
                 assert_eq!(request["params"]["manifest_digest"], digest_for_handler);
                 assert_eq!(request["params"]["invocation_id"], invocation_for_handler);
@@ -806,13 +804,12 @@ fn interpreter_call_pins_provider_and_sends_displays() {
                     )
                 })
             }
-        },
-    );
+        });
     let source = test_local_source(&socket);
     let result = source
         .interpreter_call(&InterpreterCallRequest {
             invocation_id: invocation_id.clone(),
-            provider: "wiki/backlinks".to_owned(),
+            provider: "wiki/links".to_owned(),
             input: json!({"id": "p1"}),
             no_cache: true,
         })
@@ -864,7 +861,7 @@ fn interpreter_call_with_empty_displays_keeps_data_for_the_fallback() {
         "call-empty-displays",
         2,
         move |index, _request| match index {
-            0 => json!({"id": 1, "result": provider_description("wiki/backlinks", &digest)}),
+            0 => json!({"id": 1, "result": provider_description("wiki/links", &digest)}),
             _ => json!({
                 "id": 1,
                 "result": {
@@ -882,7 +879,7 @@ fn interpreter_call_with_empty_displays_keeps_data_for_the_fallback() {
     let result = source
         .interpreter_call(&InterpreterCallRequest {
             invocation_id: "ef".repeat(32),
-            provider: "wiki/backlinks".to_owned(),
+            provider: "wiki/links".to_owned(),
             input: json!({"id": "p1"}),
             no_cache: false,
         })
@@ -907,7 +904,7 @@ fn interpreter_mismatch_refreshes_describe_and_uses_the_new_digest() {
         move |index, request| match index {
             0 => {
                 assert_eq!(request["method"], "interpreter-describe");
-                json!({"id": 1, "result": provider_description("wiki/backlinks", &old_digest_for_handler)})
+                json!({"id": 1, "result": provider_description("wiki/links", &old_digest_for_handler)})
             }
             1 => {
                 assert_eq!(request["method"], "interpreter-call");
@@ -916,7 +913,7 @@ fn interpreter_mismatch_refreshes_describe_and_uses_the_new_digest() {
             }
             2 => {
                 assert_eq!(request["method"], "interpreter-describe");
-                json!({"id": 1, "result": provider_description("wiki/backlinks", &new_digest_for_handler)})
+                json!({"id": 1, "result": provider_description("wiki/links", &new_digest_for_handler)})
             }
             _ => {
                 assert_eq!(request["method"], "interpreter-call");
@@ -935,7 +932,7 @@ fn interpreter_mismatch_refreshes_describe_and_uses_the_new_digest() {
     let source = test_local_source(&socket);
     let request = InterpreterCallRequest {
         invocation_id: "ef".repeat(32),
-        provider: "wiki/backlinks".to_owned(),
+        provider: "wiki/links".to_owned(),
         input: json!({"id": "p1"}),
         no_cache: false,
     };
@@ -973,7 +970,7 @@ fn interpreter_cancelled_is_natural_and_cancel_uses_another_connection() {
     let invocation_for_handler = invocation_id.clone();
     let (socket, requests, handle) =
         mock_interpreter_server("cancelled", 3, move |index, request| match index {
-            0 => json!({"id": 1, "result": provider_description("wiki/backlinks", &digest)}),
+            0 => json!({"id": 1, "result": provider_description("wiki/links", &digest)}),
             1 => {
                 assert_eq!(request["method"], "interpreter-call");
                 rpc_error(409, "interpreter_cancelled", false)
@@ -988,7 +985,7 @@ fn interpreter_cancelled_is_natural_and_cancel_uses_another_connection() {
     let error = source
         .interpreter_call(&InterpreterCallRequest {
             invocation_id: invocation_id.clone(),
-            provider: "wiki/backlinks".to_owned(),
+            provider: "wiki/links".to_owned(),
             input: json!({"id": "p1"}),
             no_cache: false,
         })
@@ -1023,6 +1020,10 @@ fn interpreter_call_falls_back_to_local_provider_call_when_unsupported() {
                 assert_eq!(request["params"]["name"], "wiki/transclude");
                 assert_eq!(request["params"]["id"], "p1");
                 assert_eq!(request["params"]["depth"], 3);
+                assert!(
+                    request["params"].get("args").is_none(),
+                    "the legacy field is not invented"
+                );
                 json!({
                     "id": 1,
                     "result": {
@@ -1060,6 +1061,67 @@ fn interpreter_call_falls_back_to_local_provider_call_when_unsupported() {
 }
 
 #[test]
+fn interpreter_call_legacy_fallback_forwards_the_whole_parsed_input() {
+    let (socket, requests, handle) = mock_interpreter_server(
+        "fallback-full-input",
+        2,
+        move |index, request| match index {
+            0 => {
+                assert_eq!(request["method"], "interpreter-describe");
+                json!({
+                    "id": 1,
+                    "error": {
+                        "code": 501,
+                        "message": "Interpreter RPC requires a node-backed wiki-server"
+                    }
+                })
+            }
+            _ => {
+                assert_eq!(request["method"], "provider_call");
+                assert_eq!(request["params"]["name"], "wiki/links");
+                assert_eq!(request["params"]["id"], "p1");
+                assert_eq!(
+                    request["params"]["include"],
+                    json!(["backlinks", "two_hop"])
+                );
+                assert_eq!(request["params"]["limit"], 5);
+                json!({
+                    "id": 1,
+                    "result": {
+                        "status": "ok",
+                        "display": "links",
+                        "media_type": "text/markdown",
+                        "displays": [
+                            {"media_type": "text/markdown", "text": "links"}
+                        ],
+                        "data": {"id": "p1"},
+                        "partial": true
+                    }
+                })
+            }
+        },
+    );
+    let source = test_local_source(&socket);
+    let result = source
+        .interpreter_call(&InterpreterCallRequest {
+            invocation_id: "ef".repeat(32),
+            provider: "wiki/links".to_owned(),
+            input: json!({
+                "id": "p1",
+                "include": ["backlinks", "two_hop"],
+                "limit": 5
+            }),
+            no_cache: false,
+        })
+        .expect("legacy fallback succeeds");
+    assert_eq!(result.displays.len(), 1);
+    assert!(result.partial);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    handle.join().expect("mock server");
+    let _ = std::fs::remove_file(socket);
+}
+
+#[test]
 fn interpreter_list_and_watch_round_trip() {
     let epoch = "aa".repeat(32);
     let epoch_for_handler = epoch.clone();
@@ -1072,7 +1134,7 @@ fn interpreter_list_and_watch_round_trip() {
                     "result": {
                         "watch_epoch": epoch_for_handler,
                         "sequence": "4",
-                        "providers": [provider_description("wiki/backlinks", &"cd".repeat(32))]
+                        "providers": [provider_description("wiki/links", &"cd".repeat(32))]
                     }
                 })
             }
@@ -1097,7 +1159,7 @@ fn interpreter_list_and_watch_round_trip() {
     assert_eq!(list.watch_epoch, epoch);
     assert_eq!(list.sequence, "4");
     assert_eq!(list.providers.len(), 1);
-    assert_eq!(list.providers[0].name, "wiki/backlinks");
+    assert_eq!(list.providers[0].name, "wiki/links");
     assert_eq!(list.providers[0].manifest_digest, "cd".repeat(32));
     assert!(list.providers[0].connected);
     assert_eq!(
@@ -1337,19 +1399,104 @@ fn a_successful_attachment_read_clears_the_missing_state() {
     assert!(source.attachment_failure("att-1", &hash).is_none());
 }
 
+fn parsed_args(args: &str) -> Value {
+    Value::Object(parse_interpreter_args(args).expect("args parse"))
+}
+
 #[test]
-fn interpreter_depth_accepts_spaces_around_the_colon_and_ignores_other_args() {
-    assert_eq!(interpreter_depth("depth: 2"), Some(2));
-    assert_eq!(interpreter_depth("a: 1, depth: 2"), Some(2));
+fn interpreter_args_parse_empty_whitespace_and_json_objects() {
+    assert_eq!(parsed_args(""), json!({}));
+    assert_eq!(parsed_args(" \t\n "), json!({}));
+    assert_eq!(parsed_args("{}"), json!({}));
+    assert_eq!(parsed_args("{\"limit\": 10}"), json!({"limit": 10}));
     assert_eq!(
-        interpreter_depth("depth:9"),
-        Some(3),
-        "depth is clamped to 3"
+        parsed_args("{\"include\": [\"backlinks\", \"two_hop\"], \"limit\": 5}"),
+        json!({"include": ["backlinks", "two_hop"], "limit": 5})
     );
-    assert_eq!(interpreter_depth("depth: 2, b: 3"), Some(2));
-    assert_eq!(interpreter_depth(""), None);
-    assert_eq!(interpreter_depth("a: depth"), None);
-    assert_eq!(interpreter_depth("depth: x"), None);
+}
+
+#[test]
+fn interpreter_args_parse_pairs_with_json_literals_and_bare_identifiers() {
+    assert_eq!(parsed_args("limit: 10"), json!({"limit": 10}));
+    assert_eq!(
+        parsed_args("include: [\"backlinks\", \"two_hop\"], limit: 5"),
+        json!({"include": ["backlinks", "two_hop"], "limit": 5})
+    );
+    assert_eq!(
+        parsed_args("include: [backlinks]"),
+        json!({"include": ["backlinks"]})
+    );
+    assert_eq!(
+        parsed_args("include: [backlinks, two_hop], limit: 5"),
+        json!({"include": ["backlinks", "two_hop"], "limit": 5})
+    );
+    assert_eq!(parsed_args("mode: strict"), json!({"mode": "strict"}));
+    assert_eq!(
+        parsed_args("depth: 2, flag: true, ratio: 1.5, nothing: null, label: \"a, b\""),
+        json!({
+            "depth": 2,
+            "flag": true,
+            "ratio": 1.5,
+            "nothing": null,
+            "label": "a, b"
+        })
+    );
+    assert_eq!(
+        parsed_args("meta: {\"k\": [1, 2]}"),
+        json!({"meta": {"k": [1, 2]}})
+    );
+}
+
+#[test]
+fn interpreter_args_reject_malformed_syntax() {
+    for malformed in [
+        "foo",
+        "limit:",
+        "include: [backlinks",
+        "include: [backlinks,]",
+        "a: 1, a: 2",
+        "bad key: 1",
+        "a.b: 1",
+        "limit: 10,",
+        "label: \"unterminated",
+        "items: [a, [b]",
+        "[1, 2]",
+        "{not json}",
+        "{ \"a\": 1 } trailing",
+        "value: 10abc",
+        "value: foo bar",
+    ] {
+        assert!(
+            parse_interpreter_args(malformed).is_err(),
+            "{malformed:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn interpreter_input_fills_owner_id_only_when_absent() {
+    assert_eq!(
+        interpreter_input("owner", "").unwrap(),
+        json!({"id": "owner"})
+    );
+    assert_eq!(
+        interpreter_input("owner", "limit: 10").unwrap(),
+        json!({"id": "owner", "limit": 10})
+    );
+    assert_eq!(
+        interpreter_input("owner", "id: explicit, limit: 2").unwrap(),
+        json!({"id": "explicit", "limit": 2})
+    );
+    assert_eq!(
+        interpreter_input("owner", "{\"id\": \"explicit\", \"limit\": 2}").unwrap(),
+        json!({"id": "explicit", "limit": 2})
+    );
+    assert_eq!(
+        interpreter_input("owner", "depth: 9").unwrap(),
+        json!({"id": "owner", "depth": 9}),
+        "args are not clamped or rewritten by the parser"
+    );
+    assert!(interpreter_input("owner", "limit:").is_err());
 }
 
 #[test]

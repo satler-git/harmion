@@ -125,7 +125,7 @@ The GUI writes a 0600 cache under the normal `~/.cache/harmion-wiki/`. If the
 server is stopped, it opens that cache and labels the window
 `オフラインキャッシュ` instead of silently showing demo data.
 
-`connect` registers all three Wiki Interpreter providers (`wiki/backlinks`,
+`connect` registers all three Wiki Interpreter providers (`wiki/links`,
 `wiki/outline`, `wiki/transclude`) as `ProviderManifest` entries in one
 version 3 connection offer, with a default `wiki/*` `provide_patterns` grant and
 `*` `call_patterns`; use `--no-call` / `--no-provide` to omit those grants,
@@ -146,7 +146,27 @@ rotated refresh token is not presented twice.
 
 The built-in manifests declare `reads: ["wiki"]`, `contract_version: 2` and
 `max_concurrency: 8`; there is no `default_timeout_ms` (timeouts are per call).
-Their input is an explicit `id` (and `depth: 1..3` for `wiki/transclude`), not a
-pushed Content snapshot. The local bridge exposes the node's `displays[]`
-result; `wiki-gui` consumes that result through `interpreter-list` /
-`interpreter-watch` / `interpreter-call` instead of calling node internals.
+All three validate their explicit `input` strictly against their manifest
+schema; unknown keys, wrong types and out-of-range values are rejected instead
+of being ignored or clamped.
+
+- `wiki/links` takes `id`, optional `include` (any of `outgoing`, `backlinks`,
+  `two_hop`; default all) and optional `limit` (1..=200, default 50). It returns
+  the requested sections as `data` plus a Markdown display. A section capped by
+  `limit` sets `truncated` and the whole call returns `partial: true`. Ordering
+  is deterministic and independent of timestamps: `outgoing` by target key,
+  `backlinks` by title then Content ID, and `two_hop` by descending weight then
+  via key, target title and target key.
+- `wiki/outline` takes `id` and returns headings with line numbers.
+- `wiki/transclude` takes `id` and optional `depth` (1..=3, default 1).
+
+The local bridge exposes the node's `displays[]` result; `wiki-gui` consumes
+that result through `interpreter-list` / `interpreter-watch` /
+`interpreter-call` instead of calling node internals. The Folio GUI parses
+`![provider(args)]` with a generic argument parser: empty args, a JSON object,
+or comma-separated `key: value` pairs whose values are JSON literals or bare
+identifiers (including array elements such as `include: [backlinks, two_hop]`).
+Malformed args show a quiet `invalid_input` error without sending an RPC, and
+`id` is filled from the embedding page only when the args do not set it. On the
+legacy local path the parsed `input` object is forwarded to `provider_call`
+without dropping fields.

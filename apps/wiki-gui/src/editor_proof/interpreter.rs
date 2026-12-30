@@ -90,7 +90,7 @@ pub(super) fn interpreter_block_view(
 }
 
 /// Splits a registered provider name into its provider part and kind for the
-/// cap (for example `wiki/backlinks` shows `wiki` and `backlinks`, matching
+/// cap (for example `wiki/links` shows `wiki` and `links`, matching
 /// the mockup's two labels). A name without `/` shows only itself.
 fn interpreter_labels(provider: &str) -> (String, String) {
     match provider.rsplit_once('/') {
@@ -112,6 +112,7 @@ fn interpreter_error_heading(code: Option<i64>, contract_code: &str) -> &'static
         "interpreter_timeout" => "時間切れ",
         "interpreter_input_too_large" => "入力が大きすぎます",
         "interpreter_unavailable" => "未接続",
+        "invalid_input" => "引数が不正です",
         "forbidden" => "権限がありません",
         "not_found" => "見つかりません",
         _ => match code {

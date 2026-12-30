@@ -916,19 +916,148 @@ pub(crate) fn rpc(method: &str, params: Value) -> Result<Value, String> {
     rpc_detailed(method, params).map_err(|failure| failure.message)
 }
 
-/// The minimal argument interpretation the local providers support:
-/// `depth: N` for `wiki/transclude`. Full query/argument parsing is not
-/// implemented yet.
-pub(crate) fn interpreter_depth(args: &str) -> Option<u64> {
-    args.split(',')
-        .find_map(|part| {
-            let (key, value) = part.split_once(':')?;
-            if key.trim() != "depth" {
-                return None;
+/// Parse one Interpreter embed's `args` into a JSON object.
+///
+/// Supported forms:
+/// - empty or whitespace-only → `{}`
+/// - `{...}` → a JSON object (any other JSON value is an error)
+/// - `key: value` pairs separated by commas (commas inside `[]`, `{}` or
+///   `"..."` do not split), where keys are `[A-Za-z0-9_-]+` and values are
+///   JSON literals or bare identifiers (also inside arrays).
+///
+/// Any syntax problem is an error instead of a silently dropped argument.
+pub(crate) fn parse_interpreter_args(args: &str) -> Result<serde_json::Map<String, Value>, String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|error| format!("引数を JSON として解釈できません: {error}"))?;
+        return match value {
+            Value::Object(map) => Ok(map),
+            _ => Err("引数は JSON オブジェクトである必要があります".to_owned()),
+        };
+    }
+    let mut map = serde_json::Map::new();
+    for part in split_interpreter_top_level(trimmed)? {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err("空の引数があります".to_owned());
+        }
+        let Some((key, raw_value)) = part.split_once(':') else {
+            return Err(format!("引数 {part:?} は key: value 形式ではありません"));
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            return Err(format!("引数名 {key:?} が不正です"));
+        }
+        if map.contains_key(key) {
+            return Err(format!("引数名 {key:?} が重複しています"));
+        }
+        let value = parse_interpreter_arg_value(raw_value.trim())?;
+        map.insert(key.to_owned(), value);
+    }
+    Ok(map)
+}
+
+fn split_interpreter_top_level(input: &str) -> Result<Vec<&str>, String> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
             }
-            value.trim().parse::<u64>().ok()
-        })
-        .map(|depth| depth.min(3))
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' | '{' => depth += 1,
+            ']' | '}' => {
+                if depth == 0 {
+                    return Err(format!("閉じ括弧が対応していません: {input:?}"));
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                parts.push(&input[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_string {
+        return Err("文字列が閉じられていません".to_owned());
+    }
+    if depth != 0 {
+        return Err("括弧が閉じられていません".to_owned());
+    }
+    parts.push(&input[start..]);
+    Ok(parts)
+}
+
+fn parse_interpreter_arg_value(raw: &str) -> Result<Value, String> {
+    if raw.is_empty() {
+        return Err("引数の値がありません".to_owned());
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        return Ok(value);
+    }
+    if raw.starts_with('[') && raw.ends_with(']') {
+        let inner = &raw[1..raw.len() - 1];
+        if inner.trim().is_empty() {
+            return Ok(Value::Array(Vec::new()));
+        }
+        let mut items = Vec::new();
+        for part in split_interpreter_top_level(inner)? {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err("配列に空の要素があります".to_owned());
+            }
+            items.push(parse_interpreter_arg_value(part)?);
+        }
+        return Ok(Value::Array(items));
+    }
+    let malformed = raw.starts_with('"')
+        || raw.starts_with('{')
+        || raw.starts_with('[')
+        || raw.ends_with(']')
+        || raw.ends_with('}');
+    if !malformed && is_interpreter_bare_identifier(raw) {
+        return Ok(Value::String(raw.to_owned()));
+    }
+    Err(format!("引数の値 {raw:?} が不正です"))
+}
+
+fn is_interpreter_bare_identifier(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+/// Build the explicit invocation input for an Interpreter embed from its
+/// parsed `args`. The owning page's `id` is filled only when the args do not
+/// name one explicitly.
+pub(crate) fn interpreter_input(owner_id: &str, args: &str) -> Result<Value, String> {
+    let mut map = parse_interpreter_args(args)?;
+    map.entry("id".to_owned())
+        .or_insert_with(|| Value::String(owner_id.to_owned()));
+    Ok(Value::Object(map))
 }
 
 pub(crate) fn cache_path() -> std::path::PathBuf {
@@ -1523,22 +1652,18 @@ impl RpcInterpreterTransport {
         &self,
         request: &InterpreterCallRequest,
     ) -> Result<InterpreterCallResult, InterpreterCallError> {
-        let mut params = json!({
-            "name": request.provider,
-            "id": request
-                .input
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            "args": "",
-        });
-        if let Some(depth) = request.input.get("depth").and_then(Value::as_u64) {
-            params["depth"] = json!(depth);
-        }
+        // The local `provider_call` receiver names the provider in `name` and
+        // takes the manifest input fields at the top level. Forward the whole
+        // parsed input object so every field reaches strict validation.
+        let mut params = match &request.input {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        params.insert("name".to_owned(), Value::String(request.provider.clone()));
         let value = match rpc_detailed_at_timeout(
             &self.socket,
             "provider_call",
-            params,
+            Value::Object(params),
             INTERPRETER_CONTROL_TIMEOUT,
         ) {
             Ok(value) => value,

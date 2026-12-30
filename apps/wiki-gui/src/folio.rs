@@ -7117,10 +7117,18 @@ impl FolioState {
             return;
         };
         let titles = self.current_display_titles();
+        let input = match crate::source::interpreter_input(&id, "depth: 3") {
+            Ok(input) => input,
+            Err(error) => {
+                eprintln!("wiki-gui: transclude copy args failed: {error}");
+                self.palette_notice.set(Some("展開できません".to_owned()));
+                return;
+            }
+        };
         let request = InterpreterCallRequest {
             invocation_id: crate::write::new_request_id(),
             provider: "wiki/transclude".to_owned(),
-            input: interpreter_input(&id, "depth: 3"),
+            input,
             no_cache: false,
         };
         if self.interpreter_runner.submit_copy(request.clone()) {
@@ -12867,6 +12875,25 @@ fn prefetch_one(
             let fingerprint = state.embed_revs.with(|in_app| {
                 interpreter_fingerprint(nonce, buffer.rev.get(), &summaries, in_app)
             });
+            let input = match crate::source::interpreter_input(owner_id, args) {
+                Ok(input) => input,
+                Err(message) => {
+                    // Malformed args are a local syntax error: never send a
+                    // half-parsed call, and keep the connection healthy.
+                    cache.insert(
+                        key,
+                        EmbedEntry {
+                            state: EmbedState::InterpreterError {
+                                code: None,
+                                contract_code: "invalid_input".to_owned(),
+                                message,
+                            },
+                            rev: Some(fingerprint),
+                        },
+                    );
+                    continue;
+                }
+            };
             let reuse = buffer
                 .embeds
                 .with_untracked(|old| old.get(&key).cloned())
@@ -12906,7 +12933,7 @@ fn prefetch_one(
                             let request = InterpreterCallRequest {
                                 invocation_id: invocation_id.clone(),
                                 provider: provider.clone(),
-                                input: interpreter_input(owner_id, args),
+                                input: input.clone(),
                                 no_cache,
                             };
                             state.interpreter_inflight.borrow_mut().insert(
@@ -12929,7 +12956,7 @@ fn prefetch_one(
                     } else {
                         let rerun_key = interpreter_rerun_key(owner_id, &embed);
                         let no_cache = state.interpreter_no_cache.borrow_mut().remove(&rerun_key);
-                        resolve_interpreter(state, owner_id, provider, args, no_cache)
+                        resolve_interpreter(state, provider, input, no_cache)
                     }
                 }
             };
@@ -13290,14 +13317,6 @@ fn interpreter_fingerprint(
     hash_of(&material)
 }
 
-fn interpreter_input(owner_id: &str, args: &str) -> Value {
-    let mut input = serde_json::json!({ "id": owner_id });
-    if let Some(depth) = crate::source::interpreter_depth(args) {
-        input["depth"] = serde_json::json!(depth);
-    }
-    input
-}
-
 /// Turns a finished Interpreter v2 call into the embed state. `displays` is
 /// rendered in order; an empty array falls back to the pretty `data` JSON.
 const MAX_INTERPRETER_DATA_TEXT_BYTES: usize = 256 * 1024;
@@ -13414,15 +13433,14 @@ fn interpreter_embed_state(
 /// the cache.
 fn resolve_interpreter(
     state: &FolioState,
-    owner_id: &str,
     provider: &str,
-    args: &str,
+    input: Value,
     no_cache: bool,
 ) -> EmbedState {
     let request = InterpreterCallRequest {
         invocation_id: crate::write::new_request_id(),
         provider: provider.to_owned(),
-        input: interpreter_input(owner_id, args),
+        input,
         no_cache,
     };
     let result = state.source.interpreter_call(&request);

@@ -194,7 +194,7 @@ fn completion_offers_titles_providers_presets_and_kinds() {
     assert!(complete("関連 ![[買").contains(&SNIPPET_TITLE.to_owned()));
     assert!(complete("[[2026").contains(&GOALS_TITLE.to_owned()));
 
-    assert!(complete("![wiki/").contains(&"wiki/backlinks".to_owned()));
+    assert!(complete("![wiki/").contains(&"wiki/links".to_owned()));
     assert!(complete("![wiki/tr").contains(&"wiki/transclude".to_owned()));
     let arguments = completion::complete(
         "![wiki/transclude(",

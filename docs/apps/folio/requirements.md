@@ -15,7 +15,7 @@
 - 本文にはリンク `[[...]]`、取り込み `![[...]]`、解釈 `![provider/name(args)]` を書ける。解決結果は本文へ書き戻さない（§5）。
 - **取り込んだドキュメントは、取り込み元のページから編集を開始できる**。編集は GUI・Android・Neovim で行い、埋め込み先の Content に保存する。コピーを作らない（§5.3）。
 - **`!` 付きフェンスで明示したブロックだけを自動で snippet Content に抽出し、埋め込みとして扱う**。フェンスの preset から言語と kind を決め、通常のコードブロックはインラインのまま。文書は二重に持たず、ホストページから編集できる（§5.4）。
-- 解釈は Harmion の Interpreter を呼ぶ。Folio は他の provider を呼ぶだけでなく、**自身も `wiki/backlinks` などの Interpreter を提供する**（§5.5、§5.10）。
+- 解釈は Harmion の Interpreter を呼ぶ。Folio は他の provider を呼ぶだけでなく、**自身も `wiki/links` などの Interpreter を提供する**（§5.5、§5.10）。
 - v1 は GUI シェル、Android アプリ（Compose）、Desktop と Android の本文編集、任意の external Neovim（Neovide / terminal）、編集可能な埋め込み、スニペット、解釈の呼び出しと提供、検索、デイリーノート、競合の検知、エクスポート。
 - v1 でやらない: 共同編集、公開サイト、WYSIWYG、過去版の閲覧UI、MCP の直接実装。
 - 最大の未決: Desktop の編集面（W-11）、スナップショット（§5.7）、3-way マージ（W-6）。
@@ -37,7 +37,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 | G9 | 埋め込みの結果は本文に混入しない。ソースが常に正本で、再計算・削除ができる |
 | G10 | 取り込んだページ・スニペットを、取り込み元のページから編集できる。コピーが増えない |
 | G11 | `!` 付きフェンスで明示した文書だけが自動でスニペットになり、preset から言語と kind が付く。ホストページから開いて編集でき、本文が二重管理されない |
-| G12 | Folio 自身が少なくとも1つの Interpreter（`wiki/backlinks`）を提供し、他アプリから呼べる。自分の UI と同じ結果を返す |
+| G12 | Folio 自身が少なくとも1つの Interpreter（`wiki/links`）を提供し、他アプリから呼べる。自分の UI と同じ結果を返す |
 | G13 | 解釈が v2 manifest に従って呼び出され、入力・応答の上限が明示され、無言の切り捨てや古い定義での実行をしない |
 | G14 | external Neovim（Neovide / terminal）を任意の副経路として使え、1回に1つの Content を編集・保存できる。SKK を壊さない |
 
@@ -64,7 +64,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 - `!` 付きフェンスの自動スニペット化（preset から言語・kind を決定）と、ホストページから開いて編集
 - コードスニペットの syntax highlight（`language` に応じる。未知の言語はプレーンテキスト）
 - Interpreter の解釈の埋め込みと呼び出し結果の表示
-- Folio 自身の Interpreter 提供（`wiki/backlinks` / `wiki/outline` / `wiki/transclude` を Must）
+- Folio 自身の Interpreter 提供（`wiki/links` / `wiki/outline` / `wiki/transclude` を Must）
 - 解釈の呼び出し（manifest 駆動、`displays[]` 表示、`no_cache` 再実行、ピン留めと 409 再取得）
 - 全文検索（日本語の部分一致を含む）
 - 競合の検知と、ノードアプリの解決画面への誘導（D-42）
@@ -293,7 +293,8 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 ### 5.5 解釈（Interpreter call）
 
 - 構文: `![<provider-name>(<args>)]`。provider 名は登録名で、`/` を含んでよい（例: `ledger/balance`）。
-- args は provider の `input_schema` に従う `key: value` の列（JSON object 入力も可）。値は文字列・数値・真偽・日付・配列。任意コードは評価しない。組み込み Wiki provider では埋め込み先の Content ID を `id` として補い、`wiki/transclude` の `depth: N`（1〜3）だけを解釈する。
+- args は provider の `input_schema` に従い、空（空オブジェクト）、`{...}` の JSON オブジェクト、または `key: value` のカンマ区切り列として解釈する。`key: value` のキーは `[a-zA-Z0-9_-]+` で重複不可、値は JSON リテラル（数値・真偽・`null`・文字列・配列・オブジェクト）または裸識別子（配列要素も同様。例: `include: [backlinks, two_hop]`、`mode: strict`）で、`[]`・`{}`・文字列内のカンマは区切りにしない。任意コードは評価しない。構文不正（キーのみ、値の欠落、閉じ括弧欠落、重複キー等）は黙って無視せずパースエラーとする。
+- 組み込み Wiki provider ではパース結果に `id` が無い場合だけ埋め込み先の Content ID を `id` として補い、明示的な `id` は上書きしない。パースエラー時は RPC を送らず、接続状態を失敗にせず Interpreter ブロック上に静かな `invalid_input` 表示を出す。
 - `query(...)` で Harmion の Query を暗黙に組み立てる方式は v2 では行わない。必要な条件は provider の `input` として明示する。kind・属性・最終編集時刻などを `input` に変換する UI 補助は将来の Should とする。
 - Folio は `interpreter-list` / `interpreter-describe` で取得した `provider_id` と `manifest_digest` をピン留めし、`provider` 名、`input`、`timeout_ms`、`no_cache`、呼び出し元採番の `invocation_id` を `interpreter-call` に渡す。Content や編集トークンを押し込まず、provider に Read 権限も渡さない。provider は登録元アプリ自身の資格情報と manifest の `reads` の範囲でデータを読む。
 - 入力は 256 KiB・深さ128・要素合計32,768以下、App 本文は 320 KiB 以下。入力ストリーミングと `interpreter-call-stream` は廃止した。応答は必須の `data` と任意の `displays[]`（最大16件）で、応答全体は 32 MiB 以下。
@@ -301,7 +302,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 - `displays` が空なら `data` の整形 JSON をフォールバック表示する。許可外 media type はノードが 502 で拒否する。クライアントは壊れた画像や解釈できない display を呼び出し全体の失敗にせず、静かなフォールバック行にする。
 - 呼び出し元は `provider_id` と `manifest_digest` を必ずピン留めする。登録が変わって 409 `interpreter_mismatch` が返った場合は `describe` を再取得し、再実行はユーザー操作で新しい digest を使って行う。
 - Query のページング（32件/ページ、カーソル5分）は、購読キャッシュがある通常運用では主経路ではない。全件再取得が必要な場合の制約として §15 に記載する。
-- provider の default query は存在しない。解釈の入力に snippet を明示的に含める場合は provider の `input_schema` に従う（Should）。組み込み Wiki provider の入力は対象ページ ID と transclude の深さである。
+- provider の default query は存在しない。解釈の入力に snippet を明示的に含める場合は provider の `input_schema` に従う（Should）。組み込み Wiki provider の入力は対象ページ `id` と、`wiki/links` の `include`（`outgoing` / `backlinks` / `two_hop`、省略時は全部）・`limit`（1〜200、省略時50）、`wiki/transclude` の `depth`（1〜3、省略時1）で、全3種とも manifest schema で未知キー・型不一致・範囲外を拒否する。
 - provider のエラーは code と message をインライン表示する。ページ全体を失敗させない。
 
 | 状態 | 表示 |
@@ -314,6 +315,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 | cancelled | キャンセル済みの静かな表示。再実行できる |
 | timeout / capacity | タイムアウトまたは同時実行上限。再試行 |
 | provider error | code / message。詳細はログへ |
+| invalid_input | 引数が不正。RPC を送らず静かな「引数が不正です」表示、再実行のみ |
 
 - 同時実行はノード全体32件、アプリ8件、Provider ごと `min(max_concurrency, 32)`（既定8件）。Folio 側でも画面外の埋め込みを遅延実行する。
 - タイムアウトは既定10秒、呼び出しごとに指定できる（100〜120,000ms）。実行中の表示は `interpreter-cancel` でキャンセルでき、キャンセル後の応答は破棄される。
@@ -348,7 +350,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 
 - provider の登録・承認はノードローカル。クラスタ全体で使えることを保証しない。端末ごとに「使える / 使えない」を表示する。
 - 自動起動はしない。未接続なら unavailable と起動の案内を出す。D-Bus 的な service activation は Harmion の将来機能として要望する（§15）。
-- Folio は `call_patterns` と（組み込み provider を提供するため）`provide_patterns` を要求する。version 3 接続 offer の `providers` に `wiki/backlinks` / `wiki/outline` / `wiki/transclude` の manifest を含め、統合接続の承認で provider 登録も確定する。`provide_patterns` / `call_patterns` は Read/Write を含意しない。
+- Folio は `call_patterns` と（組み込み provider を提供するため）`provide_patterns` を要求する。version 3 接続 offer の `providers` に `wiki/links` / `wiki/outline` / `wiki/transclude` の manifest を含め、統合接続の承認で provider 登録も確定する。`provide_patterns` / `call_patterns` は Read/Write を含意しない。
 - grant は `write:kind:wiki`、snippet で使う kind の write、`call_patterns`、`provide_patterns` を含む。Read は通常の Wiki 購読に `read:kind:wiki`、Android の任意 Kind 参照に `read:all` を使う。snippet の追加 kind は設定で許可したものだけを使う。ワイルドカード（例: `wiki/*`）は将来追加・更新される provider や名前への委譲として承認画面に明示される。
 - provider の一覧・説明・入出力 schema・`reads`・`max_concurrency`・接続状態は `interpreter-list` / `interpreter-describe` から取得し、変更は `interpreter-watch` で知る。`interpreter-describe` の `manifest_digest` を呼び出しにピン留めする。
 - 引数フォームを schema から生成するのは Should。現行は手書きの引数と LSP の manifest 駆動補完・Signature Help を使う。
@@ -363,18 +365,18 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 
 | 名前 | 入力 | 出力 | 優先 |
 |---|---|---|---|
-| `wiki/backlinks` | `{"id": "<wiki Content ID>"}` | 被リンク元の一覧（`data`）と Markdown 表示（`displays[]`） | Must |
+| `wiki/links` | `{"id": "<wiki Content ID>", "include"?: ["outgoing"\|"backlinks"\|"two_hop"], "limit"?: 1..200}` | outgoing/backlinks/two_hop の一覧（`data`）と Markdown 表示（`displays[]`）。上限超過は `partial` | Must |
 | `wiki/outline` | `{"id": "<wiki Content ID>"}` | 見出し・目次（`data`）と Markdown 表示（`displays[]`） | Must |
 | `wiki/transclude` | `{"id": "<wiki Content ID>", "depth": 1..3}` | 展開済み本文（`data.body`）と Markdown 表示（`displays[]`） | Must |
 | `wiki/graph` | `{"id": "..."}` など | ノード・エッジ | Could |
 
-- 現行の provider は `wiki/backlinks`、`wiki/outline`、`wiki/transclude`。各 manifest は `contract_version: 2`、`reads: ["wiki"]`、`max_concurrency: 8` で、`default_query` と `default_timeout_ms` を持たない。backlinks は Folio のバックリンク panel と同じ実装を使い、内部呼び出しと provider 経由の結果が一致することをテストする。provider 名の追加は grant 変更として所有者の承認が要る。
+- 現行の provider は `wiki/links`、`wiki/outline`、`wiki/transclude`（`wiki/backlinks` は廃止）。各 manifest は `contract_version: 2`、`reads: ["wiki"]`、`max_concurrency: 8` で、`default_query` と `default_timeout_ms` を持たない。全3種は manifest schema で入力を厳格検証し、未知キー・型不一致・範囲外を拒否する。`wiki/links` は `include` で `outgoing` / `backlinks` / `two_hop` の取得範囲を選び、`limit`（1〜200、省略時50）を各セクションへ適用する。セクションが上限で切られたら `truncated: true` とし、全体の `partial` を `true` にする。並び順は時刻に依存せず決定論的で、`outgoing` は対象キー順、`backlinks` はタイトル→Content ID 順、`two_hop` は重み降順→via キー→対象タイトル→対象キー順とする。リンク計算は Folio のリンク表示と同じ core の索引を使い、内部呼び出しと provider 経由の結果が一致することをテストする。provider 名の追加は grant 変更として所有者の承認が要る。
 - `wiki/lint` は provider に含めない。リンク切れ・孤立ページは UI のローカル索引で計算する。
 - `wiki/transclude` は対象ページと参照先（取り込み・スニペット）を `wiki-server` の索引から解決し、展開済みテキストを返す。参照の再帰は `depth` 1〜3（省略時1）とする。
 - provider の登録名は承認済みで一意。同名の別 provider は所有者の `replace` と `expected_manifest_digest` を伴う承認が要る。所有者の revoke は名前の tombstone を立て、再登録を `pending` にする。
 - ライフサイクルは `wiki-server` に従う。server が落ちると provider も unavailable。自動起動はしない。
 - `provide_patterns` は Read/Write を含意しない。provider は自アプリの Read の範囲で索引を読み、呼び出し元の権限を代行しない。
-- 他のアプリが Folio の解釈を使う例: ledger アプリが `wiki/backlinks` で関連ページを出す、など。
+- 他のアプリが Folio の解釈を使う例: ledger アプリが `wiki/links` で関連ページを出す、など。
 - Folio 自身の UI は内部実装を既定にし、provider 経由のセルフテストを用意する（Should）。結果が一致しなければ provider の不具合として扱う。
 
 ### 5.11 初期構想との対応
@@ -388,7 +390,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 | コード／ledger などの文書の埋め込み、文芸的プログラミング | 埋め込みブロック（§5.4）と取り込み（§5.2） |
 | `!` 付きフェンスによる自動スニペット化 | §5.4 |
 | preset からの言語・kind の決定 | §5.4（`hledger` → language `ledger`、`hledger\|ledger,free` → kinds `ledger,free`） |
-| Folio 自身の解釈提供 | §5.10（`wiki/backlinks` など） |
+| Folio 自身の解釈提供 | §5.10（`wiki/links` など） |
 | D-Bus 的な service activation | 現行は手動起動。Harmion への要望（§15） |
 | MCP で外部連携 | 別プロセスのブリッジ。現行対象外（§5.9） |
 | hledger・OCR・takusu | provider 側の責務。Folio は解釈を呼ぶだけ |
@@ -439,7 +441,7 @@ Harmion の最初の実用アプリとして、日常的に使える個人 Folio
 | FR-37 | `!` フェンスの preset から言語・kind を決定 | Must | `ledger` → kind `ledger`、`hledger\|ledger,free` → language `ledger` / kinds `ledger,free` |
 | FR-38 | 正規形 `preset\|kinds\|\|id` の生成と、再オープン時の編集 | Must | 次回開いても同じ形で編集できる |
 | FR-39 | snippet の kind 付与時の Write 権限検査 | Must | 権限不足ならインライン保持し、欠けた kind を表示する |
-| FR-40 | Folio 自身の Interpreter 提供（`wiki/backlinks` / `wiki/outline` / `wiki/transclude`） | Must | 他アプリから呼べる。UI と結果が一致する |
+| FR-40 | Folio 自身の Interpreter 提供（`wiki/links` / `wiki/outline` / `wiki/transclude`） | Must | 他アプリから呼べる。UI と結果が一致する |
 | FR-41 | v2 Interpreter 呼び出し（`provider_id`/`manifest_digest` ピン留め、`displays[]`、`no_cache`、キャンセル、409 `interpreter_mismatch` 再取得） | Must | 定義変更や入力・応答上限で無言に切り捨てず、静かな状態表示と再実行ができる |
 | FR-42 | external Neovim（Neovide / terminal）を任意の副経路として使う | Should | 1回に1つの Content を編集・保存でき、SKK を壊さない（D-51） |
 | FR-43 | provider 登録名の一意性と置換承認 | Must | 同名の別 provider を所有者が明示的に置換できる |
@@ -611,7 +613,7 @@ flowchart LR
 - `wiki-lsp`（Rust）: stdio の LSP サーバー。`wiki-core` を再利用し、`wiki-server` の IPC から索引・リンク解決・バックリンクと Interpreter の provider カタログを引く。manifest 駆動の補完・Hover・Signature Help・診断を行い、501 では provider 機能だけを縮退する。保存はせず、トークンを持たない。
 - external Neovim（任意の副経路）: GUI が `nvim --listen` / `--servername` で起動するか、既存の Neovide / Neovim に接続する。開く Content は server 経由で通知する。
 - GUI 内への Neovim 埋め込みは行わない。external のみ。
-- provider ループ: `wiki-server` がノードへ1本の `/provider/v2/connect` WebSocket を開き、承認済みの `(provider_id, manifest_digest)` を多重化して attach し、`wiki/backlinks` などの呼び出しを処理する。provider は登録元アプリ自身の `wiki` の Read 範囲で索引を読み、明示 `input` を計算し、DB へ書き込まない。
+- provider ループ: `wiki-server` がノードへ1本の `/provider/v2/connect` WebSocket を開き、承認済みの `(provider_id, manifest_digest)` を多重化して attach し、`wiki/links` などの呼び出しを処理する。provider は登録元アプリ自身の `wiki` の Read 範囲で索引を読み、明示 `input` を計算し、DB へ書き込まない。
 - キャッシュ: SQLite（WAL）に購読スナップショット、下書き、埋め込み結果を持つ。検索索引は持たない（D-25）。ノード DB は直接触らない。
 - IPC: Unix domain socket（0600）または stdio。既定で TCP を開かない。ピアの OS 資格情報を検査する。プロトコルは版付き JSON-RPC。
 - 起動: ユーザーごとに `wiki-server` を1つ。GUI/Neovim が接続し、なければ起動する。
@@ -713,7 +715,7 @@ wiki-export/
 | AC-27 | preset から言語・kind を決定 | `ledger` → language `ledger` / kind `ledger`。`hledger\|ledger,free` → language `ledger` / kinds `ledger,free` |
 | AC-28 | 正規形フェンスの再オープン | `preset\|kinds\|\|id` のまま復元され、編集面で開ける |
 | AC-29 | kind の Write 権限不足 | 変換を中止し、元のフェンスを保持。欠けた kind を表示する |
-| AC-30 | Folio の provider 呼び出し | `wiki/backlinks` / `wiki/outline` / `wiki/transclude` が他アプリから呼べ、UI の結果と一致する |
+| AC-30 | Folio の provider 呼び出し | `wiki/links` / `wiki/outline` / `wiki/transclude` が他アプリから呼べ、UI の結果と一致する |
 | AC-31 | Interpreter v2 呼び出し（入力・応答上限、`displays[]`、ピン留め、キャンセル） | 定義変更は 409 `interpreter_mismatch` で再取得後に再実行し、上限超過・未接続・タイムアウトは静かな状態表示になる。無言の切り捨てがない |
 | AC-32 | provider の切断・再接続 | unavailable を返し、再接続で復帰する。二重登録しない |
 | AC-33 | external Neovim の統合（任意） | 1回に1つの Content を編集・保存でき、二重バッファがない |
@@ -773,7 +775,7 @@ wiki-export/
 | Q20 | snippet を解釈の入力にする方法 | `source:` 引数で snippet を指定し、Query 結果に加える | 未決 |
 | Q21 | snippet の kind 付与 | フェンスの kind を付ける。Write 権限がない kind は変換を失敗させる | 方針（権限検査の詳細は未決） |
 | Q22 | 正規形フェンス | `preset\|kinds\|\|id` を生成し、空本文でインライン展開する | 決定（実装済み） |
-| Q23 | Folio が提供する Interpreter | `wiki/backlinks` / `wiki/outline` / `wiki/transclude` を v2 manifest で提供する。`wiki/lint` は含めない | 決定（実装済み） |
+| Q23 | Folio が提供する Interpreter | `wiki/links` / `wiki/outline` / `wiki/transclude` を v2 manifest で提供する。`wiki/lint` は含めない | 決定（実装済み） |
 | Q24 | 解釈呼び出しの方式 | v2 の manifest 駆動呼び出し、ピン留め、`displays[]`、`no_cache`、キャンセル。入力ストリーミングは廃止 | 決定（実装済み） |
 | Q25 | kind の any-kind 認可 | アプリ側で kind ごとの Write を検査し、プラットフォームにも制約を要望 | 未決（C-7） |
 | Q26 | Neovim LSP の範囲と時期 | diagnostics / definition / references / completion / hover / signature help（manifest 駆動、501 で縮退）。code actions は後 | 決定（実装済み） |
