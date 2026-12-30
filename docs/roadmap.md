@@ -1,6 +1,6 @@
 # ロードマップ
 
-状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-12-23
+状態: 計画 / 対象: リポジトリ全体 / 最終更新: 2026-12-30
 正となる実装: 各項目の「根拠」列
 
 この文書は「何を作るか」ではなく「何を先に決め、何を先に使い始めるか」を持つ。順序は確定ではない。
@@ -9,7 +9,7 @@
 **Phase という語は使わない。** 現行文書には Mote 製品 Phase 1–5、Mote HUD P0–P5、Android ノード Phase 0–5 の3体系があり、
 「Phase 3 を保留」がどれを指すか一意でない。以後はこの文書の ID で参照する。
 
-## 1. 決定済み（2026-11-28〜2026-12-23）
+## 1. 決定済み（2026-11-28〜2026-12-30）
 
 | ID | 論点 | 決定 | 含意 |
 |---|---|---|---|
@@ -57,7 +57,7 @@
 | D-42 | 競合の解決 UI | 基盤（Android ノード・管理画面）を充実させ、アプリでは作らない | 解決はノードアプリの競合画面で行い、Android の Folio と Mote は「解決」から開く。ノードアプリ側の画面を強化する（C-11）。本文はどれもテキストなので、アプリごとの解決画面は不要（[android-design.md](apps/folio/android-design.md)）。Folio Desktop は検出と下書きレベルの2操作（読み直す／この端末の下書きで上書き）だけを行い、フィールド単位の解決はしない。Linux にはノードアプリの入口が無いため、Desktop からの競合画面への誘導は未実装（[記録](records/2026-12-22-folio-desktop-conflicts.md)） |
 | D-43 | オフライン | SDK が共通の購読・オフラインキャッシュ API を提供し、各アプリはそれを使う | ノードが落ちていても読み書きを続ける。読み取りキャッシュは Rust SDK の永続化と Android SDK の保存先・認可主体の受け渡しで実装し、Mote は SDK を使う。未送信操作の永続化は未実装。2026-11-30 改訂 |
 | D-44 | 意味検索 | 後回しにする。全文検索を先に完成させ、試作の結果で判断する | C-10 は全文検索のみ（[search.md](core/search.md)） |
-| D-45 | OAuth refresh の再送 | 消費から120秒以内の再送は応答喪失からの再試行として扱い、同じ系列で新しい組を発行する。120秒を超えた再利用は系列を失効させる | HUD の定期 refresh がノード再起動中に応答を取りこぼし、再試行が再利用と判定されて再認証になる事故を防ぐ。盗難検知は最大120秒遅れる（[app-api.md](core/app-api.md#6-oauthとローカル構成)） |
+| D-45 | OAuth refresh の再送 | 消費済み refresh token は一切再受理しない。再提示されたら token family 全体を即時失効させる。クライアントは消費済み token を自動再送しない | 2026-12-30 に 120 秒の再送猶予を廃止し、厳格単一回転へ変更した（`0c19991`）。当初は HUD の refresh 応答喪失を再試行として救うため 120 秒以内の再送を受理していたが、再利用検出が最大120秒遅れる穴を残すため取り消した。応答を失ったクライアントは再送せず再接続・再認証を選ぶ（[app-api.md](core/app-api.md#6-接続認可とトークン)） |
 | D-46 | 再接続後の旧接続 | 新しい credential を保存する前に、旧 client を `revoke-self` で失効させる。管理画面の「接続済み」は app が有効で OAuth family を持つ完了要求だけを出し、それ以外は接続履歴に「失効」として出す | 再接続のたびに使えない接続が管理画面に増えるのを防ぐ。失敗しても新接続は成立し、旧系列は最長30日で消える |
 | D-47 | リンクの表示（Android） | 本文末尾のインライン一覧をやめ、直リンクと 2 hop を1本のリンクパネルに統合する。入口は下部ナビの「リンク」と本文末尾の上スワイプ。リンク元/リンク先の区別をなくし、相互は1行。0件はパネルを出さない | D-40 の「本文の下に置く」を Android では置き換える。2 hop の件数制限と重み付けはそのまま（[android-design.md](apps/folio/android-design.md#5-リンクパネルv5)） |
 | D-48 | 標準検索 v1 の一致規則 | 空白区切りの複数語は AND。完全な部分一致と文字レベルの typo を長さに応じた上限で許容し、1〜2文字語は部分一致のみ。読み・同音異義に基づく読み替えと意味検索は対象外 | 検索対象は API の `fields` で本文または属性キーを指定し、指定順を優先する。`wiki.title` などの属性を特別扱いしない。`filter` と `Read<Filter>` を候補選択に適用し、アプリは索引を持たない（[search.md](core/search.md)、2026-12-17） |
@@ -92,6 +92,8 @@
 - Mote Android と HUD に URL のリンク表示と OGP プレビュー、Mote Android に Material 3 のスヌーズ時刻ピッカー、ノードに同期フロンティア API `frontier` / `frontier-wait` が入った（2026-12-19）。
 - 実装状況の正本は [docs/apps/folio/status.md](apps/folio/status.md)。
 - Desktop の Folio シェル（シェル・視覚言語・編集面）は既定のシェルで、旧シェルは 2026-12-24 に削除した。正本は [design.md](apps/folio/design.md)（決定 D-51〜D-60）で、本文バッファとビューの分離は [text-buffer.md](apps/folio/text-buffer.md)。実装状況は [status.md](apps/folio/status.md) §3。
+- 2026-12-30: Interpreter v2 を完了した（B1〜B9b、監査①②）。契約は [interpreter-v2.md](../contracts/interpreter-v2.md)。v1 から capability 委譲・`reads` 検査・パターン認可・`revoked` tombstone・統合接続 v3・単一 WS 多重化へ移行し、`wiki-server` の built-in Provider 3本、Folio、`wiki-lsp`、Mote、Android 管理画面を接続した。
+- 2026-12-30: 敵対的監査の修正を完了した。OAuth の厳格単一回転と restore 後の管理プレーン `owner-enroll` 遮断（`0c19991`）、iroh ALPN v2 優先（`bd6330a`）、Worker DO の frame 検証順序と `storage.sync`/outbound のエラー処理（`e549428`・`fbb5fc8`）、Android SDK の single-flight refresh・購読ハンドル解放・WorkManager/KeepAlive（`8bc35ca`）、Folio Desktop の競合リロードと `editor_proof/` 分割（`521654f`・`3b6b312`）を入れた（[記録](records/2026-12-30-interpreter-v2-and-audit-hardening.md)）。
 
 ### 2.1 Pebble の音声は電話側で処理される
 
@@ -175,12 +177,13 @@ D-10 の判断は正しい。影響範囲は限られる。
 | W-2 | 取込後の整理（リンク修復・重複統合・タグ付与） | M | A-1, D-13 | 取込はそのまま入れ、整理は継続的に行う。まず機械的な候補列挙から |
 | W-3 | デイリーノート | M | D-7, D-15, U-1 | テンプレートからの生成と「今日のデイリー」は Android で実装済み。短文ストリーム（Mote）から選別して1本にまとめる部分が残る（M-4）。`wiki.period=daily` と `wiki.date` を書き、テンプレートを使った場合は `wiki.template` に Content ID を入れる |
 | W-4 | 鮮度: 起動時スナップショットをやめ、ノードの Subscribe に繋ぐ | S–M | — | 実装済み（2026-12-25）。server の subscribe/resume・有界変更ログ・node 購読ポンプ、GUI の購読 worker・snapshot の一括公開・changes 適用・cursor の接続先/条件スコープ・reset_required・watch/明示 refresh フォールバック。Android は SDK の購読を使う |
-| W-5 | 添付画像・SVG の埋め込み表示 | S | — | GUI の既知ギャップ。Desktop は画像を本文に**インライン**で置き、幅広は中央カラムから左右へ広げ（ブレイクアウト）、クリックで**全画面拡大**、挿入は **`Ctrl+V` とドラッグ＆ドロップ**、**ファイル名はホバー時のみ**画像内に控えめに出す（[design.md](apps/folio/design.md) §5.4）。2026-12-22: Android は実装済み、Desktop も対応済み（制限付き: `Ctrl+V` の画像貼り付け・生 `image/*` MIME ドロップ・SVG の寸法・ホームのカードサムネイル・node backend の添付が未対応。幅広画像のブレイクアウトは実装済み） |
+| W-5 | 添付画像・SVG の埋め込み表示 | S | — | 実装済み。Android は本文中の添付画像を表示する。Desktop は画像を本文に**インライン**で置き、幅広は中央カラムから左右へ広げ（ブレイクアウト）、クリックで**全画面拡大**、挿入は **`Ctrl+V`・ドラッグ＆ドロップ**（`Ctrl+V` は 2026-12-26 にクリップボード画像へ対応）、**ファイル名はホバー時のみ**画像内に控えめに出す（[design.md](apps/folio/design.md) §5.4）。2026-12-30 時点の残制限は、生 `image/*` MIME のドロップ（`text/uri-list` のファイルパスのみ）・SVG の `width`/`height` 未対応・node backend の添付が `image/*` のみで `attachment_gc` が原本を削除しないこと。ホーム/リンクのカードは `Summary.thumbnail` があれば実画像を高さ128px・`contain` で表示する（未取得時のみプレースホルダ） |
 | W-6 | 競合: 3-way マージ、アプリからの kind/delete 競合解決 | M | — | 複数端末で書く前に必要。それまでは後回し |
 | W-9 | 合成編集: 領域つきエディタで複数 Content を1枚として編集する（GUI と Android） | L | D-17, D-19, D-28 | Android の文書エディタと取り込み先のその場編集（深さ2、本文・タイトル・プロパティ・表）は実装済み。残りはフラグメント、競合時の取り込み UI（[composition.md](apps/folio/composition.md)）。**Desktop のインライン編集は W-11 で実装する**（この項目では追わない。二重管理にしない）。Neovim は別 pane |
 | W-10 | snippet 変換の1回保存化 | S | C-8 | `!` フェンス変換が今は2回の保存（[status.md](apps/folio/status.md#2-共有基盤)）。バッチ受理に寄せる |
-| W-11 | Desktop の作り直し（シェル・視覚言語・編集面） | L | D-51〜D-59 | [design.md](apps/folio/design.md) の骨格・体験・視覚言語が実装され、モック（[mockups/folio-desktop](../mockups/folio-desktop)）と一致する。本文の Live Preview 編集・表のセル編集・埋め込みのその場編集・auto-surround が動く（根拠: [design.md](apps/folio/design.md)）。2026-12-22: 新シェルで骨格・体験・視覚言語を実装済み（残りは W-4 と Elyx 比較のデザイン差分）。2026-12-23: モック更新（86cfa48）とモック監査の P0/P1 修正（df9a5fe・71ae80c・e4f56b2。タブバー 42px/タブ 36px、Material Symbols Outlined のアイコン、インスペクタの `user.*` read-only とフッター、ホーム/リンクの中央寄せグリッドとサムネイルのプレースホルダ、表・コード・タスク・入れ子リストの調整）を入れた（[記録](records/2026-12-23-folio-desktop-mock-audit.md)）。2026-12-23（実UIフィードバック）: カード4辺18pxパディングとオーバーフロー時のみの下端フェード、画像帯88→48px、カード間16px/由来境界32px、下120px、表の外枠と縦罫線、ブロック角丸10pxと下端ボーダー統合、インデントガイドの親マーカー基準（eceacb3。モック未追随）を入れた（[記録](records/2026-12-23-folio-desktop-ui-feedback.md)）。残りは W-4（Subscribe）と Elyx 比較で残ったデザイン差分（`Ctrl+E` ヒント、未作成リンクの破線、埋め込み解除の2択確認ダイアログ）。2-hop の子の行間重複は P2 として残置。2026-12-24（実UIフィードバック第2弾）: 埋め込みの折りたたみ4隅角丸、フォーカス時キャップ背景 `accent-quiet` のみ（枠・Esc・チェック廃止）、深さ3の折りたたみ、`⋯` を「ページで開く」「リンク解除」の2項目に統一。タブ矢印のコントラスト改善。パレットの区切り線・面のみの選択・見出し `#` アイコンと `H1`/`H2` 表示。カレンダーの「今日」テキストボタン・5/6週可変・ドット余白。同名リンク選択の枠なし面選択、削除キャンセルの面ボタン、ライトボックスの濃スクリムと閉じる位置。インスペクタのテキストのみ日時・素のプロパティ行・`PageInfo.created_at`/`updated_at` による分精度統一を入れた（[記録](records/2026-12-24-folio-desktop-ui-feedback-2.md)）。残りは `user.*` 編集、実画像表示、ガイドのタブ/スペース混在近似。2026-12-24（第3弾）: Lucide アイコン移行、カレンダー復帰ボタンの今月非表示/別月 `LocateFixed`、pending 添付 Option B（48px行）、未解決の非 Interpreter 埋め込み Option C（キャップなし36px行）、pending→画像のスクロールアンカー補正、シェブロン背景を開閉で統一（[記録](records/2026-12-24-folio-desktop-lucide-embeds.md)）。ネスト埋め込みは右端フル幅の C/D を Elyx で再検討中。2026-12-24（第4弾）: タブの閉じるボタンを右端固定（短いタイトルでも余白が偏らない）。カレンダーのドット仕様を確認・文書化。ネスト埋め込みは背景なし＋左 `[` ブラケットの Variant 1/2 を Elyx 下書きに再作成（未実装）。詳細は [記録](records/2026-12-24-folio-tab-close-and-nested-variants.md)。2026-12-24: `Ctrl+K` に検索時のみの「ホーム」コマンド（`Ctrl+T` ヒント、一時ホームを開く）を追加。ネスト埋め込み Variant 1 改（字下げなし・背景なし・左ブラケット）とカレンダーの「今日」インジケータ案を Elyx 下書きで検討中。詳細は [記録](records/2026-12-24-folio-palette-home-and-calendar-mocks.md) |
+| W-11 | Desktop の作り直し（シェル・視覚言語・編集面） | L | D-51〜D-59 | [design.md](apps/folio/design.md) の骨格・体験・視覚言語が実装され、モック（[mockups/folio-desktop](../mockups/folio-desktop)）と一致する。本文の Live Preview 編集・表のセル編集・埋め込みのその場編集・auto-surround が動く（根拠: [design.md](apps/folio/design.md)）。2026-12-22: 新シェルで骨格・体験・視覚言語を実装済み（残りは W-4 と Elyx 比較のデザイン差分）。2026-12-23: モック更新（86cfa48）とモック監査の P0/P1 修正（df9a5fe・71ae80c・e4f56b2。タブバー 42px/タブ 36px、Material Symbols Outlined のアイコン、インスペクタの `user.*` read-only とフッター、ホーム/リンクの中央寄せグリッドとサムネイルのプレースホルダ、表・コード・タスク・入れ子リストの調整）を入れた（[記録](records/2026-12-23-folio-desktop-mock-audit.md)）。2026-12-23（実UIフィードバック）: カード4辺18pxパディングとオーバーフロー時のみの下端フェード、画像帯88→48px、カード間16px/由来境界32px、下120px、表の外枠と縦罫線、ブロック角丸10pxと下端ボーダー統合、インデントガイドの親マーカー基準（eceacb3。モック未追随）を入れた（[記録](records/2026-12-23-folio-desktop-ui-feedback.md)）。残りは W-4（Subscribe）と Elyx 比較で残ったデザイン差分（`Ctrl+E` ヒント、未作成リンクの破線、埋め込み解除の2択確認ダイアログ）。2-hop の子の行間重複は P2 として残置。2026-12-24（実UIフィードバック第2弾）: 埋め込みの折りたたみ4隅角丸、フォーカス時キャップ背景 `accent-quiet` のみ（枠・Esc・チェック廃止）、深さ3の折りたたみ、`⋯` を「ページで開く」「リンク解除」の2項目に統一。タブ矢印のコントラスト改善。パレットの区切り線・面のみの選択・見出し `#` アイコンと `H1`/`H2` 表示。カレンダーの「今日」テキストボタン・5/6週可変・ドット余白。同名リンク選択の枠なし面選択、削除キャンセルの面ボタン、ライトボックスの濃スクリムと閉じる位置。インスペクタのテキストのみ日時・素のプロパティ行・`PageInfo.created_at`/`updated_at` による分精度統一を入れた（[記録](records/2026-12-24-folio-desktop-ui-feedback-2.md)）。残りは `user.*` 編集、実画像表示、ガイドのタブ/スペース混在近似。2026-12-24（第3弾）: Lucide アイコン移行、カレンダー復帰ボタンの今月非表示/別月 `LocateFixed`、pending 添付 Option B（48px行）、未解決の非 Interpreter 埋め込み Option C（キャップなし36px行）、pending→画像のスクロールアンカー補正、シェブロン背景を開閉で統一（[記録](records/2026-12-24-folio-desktop-lucide-embeds.md)）。ネスト埋め込みは右端フル幅の C/D を Elyx で再検討中。2026-12-24（第4弾）: タブの閉じるボタンを右端固定（短いタイトルでも余白が偏らない）。カレンダーのドット仕様を確認・文書化。ネスト埋め込みは背景なし＋左 `[` ブラケットの Variant 1/2 を Elyx 下書きに再作成（未実装）。詳細は [記録](records/2026-12-24-folio-tab-close-and-nested-variants.md)。2026-12-24: `Ctrl+K` に検索時のみの「ホーム」コマンド（`Ctrl+T` ヒント、一時ホームを開く）を追加。ネスト埋め込み Variant 1 改（字下げなし・背景なし・左ブラケット）とカレンダーの「今日」インジケータ案を Elyx 下書きで検討中。詳細は [記録](records/2026-12-24-folio-palette-home-and-calendar-mocks.md)。2026-12-26（実機フィードバック）: `Ctrl+Shift+N`/`Ctrl+Alt+N` のウィンドウ操作、`Ctrl+V` の画像貼り付け、本文画像の最大高 180〜400px、メニューの外側クリック・`Esc`・スクロール・別操作での閉鎖、ホームカードの実サムネイルと `Summary.updated_at` ソート、複数行抜粋160文字、`Ctrl+F` の移動と選択スクロール追従を入れた。2026-12-30: 競合リロードで同一 revision でもサーバ内容が保存済みと異なれば install する修正（`521654f`）と `editor_proof/` のモジュール分割（`3b6b312`）を入れた。残りは 2-hop 子の行間重複（P2）・`user.*` 編集・ガイドのタブ/スペース混在近似（埋め込み解除の2択確認ダイアログは将来の検討、`Ctrl+E` ヒントは表示しない）。正本は [design.md](apps/folio/design.md) |
 | W-12 | Desktop の複数ウィンドウと本文バッファ | M | W-11, D-53 | `ContentId` ごとの `DocumentBuffer` と `ViewState` が分離され、同じページを複数の面で開いても自己競合しない。カーソル写像・Undo の帰属・未変換フェンスの遷移が [text-buffer.md](apps/folio/text-buffer.md) のとおり（根拠: [text-buffer.md](apps/folio/text-buffer.md)）。2026-12-22: `FolioCore`/`FolioState` と `DocumentBuffer`/`BufferView` の分離、複数ウィンドウ、`Ctrl+Shift+T` の閉じたタブ履歴、起動時の複数ウィンドウ復元、到達可能性によるバッファ解放、削除の全ウィンドウ波及を実装（マージ 9fd1870・コミット a09ac70）。2026-12-23: 0c85941・7690b7f で残制限の一部を修正し、既存テストを新仕様に合わせて bb5ab7a で更新した。`anti-webui-app` 0.1.0 を `third_party/anti-webui-app` に vendoring し（workspace の `[patch."https://github.com/bea4dev/AntiWebUI"]`）、最初のウィンドウを閉じると残りも閉じる runner の制約を解消して任意の順序でウィンドウを閉じられるようにした（2ウィンドウ probe を Wayland/niri で実機確認）。`Ctrl+Shift+T` は元のウィンドウへタブを戻してフォーカスし、元が無ければ同じ `window_id` で再作成する。`Shift`＋クリック（NewWindow）でも heading fragment を適用する。カーソル写像は書記素クラスタ境界へ丸める（`anti-webui-core` の vendoring）。W-12 の残りは共有 Undo/Redo のみ（anti-webui の Undo 履歴が `EditorRef` 単位で、未編集の別ウィンドウの `Ctrl+Z` が他ウィンドウの編集を戻す）。未変換フェンスの遷移（W-10/C-8）は範囲外 |
+| W-13 | built-in Provider `wiki/links` | M | — | 直リンク・バックリンク・2-hop を1回の呼び出しで統合取得する built-in Provider を実装し、`wiki/backlinks` を置換する。計算は読み取り専用の純粋関数とし、Content のスナップショットを押し込まない（Interpreter v2 の Provider 契約）。登録元は `wiki-server`、`reads` は `["wiki"]`。Folio の埋め込みと Harmion MCP サーバーのツール定義から同じ manifest を利用できるようにする（[interpreter-v2.md](../contracts/interpreter-v2.md)、[status.md](apps/folio/status.md#2-共有基盤)） |
 
 ### 4.2 Mote（G1・G2 の入力側）
 
@@ -210,7 +213,7 @@ D-10 の判断は正しい。影響範囲は限られる。
 | ID | 項目 | サイズ | 前提 | 完了条件・根拠 |
 |---|---|---|---|---|
 | C-1 | 管理画面の5画面化と承認受信箱 | M | U-5 | 廃止（管理 Web を廃止し、C-13 の TUI へ移す。設計は [node-management.md](core/node-management.md)） |
-| C-2 | 監査の表示とエクスポート | S | — | R2 の監査ログは実装済み、UI が無い（[owner-authentication-design.md](core/owner-auth.md#L359-L367)） |
+| C-2 | 監査の表示とエクスポート | S | — | CLI/TUI の監査表示は実装済み（`owner status` と TUI 所有者画面、直近32件表示と全チェーン検証 `audit_valid`）。外部エクスポートのみ未実装（[owner-auth.md](core/owner-auth.md#46-監査)） |
 | C-3 | `admin.secret` の二段階ローテーション | S | — | 廃止。`admin.secret` と bootstrap admin app は削除し、管理は管理プレーン、データは通常アプリの接続フローを使う |
 | C-4 | 複数 Content の原子性・補償の設計 | M | — | §2.3。takusu（T-1）とレシート取込（L-4）の前提 |
 | C-5 | パスキー（WebAuthn） | M | S-4 | 廃止（管理 Web を廃止し、管理 UI を CLI/TUI にするため不要） |
@@ -233,8 +236,9 @@ D-10 の判断は正しい。影響範囲は限られる。
 |---|---|---|---|---|
 | A-1 | LLM バックエンドの抽象化 | M | — | Mote の整形（M-2）、取込の整理（W-2）、Ledger の取込（L-4/L-5）が共有する。**アプリごとに作らない** |
 | A-2 | 非構造 → 構造の取込パイプライン（レシート・メール・スクショ） | M | A-1 | 抽出 → 候補 → 承認 → 保存。承認 UI は C-1 の受信箱と共通化 |
-| A-3 | MCP（読み取り） | M | C-1 | 通常の App API クライアントとして grant を受ける（[architecture.md](core/architecture.md#L195)）。管理権限を与えない |
-| A-4 | MCP（書き込み・承認付き） | M | A-3, C-2 | 書込みは R2 相当の承認を通す |
+| A-3 | MCP（読み取り） | M | W-13（Interpreter v2 実装済み） | Harmion MCP サーバーを実装し、W-13 に続いて優先着手する。通常の App API クライアントとして grant を受け、`interpreter-list`/`watch`/`call` を MCP のツール定義へ反映する。廃止済み C-1 には依存しない。管理権限は与えない（[architecture.md](core/architecture.md#8-interpreterとクライアントの分担)） |
+| A-4 | MCP（書き込み・承認付き） | M | A-3, C-2（監査表示済み） | Harmion MCP サーバーの書き込みツールを R2 相当の承認（管理プレーンの challenge と所有者署名）を通して実行する。廃止済み C-1 には依存しない |
+| A-5 | Android 版 Interpreter 基盤 | M | ユースケース確定待ち（保留） | 保留。Android の Provider 常駐・実行方式と利用ユースケースが確定するまで着手しない。確定後は `client-ffi` の Provider 登録・呼び出し、`android/sdk` の API、`android/folio` の埋め込み表示を接続する。ユースケース未確定の間は実装済みとして扱わない |
 
 ### 4.6 その他
 
@@ -256,6 +260,8 @@ D-10 の判断は正しい。影響範囲は限られる。
 | S-5 | Haas-ja の量子化モデルがスマホで実用的な速度・精度で動くか | 1–2日 | 保留のまま（D-1 は影響を受けない） |
 
 ## 6. 推奨順序（提案）
+
+2026-12-30 の更新。Interpreter v2（B1〜B9b・監査①②）と敵対的監査修正を `main` に合流した。次期の優先は W-13 `wiki/links` の実装と、それに続く Harmion MCP サーバー（A-3 → A-4）である。W-13 で built-in Provider を1つに統合し、MCP は Interpreter v2 の manifest と `interpreter-list`/`watch`/`call` をそのままツール定義へ写す。Android 版 Interpreter 基盤（A-5）はユースケースが確定するまで保留する（[記録](records/2026-12-30-interpreter-v2-and-audit-hardening.md)）。
 
 2026-12-25 の更新。Folio のデータ層 Step 0〜4 を実装した（コミット 3b77b97・5ba418f・f6428b2 と Step 4）。server の `save_batch` 原子契約と `sequence`、GUI の WritePlan/保存 worker・結果不明の同一 `request_id` 再送、server の `subscribe`/`resume`・有界変更ログ・node 購読ポンプ、GUI の購読 worker・snapshot 確定・`changes` の UI 適用・カーソル/ basis のスコープ分離・`reset_required` 再購読・`watch`/明示 refresh フォールバックを入れた。W-4 は完了。残りは W-10 の `!` フェンス1回保存化、旧 `save`/`watch` 削除、状態ポップオーバー、Neovim/LSP の購読移行。
 

@@ -5,7 +5,7 @@
 最終更新: 2026-12-30
 正となる実装: 現行は [Interpreter v2契約](../../contracts/interpreter-v2.md)。以下は v1 当時の参照。
 
-> 2026-12-30: このメモは Interpreter v1 時点の現状と検討課題を保存した履歴である。現行仕様は [interpreter-v2.md](../../contracts/interpreter-v2.md)、実装は B1〜B8 で v2 に移行済み。以下の v1 記述・リンクは当時の検討経緯として残す。
+> 2026-12-30: このメモは Interpreter v1 時点の現状と検討課題を保存した履歴である。現行仕様は [interpreter-v2.md](../../contracts/interpreter-v2.md)、実装は B1〜B9b で v2 に移行済み。以下の v1 記述・リンクは当時の検討経緯として残す。
 
 このメモは、Interpreterの現状を一枚に整理し、[architecture.md](architecture.md)・[requirements.md](requirements.md)・[domain.md](domain.md) と併せて仕様改善を相談するための材料である。個々の判断や契約の詳細は各正本を参照する。
 

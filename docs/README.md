@@ -36,6 +36,19 @@
 | [attachments.md](core/attachments.md) | 添付（バイナリ）の要件 | 要件 |
 | [offline-cache.md](core/offline-cache.md) | SDK の購読キャッシュ・未送信操作・復旧の要件案 | 要件 |
 
+## contracts — API 契約（正本）
+
+| 文書 | 内容 | 状態 |
+|---|---|---|
+| [app-save-v1.md](../contracts/app-save-v1.md) | App の保存要求・再送・ローカル状態 v1 | 実装済み |
+| [export-v1.md](../contracts/export-v1.md) | 所有者向け Export v1 の形式 | 実装済み |
+| [https-peer-v2-draft.md](../contracts/https-peer-v2-draft.md) | 署名 HTTPS Peer v2 の設計と wire 契約 | 設計（実装・デプロイ済み） |
+| [interpreter-v1.md](../contracts/interpreter-v1.md) | Interpreter v1 契約の履歴 | 記録（v2 へ置換済み） |
+| [interpreter-v2.md](../contracts/interpreter-v2.md) | Interpreter v2 の登録・発見・呼び出し・Provider 接続・認可 | 実装済み |
+| [membership-v1.md](../contracts/membership-v1.md) | 参加・退役証明 v1 | 実装済み |
+| [peer-v1.md](../contracts/peer-v1.md) | Peer HTTPS v1 と iroh のメッセージ契約 | 実装済み |
+| [record-v1.md](../contracts/record-v1.md) | 更新レコード v1 の保存・Peer 中継形式 | 実装済み |
+
 ## apps — 利用アプリ
 
 | 文書 | 内容 | 状態 |
@@ -81,6 +94,7 @@ Ledger は [roadmap.md](roadmap.md) の `L-` 項目として未着手。文書�
 
 | 文書 | 内容 |
 |---|---|
+| [2026-12-30-interpreter-v2-and-audit-hardening.md](records/2026-12-30-interpreter-v2-and-audit-hardening.md) | Interpreter v2 完了と敵対的監査修正（2026-12-30） |
 | [2026-12-29-folio-core-drift-audit.md](records/2026-12-29-folio-core-drift-audit.md) | Folio 文書セマンティクスの core 境界ドリフト棚卸し（2026-12-29） |
 | [2026-12-27-crate2nix-packages.md](records/2026-12-27-crate2nix-packages.md) | native package を crate2nix に移行（2026-12-27） |
 | [2026-12-27-crane-package-sources.md](records/2026-12-27-crane-package-sources.md) | native package の crane 化とパッケージ単位のソース絞り込み（2026-12-27） |

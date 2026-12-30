@@ -1,10 +1,10 @@
 # Harmion for Android — 設計・実装状態
 
-実装状況（2026-12-30）: 管理プレーンは UDS/SSH と CLI/TUI、App API は HTTP over UDS に移行済み。管理 Web・ブラウザ OAuth・loopback TLS/CA・`admin.secret` は削除し、Android の管理は in-process JNI、Android SDK データプレーンのみ別UID制約のため pinned loopback HTTPS を暫定維持する。Interpreter v2 / 統合接続 v3 と SDK の `AuthorizationRequest`・`HarmionException` 変更、管理画面の Interpreter 一覧・承認・失効を反映した。以下の旧管理画面・ブラウザ OAuth・PKCE/state・`manage_apps`・`admin.secret` を含む接続設計の記述は設計時の歴史的記録。[node-management.md](../../core/node-management.md) を正とする。
-
 状態: 実装済み / 対象: Harmion for Android（ノードアプリ・SDK・Android 統合）
 最終更新: 2026-12-30
 正となる実装: [android/app](../../../android/app)、[android/sdk](../../../android/sdk)、[crates/android](../../../crates/android)、[crates/runtime](../../../crates/runtime)、[crates/client-ffi](../../../crates/client-ffi)
+
+実装状況（2026-12-30）: 管理プレーンは UDS/SSH と CLI/TUI、App API は HTTP over UDS に移行済み。管理 Web・ブラウザ OAuth・loopback TLS/CA・`admin.secret` は削除し、Android の管理は in-process JNI、Android SDK データプレーンのみ別UID制約のため pinned loopback HTTPS を暫定維持する。Interpreter v2 / 統合接続 v3 と SDK の `AuthorizationRequest`・`HarmionException` 変更、管理画面の Interpreter 一覧・承認・失効を反映した。同日の監査修正（`8bc35ca`）で、SDK の single-flight refresh、native handle の lease とセッション close 時の解放、購読ハンドルの確実な解放、TokenStore の同期 commit、アプリ側のステータスポーリング最適化・WorkManager 制約・KeepAlive の単一更新化を反映した。以下の旧管理画面・ブラウザ OAuth・PKCE/state・`manage_apps`・`admin.secret` を含む接続設計の記述は設計時の歴史的記録。[node-management.md](../../core/node-management.md) を正とする。
 
 本ドキュメントは [Android ノードの要件](requirements.md) の要求に対するAndroid固有の設計判断と、
 現時点の実装範囲・既存仕様との差分をまとめる。要求文書を置き換えるものではない。
@@ -110,6 +110,8 @@ Android固有設定（同期ポリシー等）はSharedPreferences側に置き�
   `unknown_handle` は閾値を待たずに即座に再起動する。停止・再起動は `startMutex` で直列化し、
   再起動中の多重実行は `recoveryJob` で1本に畳む。状態監視による再起動は最大3回までで、
   3回連続の status 成功で予算を戻す。上限に達したら `FAILED` にして自動再起動を止める。
+- 状態ポーリングは稼働中で実行中の同期が無いとき、スナップショットが3回連続で変わらなければ
+  2秒→10秒→30秒へ間隔を広げる（`StatusPolling`）。実行中の同期がある間・起動/復旧中は2秒のまま。
 - 停止は `NonCancellable` で実行し、呼び出し元のキャンセルでネイティブの停止が
   抜けないようにする。起動は `Dispatchers.IO` で行い、UI スレッドをブロックしない。
 - 手動同期・バックグラウンド同期が `unknown_handle` / `not_running` を返した場合は、
@@ -171,6 +173,12 @@ Android固有設定（同期ポリシー等）はSharedPreferences側に置き�
 - WorkManager（`SyncWorker`）は起動契機の供給のみを担う。実行時にもポリシーを再評価し、
   ポリシーを無視するのは「ユーザーが確認した手動同期」だけ（`sync_now`）。
   バックグラウンドは `sync_gated` を使い、ゲートを迂回できない。
+  制約は `SyncSettings` を近似し、Wi-Fi のみ/非従量制は `UNMETERED`、ローミング禁止は
+  `NOT_ROAMING`、バッテリーは充電中/残量低下で制約する（Wi-Fi のみを `NOT_ROAMING` に
+  劣化させない）。即時実行（`requestImmediate`）も同じ制約を付ける。
+- ネットワーク復帰とアプリ接続の同期トリガは設定スイッチ（`onNetworkReturn` /
+  `onAppConnect`）を尊重する。同じポリシー判定を再送してもランタイムのゲートを
+  更新し直さない。更新に失敗した場合は次回に同じ判定を再試行する。
 - 自動ラウンドは起動時に `sync_failures` からピアごとの次回時刻を復元する。到達不能の
   バックオフ中のピアは試さない。到達不能のバックオフは最大1時間で、認証済みの受信同期
   （`Status` / `Cursor` / `Page` / `Accept`）で解除する。これにより、停止したピアへの
@@ -236,6 +244,10 @@ AIDL `IHarmionNodeService`:
 - 接続断: Query/Getは再取得、Saveはrequest_idの冪等性契約、Subscribeはresumeを試み、
   だめなら初期取得（`reset_required`）。Interpreter Callは自動再実行しない。
 - 管理クライアント: `HarmionAdminClient.interpreterList/describe/approve/revoke` と `decideConnection`（`expectedManifestDigests` 付き）を提供する。承認は `expected_manifest_digest` を必須にし、失効は R2 の `interpreter-revoke` を `target` に Provider ID を指定して呼ぶ。
+- refresh: `TokenStore` は更新を IO スレッドで同期 commit し、プロセス終了で refresh token の回転を失わない。複数セッションが同じ `TokenStore` を共有しても、認証主体ごとのプロセス横断 Mutex で refresh を単一飛行にし、refresh 前に保存値を読み直して他セッションが更新済みならその値を採用する。
+- native handle: client・購読・キャッシュのハンドルは `SessionResource` としてセッションに登録する。フロー終了時に購読解除→キャッシュ close→client close の順で解放し、セッション close 時は未解放ハンドルをまとめて解放する（解放は冪等）。購読フローのキャンセル・失敗でもハンドルを残さない。
+- オフラインキャッシュの購読（`observeCached`）も同じ `SessionResource` を通し、キャンセル境界でリークせずに native のキャッシュ/購読ハンドルを解放する。
+
 ## 8. 認可の有効期限
 - SDK接続の承認画面で「30日 / 90日 / 1年」を選べる。`ConnectionApproval.expires_at`
   （任意、unix micros）として渡し、`connect::approve` がAppの絶対期限に設定する
@@ -312,6 +324,10 @@ AIDL `IHarmionNodeService`:
   セキュリティ上重要な警告（強い権限、所有者キー失効、回復コード再表示不可）だけを残す。
 - 承認Activityは`taskAffinity=""`の専用タスクで開き、完了時に`finishAndRemoveTask()`で
   タスクごと閉じる。これにより承認後はノードアプリではなく要求元アプリへ戻る（F-17の緩和も兼ねる）。
+- 接続承認は `ApprovalActivity` に一本化した。Apps 画面は検証済み grant を持つ pending だけ
+  「承認画面を開く」を出し、Interpreter 一覧を取得できない場合は承認を fail closed する。
+  承認画面は tombstone の再許可・既存占有名の置換・ワイルドカード委譲を表示し、
+  Provider 名・説明・grant などの untrusted テキストを表示前に無害化する。
 - 画面: Onboarding（作成 / QR参加 / 参加要求QR / コード貼り付け）、
   ホーム（状態・同期・競合・ノード）、ピア（参加待ちなら参加承認QR、承認済みなら招待QRの片方だけを表示）、
   アプリ（接続要求・認可済みアプリのgrant/期限管理）、
@@ -326,6 +342,9 @@ AIDL `IHarmionNodeService`:
 - 通知: 同期・承認・競合/ストレージ（`issues`）。競合とストレージ異常は
   `SyncWorker` の同期後に `IssueNotifier` が検出して通知し、解消時に取り消す。
   常時稼働中は `KeepAliveService` の継続通知に「稼働中 / 同期待機 / 同期中」とピア数を表示。
+  `KeepAliveService` とホーム画面のウィジェット更新は、表示に必要な状態だけの
+  `StateFlow`（`distinctUntilChanged`）を単一の収集ジョブで処理し、ウィジェット更新の
+  失敗で通知・画面を落とさない。
 - ウィジェット: Glance 1.2（3x2）。状態・ピア数・「開く」「同期」。
   状態はSharedPreferencesに保存した非機密のスナップショットから描画する。
 ## 12. ビルド

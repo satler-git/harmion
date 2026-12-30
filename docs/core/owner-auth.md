@@ -160,7 +160,7 @@ R2 の認可は操作本体と別の transaction で、challenge の消費と `a
 - 監査はノードDBの`owner_audit`テーブルへ追記する。R2 認可時は challenge 消費と同じ認可 transaction で `authorized` を記録する。操作本体側（revoke/recover/enforce 等）が操作結果を記録する場合も、認可の `authorized` 記録とは別のエントリ・transaction である。操作本体の成否は `result=authorized` とは別である。
 - 記録: seq、時刻、actor、operation、target、args hash、credential ID、challenge ID、session ID、result、直前行のhash、entry hash。
 - 本文・トークン・秘密・OAuth codeは記録しない。
-- CLI `owner status` と TUI の所有者画面で直近の記録と詳細を確認できる。直近32件のチェーン整合性を `audit_valid` で返す。
+- CLI `owner status` と TUI の所有者画面で直近の記録と詳細を確認できる。表示一覧は最新32件だけを返すが、`audit_valid` は genesis（seq=1、prev_hash=0）から全チェーンを検証した結果で、連番の連続と各エントリの hash 連結（`prev_hash` が直前の `entry_hash` と一致すること）を確認する。
 - 同一ユーザーはDBを書き換えられるため、これは改ざん検知であって改ざん防止ではない。必要なら外部へエクスポートする。
 - ファイル出力はExportや外部監査向けに後から追加する。DBを正とする。
 

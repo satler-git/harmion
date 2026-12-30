@@ -20,9 +20,9 @@ Cloudflareはworkers-rs経由でRustを利用できる。ただしnativeの実�
 
 このプロジェクトではno_stdを目標にしない。共有部分からソケット、ファイル、Tokio、OS秘密鍵保管、Cloudflareの型を排除する。共通traitへ一律にSend + Syncを要求しない。nativeホストのスレッド境界で必要な制約を付ける。
 
-## 実用化の優先順（2026-11-20）
+## 実用化の優先順（2026-11-20、2026-12-30 更新）
 
-所有者が指定した順序は、復帰同期、大容量・長期運用の安定化、実際のOSと常設レプリカへの対応。OSはLinux → Android → Windowsとし、Interpreterはそれらの後に進める。常設レプリカはCloudflare Workers／SQLite-backed Durable Objectsを優先する。Androidはバッテリー・回線の制約がある断続接続ノードとし、常時到達可能なレプリカとは扱わない。
+所有者が指定した当初の順序は、復帰同期、大容量・長期運用の安定化、実際のOSと常設レプリカへの対応。OSはLinux → Android → Windowsとし、Interpreterはそれらの後に進める予定だった。ただし 2026-12-30 に Interpreter v2 を実装済みにした（[roadmap](../roadmap.md) §2、[Interpreter v2 契約](../../contracts/interpreter-v2.md)）。この優先順は OS と常設レプリカの整備を先にする判断であり、Interpreter が未着手であることを意味しない。常設レプリカはCloudflare Workers／SQLite-backed Durable Objectsを優先する。Androidはバッテリー・回線の制約がある断続接続ノードとし、常時到達可能なレプリカとは扱わない。
 
 Linuxのユーザー常駐設定は所有者が明示的に導入する。Cloudflareの初期鍵・参加情報のbootstrap、HTTPでのノード本人確認、公開する遠隔管理操作の具体的な契約は、既存nativeのloopback所有者モデルとは分けて具体化する。この優先順だけで未定の認証・資格情報・デプロイ操作を承認済みとは扱わない。
 

@@ -1,7 +1,7 @@
 # Cloudflareノード: 設計と現状
 
 状態: 設計 / 対象: Cloudflare Workers / Durable Objects レプリカ
-最終更新: 2026-12-19
+最終更新: 2026-12-30
 正となる実装: [crates/worker](../../crates/worker)、[deploy/cloudflare](../../deploy/cloudflare)、[contracts/https-peer-v2-draft.md](../../contracts/https-peer-v2-draft.md)
 
 Cloudflare Workers／SQLite-backed Durable Objectsを常設レプリカとして優先し、端末OSはLinux → Android → Windowsとする。所有者は初版を基本的に同期専用とし、将来の管理操作を望むこと、HTTPSに加えノード鍵の署名で本人確認し、初期の鍵・クラスタ情報を所有者が明示的に渡す方向を承認した。個々の期限・予算・互換性・秘密保管方式をこの文書だけで確定仕様にしない。
@@ -9,6 +9,12 @@ Cloudflare Workers／SQLite-backed Durable Objectsを常設レプリカとして
 2026-11-26 に Worker/DO は `hub.satler.dev` へデプロイ済み。署名HTTPS Peer v2、読み取り専用のWorker管理API、host専用のprovisioningを提供し、App/Query/OAuth面はpeer-onlyとしてfail closed。Cloudflare Access は Worker 管理 API と公開面の一部の追加保護として有効（管理 Web UI 自体は廃止）。nativeはiroh/HTTPSのまま運用し、WorkerのoutboundはSignedHttpsピアだけを対象にする（R51）。設計・検証の経緯は[実装レビュー](../records/implementation-review.md) R33〜R51、運用と制約は [deploy/cloudflare/README.md](../../deploy/cloudflare/README.md)、wireの詳細は[transportのdraft](../../contracts/https-peer-v2-draft.md)を参照する。
 
 **現時点で残るもの:** DO起動時の全履歴検証、管理APIのrate limit、DOのタイムトラベル復元、nativeのPeer v2入口配線、Android/Windowsの対応。設計当時の記述は以下の節に残してある。
+
+## 現在の Worker / DO 入口と保存境界（2026-12-30）
+
+- Peer 入口（`crates/worker/src/entry.rs`）は frame を decode し、共通ヘッダー（cluster・origin・宛先）を検査した後、送信者の durable pin を解決する。pin が無ければ 403、pin 読み出しの storage 失敗は 503。pin に対する frame の署名検証を membership 評価より先に行い、失敗は 403 とする。Data frame だけ、この後に現在の active membership を評価し、storage 障害・破損ログは 503、その他の不参加は 403 になる。無認証の Data frame が membership 評価を駆動しない。
+- DO の durable write は `storage.sync()` / `storage.put()` を直接呼ばず、ヘルパー経由にする。ヘルパーは失敗時にキャッシュした schema token を無効化してから例外を伝播し、次の wasm 呼び出しで再 probe させる。challenge 消費の flush は Rust handler の実行前に完了させる。dispatch が実際に書き込んだ場合、または store を開いたときに schema 初期化（DDL）を行った場合は `wrote` を true として返し、応答前に flush する。管理 API・outbound 同期も、途中の例外で部分コミットが残らないよう `finally` で flush する。
+- outbound の peer 一覧・対象解決は storage / corrupt log などの失敗を呼び出し元へ伝播し、退役・非 `SignedHttps`・期待された不参加（`PeerRetired` / `MembershipConflict` / `Unauthenticated` / `IdentityMismatch` / `NotFound`）だけをスキップする。読み取り専用コマンドは書き込みを報告せず、`OriginalOffer`・`OriginalList`・`OriginalChunk` も書き込みなしとして扱う。
 
 ## 1. 変えない前提
 

@@ -179,7 +179,7 @@ SDKは通知を適用してから対応カーソルを保存する。購読キ�
 |---|---|---|
 | `owner-status` | 管理・読み取り | credential一覧、enforce、回復コードの有無、直近の監査と、その範囲のチェーン整合性 |
 | `owner-challenge` | 管理・読み取り | `{operation,target,args_sha256,session}`を受け、`{challenge,statement,expires_at}`を返す。operationはR2のみ |
-| `owner-enroll` | 管理 → R2 | credential が0件なら管理プレーン/Android in-processからの初回登録（assertionなし）。1件以上ならR2として既存assertion必須 |
+| `owner-enroll` | 管理 → R2 | enforce=0 かつ credential が0件のときだけ管理プレーン/Android in-processからの初回登録（assertionなし）。credential が1件以上なら R2 として既存assertion必須。restore 後（enforce=1・credential 0件）は offline 再登録専用で、管理プレーンからの初回登録は拒否する |
 | `owner-revoke` | R2 | credentialを失効。最後のcredentialは回復コード必須 |
 | `owner-recover` | 管理 | 回復コードと新しいSSH公開鍵で全credentialを置き換える。assertionは要求しない |
 | `owner-rotate-recovery` | R2 | 既存assertionで回復コードを再発行し、旧コードを失効させる |
@@ -189,7 +189,7 @@ R2 要求は管理プレーンのフレームの `challenge`（hex32）と `sign
 
 statement は `HOA1\0` に続けて `cluster`、`node`、`operation`、`target`、`args_sha256`、`session`、`challenge`、`issued_at`、`expires_at` を固定形式で並べる。`args_sha256` は要求本文の SHA-256 で、認可 transaction が再計算する。challenge は120秒で失効し、一度だけ使用できる。R2 の認可は操作本体と別 transaction で消費・監査し、成功時は `owner_audit` へハッシュチェーン付きで記録する。
 
-最初の credential は App API ではなく、credential が0件のときだけ管理プレーンまたは Android の in-process 管理プレーンから `owner-enroll` を呼ぶ（または daemon 停止中の host 専用 `harmiond owner-enroll --ssh-key PATH`）。App API からは所有者鍵を登録できない。2つ目以降は管理プレーンの `owner-enroll` を既存所有者の R2 承認付きで呼ぶ。
+最初の credential は App API ではなく、enforce=0 かつ credential が0件のときだけ管理プレーンまたは Android の in-process 管理プレーンから `owner-enroll` を呼ぶ（または daemon 停止中の host 専用 `harmiond owner-enroll --ssh-key PATH`）。バックアップからの restore 後は enforce=1 かつ credential 0件になるため、管理プレーンからの bootstrap はできず offline の再登録専用になる。App API からは所有者鍵を登録できない。2つ目以降は管理プレーンの `owner-enroll` を既存所有者の R2 承認付きで呼ぶ。
 
 エラーは、assertionなし/不一致がHTTP 403 `owner_assertion_required`・`owner_assertion_invalid`、challenge期限切れが410 `owner_challenge_expired`、使用済みが409 `owner_challenge_used`、回復コード不一致が403 `owner_recovery_invalid`、保留challenge過多が429 `owner_capacity`、`ssh-keygen`不在が503 `owner_verifier_unavailable`。
 
@@ -200,7 +200,7 @@ statement は `HOA1\0` に続けて `cluster`、`node`、`operation`、`target`�
 1. アプリは App API の `connect-start` に version 3 offer（アプリ名、`read`/`write`/`provide_patterns`/`call_patterns`、任意の `providers: Vec<ProviderManifest>` と `provider_replace`）を送る。App API は `connection_id` と `request_secret` を返す（redirect_uri/web_origin/PKCE/state はない）。
 2. 所有者は管理 TUI (`harmion tui`) または管理 CLI の `connect list` / `connect approve` で要求を確認・承認/拒否する。承認は所有者プリンシパルで実行される。
 3. アプリは `request_secret` を付けて `connect-status` を確認し、承認後に `connect-complete` を呼ぶ。応答は `code`、`client_id`、`provider`/`providers` であり、access/refresh token は直接返さない。アプリは同じ `request_secret` で `connect-cancel` を呼び、pending の要求だけを取り下げられる。
-4. アプリは App API のローカル token endpoint `POST /app/v1/oauth-token` に JSON で `grant_type`、`client_id`、`code`（または `refresh_token`）を送り、access/refresh token と期限・scope を得る。code は60秒・単回。refresh は回転し、120秒以内の再送は失われた応答の再試行として同じ系列を維持し、それを過ぎた再利用は系列を失効させる。
+4. アプリは App API のローカル token endpoint `POST /app/v1/oauth-token` に JSON で `grant_type`、`client_id`、`code`（または `refresh_token`）を送り、access/refresh token と期限・scope を得る。code は60秒・単回。refresh は回転し、消費済み refresh token は一切再受理しない。再提示されたら token family 全体を即時失効させる。クライアントは消費済み token を自動再送しない。
 5. access token は App API の `Authorization: Bearer` に使う。grant 変更・アプリ失効・Provider 承認は管理プレーンの所有者操作で行う。アプリ自身は `revoke-self` で自分の grant/OAuth 系列を失効できる。
 
 `connect-approve` で既存占有名を置換するときは `replace: true` と `expected_manifest_digests`（`name -> manifest_digest`）を送る。指定時は置換対象名の欠落も含めて照合し、不一致は 409 `interpreter_mismatch` になる。`providers` は最大16件、offer 本文は 512 KiB 以下、`write` の省略は書き込み権限なしとして扱う（詳細は [Interpreter v2 §7](../../contracts/interpreter-v2.md#7-統合接続connect-start-version-3)）。
@@ -292,7 +292,7 @@ Rust SDK は `Client::interpreter_list`・`interpreter_describe`・`interpreter_
 
 アクセスコードは60秒・単回。access tokenは最長10分、refresh tokenの系列は初回発行から最長30日。token endpoint `POST /app/v1/oauth-token` はJSONで `grant_type=authorization_code`（`client_id`、`code`）または `grant_type=refresh_token`（`client_id`、`refresh_token`）を受け取る。応答は `token_type=Bearer`、`access_token`、`refresh_token`、`expires_in`（秒）、`scope`、`client_id`。
 
-refresh tokenは使用のたびに回転する。timeout・suspend・ノード再起動で応答を取りこぼしたクライアントは手元のtokenで再試行するため、消費から120秒以内の再送は同じ系列の再試行として扱い、系列を失効させずに新しい組を発行する。120秒を超えた消費済みrefresh tokenの再送は再利用とみなし、その系列のaccess tokenとrefresh tokenを失効させる。有効期限内の消費済みコードの再送は、そのコードが発行した系列を失効させる。消費、ローテーション、再利用時の失効は発行ノードのDBトランザクションで処理する。App APIとSubscribeは資格情報の期限と現在のgrantを検査する。
+refresh tokenは使用のたびに回転し、消費済みrefresh tokenは一切再受理しない。消費済みrefresh tokenの再提示は再利用とみなし、その系列（token family）のaccess tokenとrefresh tokenを即時失効させる。クライアントは消費済みtokenを自動再送しない。有効期限内の消費済みコードの再送も、そのコードが発行した系列を失効させる。消費、ローテーション、再利用時の失効は発行ノードのDBトランザクションで処理する。App APIとSubscribeは資格情報の期限と現在のgrantを検査する。
 
 grant は読み取り/書き込みの対象 kind（`read` / `write`、`write` は省略可）と、`provide_patterns` / `call_patterns` で構成する。所有者は管理プレーンの `change-grants` で縮小・失効・失効復帰（grant 変更は R2 所有者署名）を行える。一般アプリは本文なしの `revoke-self` で自分の grant と OAuth 系列を失効できる。bootstrap admin app と `admin.secret` は廃止し、管理プレーンの `apps` に内部管理アプリは現れない。旧 admin app 行は起動時に失効・grant 初期化され、再起動しても復活しない。grant の拡大には改めて所有者の承認を要する。
 

@@ -797,3 +797,48 @@ App API に追加された同期フロンティアと、クライアントのエ
 - `ReadView`・`SaveResult`・`ConflictView` にJSONからの復号を追加し、`Client::get_view`・`get_view_read_only`・`save_result`・`query_views*`・`conflicts`・`inspect` を追加した。旧ノードの欠落 `body_update_id` は `None`、表示専用ビューの欠落 `edit_token` は `EditToken::none()`、receipt の `view_error` / `conflicts_omitted` も保持する。既存の `call` / `get` / `save` / `query` は JSON 値を返す経路として残した。[app_view.rs](../../crates/protocol/src/app_view.rs)・[view.rs](../../crates/client/src/view.rs)
 - 監査: App API のうち `conflicts`・`inspect` はクライアントの型付きメソッドが無かったため追加した。`original-prepare` / `original-commit`、`identity` / `capabilities`、管理操作は引き続き汎用 `call` 経由で利用できる（Android FFI のエラーコード `http_<status>` は維持）。
 - 検証: `cargo fmt --all -- --check`、`cargo clippy -p harmion-protocol -p harmion-client -p harmion-node -p harmion-net-native -p harmion-sdk-native -p mote -p mote-hud -p harmion-wiki-server -p harmion-admin --all-targets --offline -- -D warnings -A deprecated`、`cargo test -p harmion-protocol -p harmion-client -p harmion-node -p harmion-net-native -p harmion-sdk-native -p mote -p mote-hud -p harmion-wiki-server -p harmion-admin --offline` が成功。frontier 統合テストで型付き取得・待機と `frontier_epoch_mismatch` / `not_found` / `frontier_capacity` などのコード保持を、App HTTPS テストで型付き get/save/query/conflicts/inspect を確認した。
+
+### R79 — Interpreter v2 の契約適合と一斉移行
+
+確認日: 2026-12-30。`feat/interpreter-v2` を `main` へ合流（マージ `955f6cb`）し、Interpreter を v2 契約へ移行した。R52〜R55・R64・R74 は v1 時点の記録としてそのまま残し、v2 の根拠は本項と [interpreter-v2.md](../../contracts/interpreter-v2.md) に置く。
+
+- 契約: capability 委譲（呼び出し元は `input` だけを渡し、Provider は登録元アプリの資格情報と `reads` で読む）、`provide_patterns`/`call_patterns` の対称なパターン認可、`reads ⊆ Read<Filter>` の検査、`revoked` tombstone と `expected_manifest_digest` 付き R2 承認、統合接続 v3、単一 WS 多重化・`manifest_digest` 束縛・drain/detach・`displays[]`・`interpreter-watch` を実装した。主なコミットは `c42d52b`・`328a7c7`・`631f39b`・`a827457`・`cfa0c00`・`4fffa8b`・`884cc33`・`ac3b2c5`・`073423b`・`62c6207`・`ef6811a`・`20a2102`・`8b23baa`。
+- 監査①②の修正: `77fad99`（v25→v26 移行・tombstone・プロトコル上限）、`c489e9a`（Provider キュー・watch 分離・チャンク検証・RefreshGate）、`4190da2`（GUI 表示・同時実行上限・wiki-server/LSP ライフサイクル）を入れた。`20a2102` は承認画面の制御文字・bidi 無害化、tombstone と置換の警告、Android 接続承認の `ApprovalActivity` への一本化と fail closed を行う。
+- 文書整合: [interpreter-v2.md](../../contracts/interpreter-v2.md) の `tombstone` の有効条件、制御文字・bidi 制御文字の拒否範囲、Android 承認画面の委譲明示、[owner-auth.md](../core/owner-auth.md) の `audit_valid` 全チェーン検証、[app-api.md](../core/app-api.md) の OAuth 厳格単一回転と owner-enroll bootstrap 条件を実装に合わせた。経緯は [2026-12-30-interpreter-v2-and-audit-hardening.md](2026-12-30-interpreter-v2-and-audit-hardening.md) に記録した。
+- 検証根拠: `main` 合流時点（2026-12-30）のベースラインは Rust 1,993 passed / 1 skipped、Android 602 passed、doc-links 995。契約まわりは [crates/protocol/src/interpreter.rs](../../crates/protocol/src/interpreter.rs) の単体テスト、[crates/net-native/tests/connect_flow.rs](../../crates/net-native/tests/connect_flow.rs) の統合接続、[crates/store-sqlite/tests/interpreter.rs](../../crates/store-sqlite/tests/interpreter.rs) の v26 移行テスト、[apps/wiki-server/src/provider.rs](../../apps/wiki-server/src/provider.rs) の built-in Provider テスト、[android/app/src/test/java/org/harmion/android/ui/InterpreterAdminTest.kt](../../android/app/src/test/java/org/harmion/android/ui/InterpreterAdminTest.kt)・`FormatTest`・`ApprovalLauncherTest` で確認した。
+
+### R80 — Sync / iroh / Worker DO の敵対的監査修正
+
+確認日: 2026-12-30。同期・接続・Cloudflare DO の指摘を修正した。
+
+- Worker DO 入口（`e549428`）: frame の署名検証を `active_member` の評価より先に行い、未認証の Data frame が membership 評価を駆動しないようにした。durable pin の解決を先にし、pin 不在は 403、storage 失敗は 503。`storage.sync()` は失敗時に schema token を回転させるヘルパーへ集約し、challenge 消費後の flush と部分コミット時の flush を `finally` で保証した。
+- DO storage / outbound（`fbb5fc8`）: outbound の peer 列挙・対象解決で storage/corrupt log の失敗を伝播し、退役・非 `SignedHttps`・期待された不参加だけをスキップする。DDL 初期化を含む書き込みは `wrote` として flush する。読み取り専用コマンドと `OriginalOffer`/`OriginalList`/`OriginalChunk` は書き込みとして扱わない。
+- iroh ALPN と接続上限（`bd6330a`）: 現行は `harmion/peer/2` を優先し、旧ノード向けに `harmion/peer/1` へフォールバックする。v2 は1接続を複数交換に再利用し、v1 は1接続1交換で閉じる。接続上限・再試行・スケジューラの直列化も整理した。
+- 検証根拠: [crates/worker/tests/worker_store.rs](../../crates/worker/tests/worker_store.rs)、[crates/net-native/tests/iroh_sync.rs](../../crates/net-native/tests/iroh_sync.rs)・`transport_reuse.rs`・`sync_capacity.rs`、[crates/runtime/tests/lifecycle.rs](../../crates/runtime/tests/lifecycle.rs)。文書は [cloudflare.md](../core/cloudflare.md) と [peer-v1.md](../../contracts/peer-v1.md) を更新した。
+
+### R81 — セキュリティ監査修正（OAuth・owner-enroll・監査・DoS）
+
+確認日: 2026-12-30。`0c19991` で Security 監査の指摘を修正した。
+
+- OAuth refresh token は厳格単一回転へ変更した。消費済み token の再提示は family 全体を即時失効させ、120 秒以内の再送を受理する猶予を削除した。refresh の期限・client・grant 検査の順序も見直した。クライアントは消費済み token を自動再送しない。
+- 管理プレーンの `owner-enroll` bootstrap は `enforce=0` かつ credential 0件のときだけ許可した。restore 後（`enforce=1`・0件）は offline 再登録専用とし、未署名の管理プレーン登録を拒否する。
+- `owner_audit` は genesis から全チェーンを検証し、表示一覧は最新32件に限るようにした。未認証公開エンドポイント（`oauth-token`・`connect-*`）は認証済み App API と別のスロットにし、本文読み取りに30秒のタイムアウトを設けた。
+- 検証根拠: [crates/net-native/tests/management_auth.rs](../../crates/net-native/tests/management_auth.rs)、[crates/net-native/tests/app_resume.rs](../../crates/net-native/tests/app_resume.rs)、[crates/store-sqlite/tests/owner.rs](../../crates/store-sqlite/tests/owner.rs)、[crates/store-sqlite/tests/connect.rs](../../crates/store-sqlite/tests/connect.rs)。文書は [app-api.md](../core/app-api.md) と [owner-auth.md](../core/owner-auth.md) を更新した。
+
+### R82 — Android 監査修正（single-flight refresh・ハンドル解放・WorkManager）
+
+確認日: 2026-12-30。`8bc35ca`・`e3e5d8b` で Android SDK とアプリの指摘を修正した。
+
+- SDK refresh: 認証主体（cluster・node・client）ごとのプロセス横断 Mutex で単一飛行にし、refresh 前に TokenStore を読み直して他セッションが更新済みならその値を採用する。TokenStore は IO スレッドで同期 commit する。
+- ハンドル: native client・購読・キャッシュのハンドルを `SessionResource` として登録し、フロー終了時に購読解除→キャッシュ close→client close の順で冪等に解放する。セッション close 時は残りをまとめて解放し、キャンセル・失敗経路でもリークしない。
+- アプリ: 状態ポーリングを 2秒→10秒→30秒へ適応し、WorkManager の制約を Wi-Fi のみ/非従量制/ローミング/バッテリーで具体化した。ネットワーク復帰・アプリ接続の同期トリガは設定スイッチを尊重し、同期ポリシー更新の失敗は次回に再試行する。KeepAlive は表示状態の `distinctUntilChanged` で単一更新にした。
+- 検証根拠: `android/sdk` の `SessionRefreshTest`・`TokenStoreTest`・`SessionRecoveryTest`、`android/app` の `StatusPollingTest`・`SyncSchedulerTest`・`SyncTriggersTest`。文書は [node/design.md](../apps/node/design.md) を更新した。
+
+### R83 — Folio Desktop の保存・競合修正と `editor_proof/` 分割
+
+確認日: 2026-12-30。`521654f` で保存・競合リロード・スナップショットカーソル・メタデータ上書きの不具合を修正し、`3b6b312` で `editor_proof` を分割した。
+
+- 競合リロード: 「読み直す」は新しい revision に加え、同一 revision でもサーバ内容が保存済みと異なっていれば install する。同一 revision かつ未変更のときだけ「新しい版が見つかりません」とする。
+- 保存・メタデータ: 競合 receipt で下書きの base revision を保持し、表題・タグ・別名・形式・言語・extra を含む保存済みメタデータを更新する。結果不明の再送は同じ `request_id` を使い、既存他端末のメタデータ上書きを防ぐ。スナップショットカーソルと購読の不具合も修正した。
+- 構成: `editor_proof.rs` から `editor_proof/embed/{attachment,body,page,widgets}.rs` と `editor_proof/table.rs` を分離した。
+- 検証根拠: [apps/wiki-gui/src/folio/tests/mod.rs](../../apps/wiki-gui/src/folio/tests/mod.rs)、[apps/wiki-gui/src/source/tests.rs](../../apps/wiki-gui/src/source/tests.rs)、[apps/wiki-server/src/store/tests.rs](../../apps/wiki-server/src/store/tests.rs)。文書は [folio/status.md](../apps/folio/status.md) を更新した。

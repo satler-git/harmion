@@ -2,10 +2,10 @@
 
 状態: 実装済み（Android SDK データプレーンのみ暫定例外）
 対象: ノード管理（管理プレーン、所有者認証、アプリ認可、トランスポート、CLI/TUI、Android、遠隔ノード）
+最終更新: 2026-12-30
+正となる実装: [apps/cli](../../apps/cli)、[crates/node](../../crates/node)、[crates/protocol/src/management.rs](../../crates/protocol/src/management.rs)、[crates/net-native/src/management.rs](../../crates/net-native/src/management.rs)、[apps/daemon](../../apps/daemon)
 
 実装状況: 管理プレーン/UDS/SSHブリッジ、CLI/TUI、アプリ認可の新tokenフロー、管理プロトコルの購読・進捗通知・キャンセル、TUIの検索・属性/kind編集・merge/delete/keep/restore・監査表示、Androidのin-process管理、admin.secretの廃止と旧ノード移行を実装済み。Android SDKデータプレーンだけは別UID制約のため暫定pinned loopback HTTPSを残す。
-最終更新: 2026-12-24
-正となる実装: [apps/cli](../../apps/cli)、[crates/node](../../crates/node)、[crates/protocol/src/management.rs](../../crates/protocol/src/management.rs)、[crates/net-native/src/management.rs](../../crates/net-native/src/management.rs)、[apps/daemon](../../apps/daemon)
 
 管理 Web アプリ、管理用 loopback HTTPS、アプリのブラウザ OAuth を廃止し、所有者専用の管理プレーンと Unix Domain Socket（UDS）を中心に組み直す。所有者認証の SSH assertion、監査、回復、membership、Peer の TLS、Cloudflare の別系統は維持する。
 

@@ -73,7 +73,7 @@ record形式と上限の不一致は停止する。Statusの独立Python fixture
 
 transportの区別はschema v4 / 登録JSON v2で追加した。現在の登録JSON v3は署名検証鍵と共通の初期信頼証明も持つ。`binding.transport`は`https`（certificate/endpoint）または`iroh`（endpoint_id/relay_url）。daemonから新しいpeer.jsonを取得する。既存SQLiteのv3証明書登録はTLS鍵として移行する。同じbytesでもTLS証明書とiroh公開鍵を混同しない。既存Node IDへの別鍵差替えは拒否する。
 
-irohはALPN `harmion/peer/1`で、1接続の最初の双方向streamにHPQ要求、HPS応答を1つずつ送る。各方向のFINがframe境界。既存codecとサイズ上限を共用し、接続のremote Endpoint IDと承認済み鍵を照合する。不正encoding/未承認の場合は接続を閉じる。呼出し側は期限付きで失敗し、保存が成功したか不明なら同じページを再送する。
+irohは現行接続でALPN `harmion/peer/2` を優先し、旧ノード向けに `harmion/peer/1` を受ける。サーバは両方のALPNを提示し、クライアントも `harmion/peer/2` を主、`harmion/peer/1` を追加として交渉する。現行ノード同士は `harmion/peer/2` になり、旧ノードが `harmion/peer/1` だけを提示した場合に限りv1にフォールバックする。どちらのALPNでもない交渉結果は拒否する。`harmion/peer/2` は1接続を複数の交換に再利用し、1交換ごとに独立した双方向stream上で従来どおりHPQ要求とHPS応答を1往復送る（各方向のFINがframe境界）。`harmion/peer/1` は1接続1交換の旧プロトコルで、最初の交換の後、双方とも次回は新しい接続を開く。既存codecとサイズ上限を共用し、接続のremote Endpoint IDと承認済み鍵を照合する。不正encoding/未承認の場合は接続を閉じる。呼出し側は期限付きで失敗し、保存が成功したか不明なら同じページを再送する。
 
 TLS型を含まない`PeerTransport`を介して同じ固定highラウンドを実行する。pull応答保存時もtransaction内で有効なPeer登録を再検査する。irohのIP/portは参加資格の根拠にせず、Endpoint IDへの探索結果として扱う。
 

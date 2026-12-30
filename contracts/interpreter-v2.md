@@ -3,6 +3,7 @@
 状態: 設計（実装済み v2.3）
 対象: Harmion ノード内の Interpreter 登録・発見・呼び出し仲介・Provider 接続・認可（v2）
 最終更新: 2026-12-30
+正となる実装: [crates/node/src/interpreter](../crates/node/src/interpreter)、[crates/net-native/src/interpreter](../crates/net-native/src/interpreter)、[crates/protocol/src/interpreter.rs](../crates/protocol/src/interpreter.rs)、[apps/wiki-server/src/provider.rs](../apps/wiki-server/src/provider.rs)
 参照: `docs/core/requirements.md`、`docs/core/app-api.md`、`docs/core/node-management.md`、`docs/core/owner-auth.md`、`contracts/interpreter-v1.md`
 
 この文書は、Harmion ノード内で Interpreter の登録・発見・呼び出しを仲介する v2 契約を定める。
@@ -84,7 +85,7 @@ Provider 登録は以下の 5 状態をとる。
    * その `name` に `approved` 登録も、有効な `revoked` tombstone も存在しない（未占有の新規登録。`unregistered` / `superseded` 履歴のみの場合は未占有とみなす）。
    * 同一アプリがすでにその `name` の `approved` 登録を所有している（自己更新）。
 3. **他アプリ占有名の置換は管理プレーン R2 必須**: すでに別アプリが `approved` で占有している `name` へ登録した場合は `pending` として作成され、既存の `approved` 登録を上書きしない。所有者が管理プレーンの `interpreter-approve`（R2、SSH 署名必須、`replace: true` および `expected_manifest_digest` 明示）で承認したときだけ、既存登録を `superseded` にし新登録を `approved` にする。
-4. **`revoked` tombstone（自動復活の防止）**: 所有者が管理プレーンの `interpreter-revoke`（R2）で停止した `name` には tombstone が立つ。tombstone が有効なあいだは、同一アプリ・別アプリを問わずその `name` への `interpreter-register` は自動承認されず **必ず `pending`** となる。所有者が管理プレーンの `interpreter-approve`（R2、`expected_manifest_digest` 明示）で再承認した時点で tombstone が解除され、`approved` になる。
+4. **`revoked` tombstone（自動復活の防止）**: 所有者が管理プレーンの `interpreter-revoke`（R2）で停止した `name` には tombstone が立つ。tombstone は同名に `approved` 登録が存在する間は有効でなく、古い `revoked` 行が残っていても `tombstone` は `false` になる。tombstone が有効なあいだは、同一アプリ・別アプリを問わずその `name` への `interpreter-register` は自動承認されず **必ず `pending`** となる。所有者が管理プレーンの `interpreter-approve`（R2、`expected_manifest_digest` 明示）で再承認した時点で tombstone が解除され、`approved` になる。
 5. **`provider_id` の再利用規則**: 同一アプリが自身の `approved` または `pending` 登録を更新する場合のみ、同じ `provider_id` を維持する。`unregistered` / `superseded` / `revoked` になった登録の `provider_id` は再利用せず、再登録時は新しい `provider_id` を採番する。また `superseded` / `unregistered` / `revoked` は TUI の承認受信箱に出さず、直接承認もできない。
 
 ### 2.5 操作ごとの主体・権限・可視性
@@ -166,11 +167,12 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 
 * `contract_version`: `2` 固定。
 * `name`: §2.1 の階層名前空間。
-* `title`: 1〜128 バイトの UTF-8（制御文字不可）。
-* `description`: 1〜2048 バイトの UTF-8。LSP Hover や MCP のツール説明にそのまま使用する。外部通信・LLM 利用・課金・非決定性がある場合はここに明記する。
-* `reads`: 重複なしの kind 名配列（0〜64 個。入力のみで Harmion データを読まない計算は空配列 `[]` を許容）または `["*"]`。§2.3 のとおり申告値であり、アプリの `Read<Filter>` の部分集合であることをノードが検査する。
+* `title`: 1〜128 バイトの UTF-8（制御文字と Unicode bidi 制御文字は不可）。
+* `description`: 1〜2048 バイトの UTF-8（制御文字と Unicode bidi 制御文字は不可）。LSP Hover や MCP のツール説明にそのまま使用する。外部通信・LLM 利用・課金・非決定性がある場合はここに明記する。
+* `reads`: 重複なしの kind 名配列（0〜64 個。入力のみで Harmion データを読まない計算は空配列 `[]` を許容）または `["*"]`。各 kind 名は制御文字と Unicode bidi 制御文字を含まない。§2.3 のとおり申告値であり、アプリの `Read<Filter>` の部分集合であることをノードが検査する。
 * `input_schema` / `output_schema`: JSON Schema object（各符号化後 64 KiB 以下）。ノードは JSON object であることと上限のみ検査し、スキーマの解釈・バリデーションはクライアント／Provider 側の責務とする。
-* `examples`: 省略可（最大 8 件）。各要素は `summary`（1〜256 バイト）と `input`（JSON）。
+* `examples`: 省略可（最大 8 件）。各要素は `summary`（1〜256 バイト、制御文字と Unicode bidi 制御文字は不可）と `input`（JSON）。
+* **表示テキストの安全検査**: ノードは制御文字（C0/C1）と Unicode bidi 制御文字（U+061C、U+200E/U+200F、U+202A〜U+202E、U+2066〜U+2069、U+2028/U+2029）を、manifest の `title`・`description`・`examples[].summary`・`reads` の kind 名、grant の `read`/`write` filter の kind 名、RPC の `method` 名に含めて拒否する。TUI/CLI/Android の表示は、保存済みの旧値も含めて改めて無害化する。
 * `max_concurrency`: 省略可（1〜32、既定 8）。ノードはこの値を超えて同一 `provider_id` へ並行 `invoke` しない。
 * `default_timeout_ms` は設けない。タイムアウトは呼び出しごとの `timeout_ms`（§4.3）で指定し、manifest に既定値を持たせない。
 * `runtime`: 省略可の識別・デバッグ用メタデータ（`kind`: `"external_process" | "systemw_wasm"`、`instance_id`: 任意文字列 1〜128 バイト）。アプリによる自己申告であり、ノードは検証しない。セキュリティ保証と誤認されやすい隔離フラグ（`network_isolated` 等）は設けない。
@@ -457,7 +459,7 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 
 管理操作は App API ではなく管理プレーン（UDS / SSH stdio / Android in-process）で提供する。R2 操作は `enforce=1` で所有者 SSH 署名（SSHSIG）と `owner_audit` 記録を必須とする。
 
-* `interpreter-list` / `interpreter-describe`（R0）: 全アプリ・全状態（`pending` / `approved` / `superseded` / `unregistered` / `revoked`）と接続状態、`owner_app_id` / `owner_app_name`（OAuth クライアントを持たないアプリでは `null` 許容、表示側は `app_id` 短縮へフォールバック）、および名前ごとの tombstone 状態を返す。管理プレーンの `interpreter-list` は `{"providers": [...], "tombstones": ["..."]}` を返し、各 Provider 項目と `interpreter-describe` の結果に `tombstone`（その登録が `revoked` か）を含める。管理プレーンの `interpreter-describe` で `name` を指定した場合は、その名前の `approved` 登録を優先して代表 1 件を返し、該当する `approved` が存在しない場合は作成時刻が最新の登録 1 件を返す。
+* `interpreter-list` / `interpreter-describe`（R0）: 全アプリ・全状態（`pending` / `approved` / `superseded` / `unregistered` / `revoked`）と接続状態、`owner_app_id` / `owner_app_name`（OAuth クライアントを持たないアプリでは `null` 許容、表示側は `app_id` 短縮へフォールバック）、および名前ごとの tombstone 状態を返す。管理プレーンの `interpreter-list` は `{"providers": [...], "tombstones": ["..."]}` を返し、各 Provider 項目と `interpreter-describe` の結果に `tombstone`（その名前の有効な tombstone が立っているか。同名の `approved` 登録が存在する間は、古い `revoked` 行が残っていても `false`）を含める。`tombstones` 配列も有効な tombstone 名だけを列挙する。管理プレーンの `interpreter-describe` で `name` を指定した場合は、その名前の `approved` 登録を優先して代表 1 件を返し、該当する `approved` が存在しない場合は作成時刻が最新の登録 1 件を返す。
 * `interpreter-approve`（R2）: `{"provider_id": "hex32", "expected_manifest_digest": "hex32", "replace": false}`。
   * `pending` のみ対象（`superseded` / `unregistered` / `revoked` は不可）。
   * `pending` 以外の状態（すでに `approved` 等）に対する `interpreter-approve` は冪等成功とせず、409 `interpreter_not_approved` で拒否する。
@@ -466,9 +468,10 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
   * 対象名に `revoked` tombstone がある場合は TUI で「過去に revoke された名前の再許可」を明示表示し、承認成功時に tombstone を解除する。
   * 登録元アプリの現行 `provide_patterns` と `reads ⊆ Read<Filter>` を再検査する。
 * `interpreter-revoke`（R2）: `{"provider_id": "hex32"}`。登録を `revoked` にし、その `name` に tombstone を立て、実行中 attach へ `interpreter.detached`（`reason: "revoked"`, `draining: false`）を送って即時停止する。
-* **承認画面の委譲明示**: TUI / CLI の `connect-approve` および `change-grants` でワイルドカードパターン（`wiki/*` や `*`）を含む `provide_patterns` / `call_patterns` を承認する際、次を明示表示する。
+* **承認画面の委譲明示**: TUI / CLI の `connect-approve`・`change-grants` および Android の接続承認画面（`ApprovalActivity` / Apps 画面）でワイルドカードパターン（`wiki/*` や `*`）を含む `provide_patterns` / `call_patterns` を承認する際、次を明示表示する。
   * `provide_patterns`: 「この名前空間に将来追加・更新される Provider を追加承認なしで提供可能にする」
   * `call_patterns`: 「この名前空間に将来追加される Provider を含め、各 Provider の登録元アプリが持つ `Read<Filter>` の範囲から算出された出力の受け取りを許可する」
+  * Android は接続承認を `ApprovalActivity` に統一し、Apps 画面は検証済み grant を持つ pending だけ承認画面を開ける。承認画面は tombstone の再許可と既存占有名の置換を警告し、Interpreter 一覧を取得できない場合は承認せず fail closed する。Provider の title・description・owner 名などの untrusted テキストは表示前に無害化する。
 * **OAuth クライアントの grant 拡大**: 既存 OAuth クライアントの grant 拡大は、アプリからの再接続要求（`connect-start`）に対する所有者の `connect-approve` を経由する。`/app/v1/oauth-token` の認可コード交換・refresh は既存 grant の資格情報を発行するだけで、grant を拡大しない。
 * **`connect-approve` の `expected_manifest_digests`**: 置換を伴う承認で `expected_manifest_digests` を指定した場合、置換対象名のエントリが欠落していても 409 `interpreter_mismatch` として拒否する（未検証の置換を許可しない）。
 
@@ -538,7 +541,7 @@ manifest は、Folio エディタ（`wiki-lsp` の補完・Hover・Signature Hel
 ### 10.2 動的登録・manifest 更新ごとに R2 再承認を求めない理由
 
 * **対話 R2 原則（D-67）との両立**: Harmion の管理プレーンは完全非対話の R2 を許さない。`systemw` がインスタンスを追加・更新するたび、あるいは LSP/MCP 用の `description` や `examples` を微修正するたびに R2 署名を求めると、二重承認となり動的ホスト運用が破綻する。
-* **委任の境界と安全弁**: `Provide<Pattern>` / `Call<Pattern>` の付与時点で当該名前空間の運用を委任する（TUI 承認時に明示表示）。そのうえで、① `reads` が現行 `Read<Filter>` を超える無断権限拡大はノードが拒否、② 他アプリ占有名の置換（`replace`）と `revoked` tombstone からの復活は `expected_manifest_digest` 付き R2 承認を必須化、③ `attach` に `manifest_digest` を結合し更新時は旧 generation を drain/detach、④ manifest を読んで呼ぶクライアント（MCP・Folio 等）は `provider_id` と `manifest_digest` を必ずピン留めする規約で古いスキーマ呼び出しを防ぐ。
+* **委任の境界と安全弁**: `Provide<Pattern>` / `Call<Pattern>` の付与時点で当該名前空間の運用を委任する（TUI/CLI/Android 承認時に明示表示）。そのうえで、① `reads` が現行 `Read<Filter>` を超える無断権限拡大はノードが拒否、② 他アプリ占有名の置換（`replace`）と `revoked` tombstone からの復活は `expected_manifest_digest` 付き R2 承認を必須化、③ `attach` に `manifest_digest` を結合し更新時は旧 generation を drain/detach、④ manifest を読んで呼ぶクライアント（MCP・Folio 等）は `provider_id` と `manifest_digest` を必ずピン留めする規約で古いスキーマ呼び出しを防ぐ。承認時の委任と tombstone 警告は TUI/CLI と Android の両方で表示する。
 
 ### 10.3 `watermark` とノード内キャッシュを必須化しない理由
 
