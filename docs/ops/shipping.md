@@ -31,7 +31,7 @@
 | Android SDK | Gradle library | リポジトリ内の `project(":sdk")` | AAR 配布なし |
 | Worker | `wrangler deploy` | [deploy-worker.yml](../../.github/workflows/deploy-worker.yml)（build → deploy → smoke） | 実装済み |
 | Nix | devShells + `packages` | `nix build` / flake | 実装済み |
-| CI | GitHub Actions | ci / cache-native / release-android / nightly-android / nightly-deps / deploy-worker / third-party-notices | 実装済み |
+| CI | GitHub Actions | ci / cache-native / release-native / release-android / nightly-android / nightly-deps / deploy-worker / third-party-notices | 実装済み |
 | 秘密 | 1Password（keystore）+ リポジトリ直下の平文 | CI から `OP_SERVICE_ACCOUNT_TOKEN` で参照 | 平文が残る |
 
 補足:
@@ -105,13 +105,15 @@ versionName=0.2.0
 
 ### 3.3 リリースノート
 
-- `git-cliff` などで conventional commit から生成する。レーンごとに path で filter する（`android/mote/**` など）。
+- native: `v*` タグ時に [release-native.yml](../../.github/workflows/release-native.yml) が [generate-release-notes.py](../../scripts/generate-release-notes.py) を実行し、リリースノート用の GitHub Release を自動作成する。バイナリは添付しない（配布は Cachix + `harmion-update` のまま）。スクリプトは conventional commit を分類し、`v*` タグの到達可能な祖先から直前の native タグを semver 降順で自動解決する。候補は `^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$` に一致するものだけで、Android の `node-v*` / `mote-v*` / `folio-v*` や `*-nightly.*` は除外する。安定版は直前の安定版、RC は直前の安定版または RC と比較する。
+- Android: `gh release create --generate-notes` でノートを生成し、Release asset に APK と `mapping.txt` / `SHA256SUMS` / `cert-sha256.txt` を添付する。
 - 必ず次を含める。
-  - 版、タグ、commit SHA
+  - 版、タグ、commit SHA（native は short / full と比較範囲、Full Changelog リンク）
+  - native の導入コマンド（`harmion-update --version <tag>`）
   - 成果物と SHA-256
   - Android: `versionCode`、署名証明書の SHA-256
   - 互換性: contract / protocol の版（`contracts/*-v1.md`）、必要なら Worker の版
-- RC は `vX.Y.Z-rc.N` / `<app>-vX.Y.Z-rc.N`。`harmion-update --version vX.Y.Z-rc.N` で先に試せる。
+- RC は `vX.Y.Z-rc.N` / `<app>-vX.Y.Z-rc.N`。native は `-rc.` のとき `release-native.yml` が `--prerelease` を付ける。`harmion-update --version vX.Y.Z-rc.N` で先に試せる。
 
 ## 4. ブランチとリリースフロー
 
@@ -188,10 +190,10 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 ### 5.3 release（タグ）
 
 - タグの prefix でレーンを判定する。
-- native: 成果物を GitHub Release に載せない。タグ時に `nix build .#default` を Cachix へ push し、利用者は `harmion-update` で flake から入れる（[cache-native.yml](../../.github/workflows/cache-native.yml)）
+- native: バイナリは GitHub Release に添付しない（配布は Cachix + `harmion-update` のまま）。タグ時に [cache-native.yml](../../.github/workflows/cache-native.yml) が `nix build .#default` を Cachix へ push し、利用者は `harmion-update` で flake から入れる。同じ `v*` タグで [release-native.yml](../../.github/workflows/release-native.yml) がリリースノート用の GitHub Release を自動作成する。既存の同名 Release がある場合は上書きせず失敗する。
 - Android: manifest の matrix → JNI ビルド → Gradle → 署名 → `apksigner verify` → Release
 - Worker: build → prod 承認 → deploy → smoke → 必要なら前 version へ rollback
-- 同じタグの再実行は「成果物の再作成」まで。Release asset の上書きはしない。
+- 同じタグの再実行は「成果物の再作成」まで。Release asset の上書きはしない。native の Release も既存なら作成しない。
 - attestation（`actions/attest-build-provenance` 等）は **未実装**。どの workflow も生成していない。
 
 ### 5.4 nightly / weekly
@@ -241,10 +243,10 @@ PR では Cachix への **push をしない**（fork PR に token を渡さな�
 
 **配布**
 
-- `nix build .#default` の成果物を `harmion-update` が `~/.local/bin` に、desktop ファイルとアイコンを `~/.local/share/applications` / `~/.local/share/icons/hicolor/scalable/apps` に symlink する。GitHub Release の native バイナリは作らない。
+- `nix build .#default` の成果物を `harmion-update` が `~/.local/bin` に、desktop ファイルとアイコンを `~/.local/share/applications` / `~/.local/share/icons/hicolor/scalable/apps` に symlink する。GitHub Release に native バイナリは添付しない（配布は Cachix + `harmion-update` のまま）が、`v*` タグ時に [release-native.yml](../../.github/workflows/release-native.yml) がリリースノート用の GitHub Release を自動作成する。
 - `nix build .#harmiond` / `.#harmion` / `.#mote` / `.#mote-hud` / `.#folio-desktop` / `.#wiki-server` / `.#wiki-lsp` / `.#notes-import` を個別にも使える。
 - Release 用の静的バイナリが必要になったら、そのときだけ `harmion-static`（musl）を追加する。今は作らない。
-- native のタグは GitHub のタグ（`vX.Y.Z`）と Cachix のビルドキャッシュで表現する。native の attestation は実装していない（配布が flake のみのため）。Android の APK の attestation も未実装。
+- native のタグは GitHub のタグ（`vX.Y.Z`）と Cachix のビルドキャッシュで表現し、GitHub Release にはリリースノートだけを載せる。native の attestation は実装していない（配布が flake のみのため）。Android の APK の attestation も未実装。
 
 **systemd**
 
@@ -602,7 +604,7 @@ jobs:
 
 ### A.3 native cache / Worker deploy
 
-native は GitHub Release を作らない。タグ時に `.#default` を Cachix に載せ、`harmion-update` のビルドを速くする。
+native のバイナリは GitHub Release に添付しない（配布は Cachix と `harmion-update` のまま）。タグ時に `.#default` を Cachix に載せて `harmion-update` のビルドを速くし、[release-native.yml](../../.github/workflows/release-native.yml) がリリースノート用の GitHub Release を自動作成する。
 
 ```yaml
 name: cache-native
