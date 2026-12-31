@@ -1,6 +1,6 @@
 //! OAuth credentials and client construction for the Harmion MCP server.
 //!
-//! Tokens live only in `<state_dir>/credentials.json` (mode 0600, owner-only
+//! Tokens live only in `<state_dir>/mcp-credentials.json` (mode 0600, owner-only
 //! directory). They are never written to logs, status output or errors.
 //! Access tokens are short lived and refresh tokens rotate on every use, so
 //! every component that may refresh resolves credentials through the
@@ -17,13 +17,14 @@ use std::{
 use harmion_client::protocol::{self, ConnectionInfo, FilterSpec};
 use harmion_client::{
     Client, CredentialSource, Error as ClientError, OAuthTokens, ProtectedDir, RefreshGate,
-    StoredCredential, parse_scope,
+    StoredCredential, encode_reauth_marker, parse_scope, reauth_marker_matches,
 };
 use serde::{Deserialize, Serialize};
 
-pub const CREDENTIALS_FILE: &str = "credentials.json";
+pub const CREDENTIALS_FILE: &str = "mcp-credentials.json";
 pub const CONNECTION_FILE: &str = "connection.json";
-pub const CREDENTIALS_LOCK: &str = "credentials.lock";
+pub const CREDENTIALS_LOCK: &str = "mcp-credentials.lock";
+pub const CREDENTIALS_REAUTH_FILE: &str = "mcp-credentials.reauth";
 const CREDENTIALS_VERSION: u32 = 1;
 const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 /// Refresh shortly before the node would reject the access token.
@@ -34,7 +35,7 @@ pub fn shared_refresh_gate() -> RefreshGate {
     RefreshGate::shared()
 }
 
-/// Reads and writes `<state_dir>/credentials.json` for [`RefreshGate`]. The
+/// Reads and writes `<state_dir>/mcp-credentials.json` for [`RefreshGate`]. The
 /// gate reloads on every entry, so a rotation performed by another component
 /// is adopted without presenting the old refresh token again.
 #[derive(Clone, Debug)]
@@ -58,13 +59,67 @@ impl CredentialSource for FileCredentialSource {
         })
     }
 
-    fn save(&self, tokens: &OAuthTokens) -> Result<(), ClientError> {
+    fn save(&self, expected: &StoredCredential, tokens: &OAuthTokens) -> Result<(), ClientError> {
         let mut credentials =
             Credentials::load(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        if credentials.client_id != expected.client_id {
+            return Err(ClientError::CredentialReplaced);
+        }
+        if credentials.refresh_token != expected.refresh_token {
+            let already_new = credentials.access_token == tokens.access_token
+                && credentials.refresh_token == tokens.refresh_token;
+            if !already_new {
+                return Err(ClientError::CredentialReplaced);
+            }
+            self.clear_reauth_required(expected)?;
+            return Ok(());
+        }
         credentials.apply_refresh(tokens.clone(), now_seconds());
         credentials
             .save(&self.dir)
+            .map_err(|_| ClientError::InvalidResponse)?;
+        let _ = self.clear_reauth_required(expected);
+        Ok(())
+    }
+
+    fn lock(&self) -> harmion_client::CredentialLockFuture<'_> {
+        let dir = self.dir.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let file = lock_credentials(&dir).map_err(|_| ClientError::InvalidResponse)?;
+                Ok(Box::new(file) as Box<dyn harmion_client::CredentialLock>)
+            })
+            .await
+            .map_err(|_| ClientError::InvalidResponse)?
+        })
+    }
+
+    fn lock_sync(&self) -> Result<Box<dyn harmion_client::CredentialLock>, ClientError> {
+        let file = lock_credentials(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        Ok(Box::new(file))
+    }
+
+    fn mark_reauth_required(&self, credential: &StoredCredential) -> Result<(), ClientError> {
+        let directory = ProtectedDir::open(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        directory
+            .replace(CREDENTIALS_REAUTH_FILE, &encode_reauth_marker(credential))
             .map_err(|_| ClientError::InvalidResponse)
+    }
+
+    fn clear_reauth_required(&self, _credential: &StoredCredential) -> Result<(), ClientError> {
+        let directory = ProtectedDir::open(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        directory
+            .remove(CREDENTIALS_REAUTH_FILE)
+            .map_err(|_| ClientError::InvalidResponse)
+    }
+
+    fn requires_reauth(&self, credential: &StoredCredential) -> Result<bool, ClientError> {
+        let directory = ProtectedDir::open(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        match directory.read(CREDENTIALS_REAUTH_FILE, 4096) {
+            Ok(bytes) => Ok(reauth_marker_matches(credential, &bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(ClientError::InvalidResponse),
+        }
     }
 }
 
@@ -77,20 +132,8 @@ pub fn credential_source(dir: &Path) -> Arc<FileCredentialSource> {
 /// owner-only like the credential file.
 pub fn lock_credentials(dir: &Path) -> Result<std::fs::File, String> {
     let path = dir.join(CREDENTIALS_LOCK);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    file.lock()
-        .map_err(|error| format!("cannot lock {}: {error}", path.display()))?;
-    Ok(file)
+    harmion_client::open_credential_lock(&path)
+        .map_err(|error| format!("cannot lock {}: {error}", path.display()))
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +232,9 @@ impl Credentials {
                     "cannot write {} (mode 0600): {error}",
                     dir.join(CREDENTIALS_FILE).display()
                 )
-            })
+            })?;
+        let _ = directory.remove(CREDENTIALS_REAUTH_FILE);
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -307,7 +352,13 @@ pub fn refresh_failure_message(dir: &Path, error: &ClientError) -> String {
     match error {
         ClientError::OAuth(code) if code == "invalid_grant" => reconnect,
         ClientError::Api(api) if api.status == 400 => reconnect,
-        ClientError::Transport | ClientError::Timeout => format!(
+        ClientError::ReauthenticationRequired
+        | ClientError::CredentialReplaced
+        | ClientError::ResponseLost => reconnect,
+        ClientError::Unreachable
+        | ClientError::Io(_)
+        | ClientError::Transport
+        | ClientError::Timeout => format!(
             "cannot reach the node token endpoint ({}); the saved credentials were not changed",
             dir.display()
         ),
@@ -414,7 +465,7 @@ mod tests {
         credentials.save(&directory.path).unwrap();
         let path = directory.path.join(CREDENTIALS_FILE);
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "credentials.json must be owner-only");
+        assert_eq!(mode, 0o600, "mcp-credentials.json must be owner-only");
         assert_eq!(Credentials::load(&directory.path).unwrap(), credentials);
         assert!(!format!("{credentials:?}").contains(ACCESS));
         assert!(!format!("{credentials:?}").contains(REFRESH));
@@ -485,5 +536,111 @@ mod tests {
             &ClientError::OAuth("invalid_grant".to_owned()),
         );
         assert!(message.contains("harmion-mcp connect"), "{message}");
+    }
+
+    #[test]
+    fn mcp_and_wiki_credentials_do_not_collide_in_the_same_node_directory() {
+        assert_eq!(CREDENTIALS_FILE, "mcp-credentials.json");
+        assert_eq!(CREDENTIALS_LOCK, "mcp-credentials.lock");
+        let directory = TempDir::new("separate-files");
+        let wiki_credentials = serde_json::json!({
+            "version": 1,
+            "client_id": "aa".repeat(32),
+            "access_token": "bb".repeat(32),
+            "refresh_token": "cc".repeat(32),
+            "expires_at": 1_000,
+            "scope": "read:all",
+        });
+        let wiki_path = directory.path.join("credentials.json");
+        fs::write(
+            &wiki_path,
+            serde_json::to_vec_pretty(&wiki_credentials).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&wiki_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut mcp_credentials = credentials();
+        mcp_credentials.client_id = "dd".repeat(32);
+        mcp_credentials.save(&directory.path).unwrap();
+        let _lock = lock_credentials(&directory.path).unwrap();
+        let source = FileCredentialSource::new(&directory.path);
+        let stored = source.load().unwrap();
+        assert_eq!(stored.client_id, "dd".repeat(32));
+        assert_eq!(stored.access_token, ACCESS.to_owned());
+        assert_eq!(stored.refresh_token, REFRESH.to_owned());
+        let wiki: serde_json::Value =
+            serde_json::from_slice(&fs::read(&wiki_path).unwrap()).unwrap();
+        assert_eq!(wiki["client_id"], "aa".repeat(32));
+        assert_eq!(wiki["access_token"], "bb".repeat(32));
+        assert!(directory.path.join("mcp-credentials.lock").exists());
+        assert!(!directory.path.join("credentials.lock").exists());
+    }
+
+    #[test]
+    fn mcp_marker_is_durable_and_cleared_by_a_new_connection() {
+        let directory = TempDir::new("mcp-marker");
+        let credentials = credentials();
+        credentials.save(&directory.path).unwrap();
+        let stored = StoredCredential {
+            client_id: credentials.client_id.clone(),
+            access_token: credentials.access_token.clone(),
+            refresh_token: credentials.refresh_token.clone(),
+        };
+        let source = FileCredentialSource::new(&directory.path);
+        source.mark_reauth_required(&stored).unwrap();
+        assert!(
+            FileCredentialSource::new(&directory.path)
+                .requires_reauth(&stored)
+                .unwrap()
+        );
+        let mut replacement = credentials;
+        replacement.refresh_token = "aa".repeat(32);
+        replacement.save(&directory.path).unwrap();
+        assert!(
+            !FileCredentialSource::new(&directory.path)
+                .requires_reauth(&StoredCredential {
+                    client_id: replacement.client_id.clone(),
+                    access_token: replacement.access_token.clone(),
+                    refresh_token: replacement.refresh_token.clone(),
+                })
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn mcp_save_rejects_a_replaced_connection() {
+        let directory = TempDir::new("mcp-replace");
+        let credentials = credentials();
+        credentials.save(&directory.path).unwrap();
+        let expected = StoredCredential {
+            client_id: credentials.client_id.clone(),
+            access_token: credentials.access_token.clone(),
+            refresh_token: credentials.refresh_token.clone(),
+        };
+        let source = FileCredentialSource::new(&directory.path);
+        let mut replacement = credentials;
+        replacement.client_id = "44".repeat(32);
+        replacement.access_token = "55".repeat(32);
+        replacement.refresh_token = "66".repeat(32);
+        replacement.save(&directory.path).unwrap();
+        let error = source
+            .save(
+                &expected,
+                &OAuthTokens {
+                    access_token: "77".repeat(32),
+                    refresh_token: "88".repeat(32),
+                    expires_in: 600,
+                    scope: "read:all".into(),
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::CredentialReplaced),
+            "{error:?}"
+        );
+        let persisted = Credentials::load(&directory.path).unwrap();
+        assert_eq!(persisted.client_id, "44".repeat(32));
+        assert_eq!(persisted.access_token, "55".repeat(32));
+        assert_eq!(persisted.refresh_token, "66".repeat(32));
     }
 }

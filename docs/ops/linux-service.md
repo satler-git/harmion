@@ -177,6 +177,9 @@ MCP Streamable HTTP のエンドポイントを提供する。権限境界とツ
 
 初回はノードが稼働していることを確認してから `harmion-mcp connect` でアプリ資格情報を取得する。
 `connect` は統合接続フローで要求を出し、所有者が承認するまで待つ。
+資格情報は `<state_dir>/mcp-credentials.json`（`--state-dir` 省略時は
+`<node>/mcp-credentials.json`、0600）に保存され、`wiki-server` が使う
+`<node>/credentials.json` とは別ファイルなので同じ `--node` ディレクトリでも干渉しない。
 
 ```sh
 # 0600 の環境ファイルを作る。値は端末やシェル履歴へ表示しない。

@@ -138,7 +138,7 @@ impl NodeHarness {
             .unwrap(),
         );
         write_private(
-            &node_dir.join("credentials.json"),
+            &node_dir.join("mcp-credentials.json"),
             &serde_json::to_vec(&json!({
                 "version": 1,
                 "client_id": "11".repeat(32),

@@ -42,6 +42,9 @@ pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 pub const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 /// Environment variable consulted when `--token` is omitted.
 pub const TOKEN_ENV: &str = "HARMION_MCP_TOKEN";
+/// How long shutdown waits for an in-progress OAuth refresh (send through
+/// save) before giving up.
+const SHUTDOWN_REFRESH_WAIT: Duration = Duration::from_secs(10);
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const SSE_CHANNEL_CAPACITY: usize = 64;
@@ -924,7 +927,13 @@ pub async fn serve(
             }
         }
     }
+    // Let an in-progress OAuth refresh finish its send-through-save window
+    // before sessions and connections are torn down. The wait is bounded so a
+    // stuck node request cannot hold the process open indefinitely.
+    let refresh_deadline = Instant::now() + SHUTDOWN_REFRESH_WAIT;
+    wait_for_refresh_idle(refresh_deadline).await;
     context.shutdown().await;
+    wait_for_refresh_idle(refresh_deadline).await;
     let drain = async { while connections.join_next().await.is_some() {} };
     if tokio::time::timeout(Duration::from_secs(1), drain)
         .await
@@ -934,6 +943,13 @@ pub async fn serve(
         while connections.join_next().await.is_some() {}
     }
     Ok(())
+}
+
+async fn wait_for_refresh_idle(deadline: Instant) {
+    let gate = harmion_client::RefreshGate::shared();
+    while gate.in_flight() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn serve_connection(stream: TcpStream, context: Arc<ServerContext>) {

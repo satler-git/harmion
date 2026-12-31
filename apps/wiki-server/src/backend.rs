@@ -794,6 +794,11 @@ impl NodeAdapter {
     }
 
     fn ensure_fresh_credentials(&mut self) -> RpcResult<()> {
+        // Fail closed on a durable re-authentication marker or a pending save
+        // retry before using the cached credentials.
+        self.gate
+            .load(self.source.as_ref())
+            .map_err(|error| refresh_error(&self.dir, error))?;
         self.credentials = Credentials::load(&self.dir).map_err(|error| {
             RpcError::new(503, format!("cannot reload node credentials: {error}"))
         })?;
@@ -829,10 +834,6 @@ impl NodeAdapter {
         }
         let info =
             auth::connection_info(&self.dir).map_err(|message| RpcError::new(503, message))?;
-        // Serialize rotation across `serve` and `connect` processes; the gate
-        // still adopts an already-persisted rotation without refreshing again.
-        let _lock =
-            auth::lock_credentials(&self.dir).map_err(|message| RpcError::new(503, message))?;
         let token_client = Client::anonymous(info).map_err(|error| {
             RpcError::new(503, format!("cannot open the node token endpoint: {error}"))
         })?;
@@ -844,24 +845,7 @@ impl NodeAdapter {
                 self.source.as_ref(),
                 &token_client,
             ))
-            .map_err(|error| {
-                let message = auth::refresh_failure_message(&self.dir, &error);
-                let code = if matches!(
-                    error,
-                    ClientError::OAuth(ref code) if code == "invalid_grant"
-                ) || error.is_status(400)
-                {
-                    401
-                } else {
-                    503
-                };
-                RpcError::new(code, message)
-            })?;
-        if outcome.save_error.is_some() {
-            eprintln!(
-                "wiki-server: warning: refreshed node credentials could not be saved; keeping them in memory"
-            );
-        }
+            .map_err(|error| refresh_error(&self.dir, error))?;
         let access = harmion_client::protocol::unhex::<32>(&outcome.credential.access_token)
             .map_err(|_| {
                 RpcError::new(500, "node token endpoint returned an invalid access token")
@@ -872,14 +856,23 @@ impl NodeAdapter {
                 RpcError::new(500, format!("cannot rebuild the node client: {error}"))
             })?
             .with_shared_refresh(credential_source);
-        if let Ok(updated) = Credentials::load(&self.dir) {
-            self.credentials = updated;
-        } else {
-            self.credentials.access_token = outcome.credential.access_token;
-            self.credentials.refresh_token = outcome.credential.refresh_token;
-        }
+        self.credentials = Credentials::load(&self.dir).map_err(|error| {
+            RpcError::new(503, format!("cannot reload node credentials: {error}"))
+        })?;
         Ok(())
     }
+}
+
+fn refresh_error(dir: &Path, error: ClientError) -> RpcError {
+    let code = match &error {
+        ClientError::OAuth(code) if code == "invalid_grant" => 401,
+        ClientError::ReauthenticationRequired
+        | ClientError::CredentialReplaced
+        | ClientError::ResponseLost => 401,
+        ClientError::Api(api) if api.status == 400 => 401,
+        _ => 503,
+    };
+    RpcError::new(code, auth::refresh_failure_message(dir, &error))
 }
 
 /// The Folio search field order is part of the ranking contract. It follows
@@ -1550,7 +1543,10 @@ fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
                 api.status,
             )
         }
-        ClientError::Timeout | ClientError::Transport => {
+        ClientError::Timeout
+        | ClientError::Transport
+        | ClientError::Unreachable
+        | ClientError::Io(_) => {
             node_transient_error(
                 503,
                 "the node is unreachable",
@@ -1558,6 +1554,20 @@ fn map_client_error(error: ClientError, dir: &Path) -> RpcError {
                 None,
             )
         }
+        ClientError::ReauthenticationRequired
+        | ClientError::CredentialReplaced
+        | ClientError::ResponseLost => RpcError::new(
+            401,
+            format!(
+                "node credentials expired or were revoked; run `wiki-server connect --node {}` again",
+                dir.display()
+            ),
+        )
+        .with_data(json!({
+            "type": "node_auth_required",
+            "retryable": false,
+            "transient": false,
+        })),
         ClientError::OAuth(code) if code == "invalid_grant" => RpcError::new(
             401,
             format!(
@@ -1650,6 +1660,16 @@ fn map_interpreter_error(error: ClientError, dir: &Path) -> RpcError {
             };
             interpreter_rpc_error(api.status, &code, message)
         }
+        ClientError::ReauthenticationRequired
+        | ClientError::CredentialReplaced
+        | ClientError::ResponseLost => interpreter_rpc_error(
+            401,
+            "unauthenticated",
+            format!(
+                "node credentials expired or were revoked; run `wiki-server connect --node {}` again",
+                dir.display()
+            ),
+        ),
         ClientError::OAuth(code) if code == "invalid_grant" => interpreter_rpc_error(
             401,
             "unauthenticated",
@@ -1663,7 +1683,7 @@ fn map_interpreter_error(error: ClientError, dir: &Path) -> RpcError {
             "interpreter_timeout",
             "the node did not answer the interpreter request in time",
         ),
-        ClientError::Transport | ClientError::Io(_) => {
+        ClientError::Transport | ClientError::Unreachable | ClientError::Io(_) => {
             interpreter_rpc_error(503, "interpreter_unavailable", "the node is unreachable")
         }
         ClientError::InvalidResponse

@@ -196,7 +196,19 @@ pub fn map_client_error_in(context: ErrorContext, error: &ClientError) -> ToolRe
             };
             ToolResult::error("oauth_error", message, Some(json!({"reason": reason})))
         }
-        ClientError::Transport => ToolResult::error(
+        ClientError::ReauthenticationRequired | ClientError::CredentialReplaced => {
+            ToolResult::error(
+                "oauth_error",
+                "the saved connection can no longer refresh automatically; run `harmion-mcp connect` again",
+                None,
+            )
+        }
+        ClientError::ResponseLost => ToolResult::error(
+            "oauth_error",
+            "the OAuth token request may have been processed; run `harmion-mcp connect` again",
+            None,
+        ),
+        ClientError::Transport | ClientError::Unreachable => ToolResult::error(
             "transport_unavailable",
             "cannot reach the Harmion node; check that the node is running and the connection information is current",
             None,

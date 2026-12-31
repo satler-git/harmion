@@ -125,7 +125,13 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
             "wiki-server: warning: the previous Wiki connection could not be revoked: {error}"
         );
     }
-    credentials.save(&options.node)?;
+    {
+        // Serialize the replacement save with any in-flight refresh save under
+        // the same cross-process lock; the old refresh then fails its
+        // optimistic check instead of overwriting the new connection.
+        let _lock = auth::lock_credentials(&options.node).map_err(std::io::Error::other)?;
+        credentials.save(&options.node)?;
+    }
     let missing = credentials.missing_write_kinds(write_kind.iter());
     if !missing.is_empty() {
         eprintln!(
@@ -173,12 +179,6 @@ fn revoke_previous(
     let source = auth::credential_source(dir);
     let gate = auth::shared_refresh_gate();
     let access_token = runtime.block_on(async {
-        // One rotation at a time across the processes sharing this node
-        // directory. Inside the lock the shared gate adopts a pair another
-        // process already rotated instead of presenting a consumed refresh
-        // token, and persists the previous app's rotated pair before it is
-        // revoked.
-        let _lock = auth::lock_credentials(dir)?;
         let disk = auth::Credentials::load(dir)
             .map_err(|error| format!("cannot reload the previous node credentials: {error}"))?;
         if disk.client_id != previous.client_id {
@@ -188,8 +188,8 @@ fn revoke_previous(
                     .to_owned(),
             );
         }
-        let (stored, mut save_error) = gate
-            .load_with_status(source.as_ref())
+        let stored = gate
+            .load(source.as_ref())
             .map_err(|error| format!("cannot load the previous node credentials: {error}"))?;
         let mut credential = stored;
         if disk.needs_refresh(auth::now_seconds()) && credential.access_token == disk.access_token {
@@ -204,17 +204,18 @@ fn revoke_previous(
                 .await
                 .map_err(|error| format!("previous token refresh failed: {error}"))?;
             credential = outcome.credential;
-            save_error = outcome.save_error;
         }
-        if let Some(error) = save_error {
-            return Err(format!(
-                "the refreshed previous credentials could not be persisted; not revoking the \
-                 previous connection: {error}"
-            ));
-        }
-        *previous = auth::Credentials::load(dir).map_err(|error| {
+        let persisted = auth::Credentials::load(dir).map_err(|error| {
             format!("cannot reload the persisted previous credentials: {error}")
         })?;
+        if persisted.client_id != previous.client_id {
+            return Err(
+                "the stored node credentials changed while connecting; not revoking the previous \
+                 connection"
+                    .to_owned(),
+            );
+        }
+        *previous = persisted;
         Ok::<_, String>(credential.access_token)
     })?;
     let access = harmion_client::protocol::unhex::<32>(&access_token)

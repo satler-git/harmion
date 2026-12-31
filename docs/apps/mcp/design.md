@@ -140,9 +140,10 @@ Folio のページとして作成する場合の推奨規約（`kinds: ["wiki", 
 
 ## 4. 資格情報と接続
 
-- 資格情報は `<state_dir>/credentials.json` に保存する。ディレクトリは所有者限定（0700）、ファイルは `ProtectedDir` により 0600 で原子的に置き換える。トークンはログ・`status`・エラーに出力しない。
+- 資格情報は `<state_dir>/mcp-credentials.json` に保存する。ディレクトリは所有者限定（0700）、ファイルは `ProtectedDir` により 0600 で原子的に置き換える。トークンはログ・`status`・エラーに出力しない。`wiki-server` の `credentials.json` とはファイル名を分離しており、同じ `--node` ディレクトリを共有しても衝突しない。
 - `--state-dir` を省略した場合は `--node` と同じディレクトリを使う。`--node` は `connection.json` を持つ Harmion ノードのディレクトリである。
-- refresh token は使用ごとに回転する。サーバー全体で `RefreshGate::shared()` の単一フライトを使い、`credentials.lock` でプロセス間の回転を直列化する。リクエストごとに `FileCredentialSource` から最新の資格情報を読み込んだ独立 `Client` を作る。
+- refresh token は使用ごとに回転する。サーバー全体で `RefreshGate::shared()` の単一フライトを使い、`mcp-credentials.lock` でプロセス間の回転を直列化する。ロックの取得・再読込・採用・refresh・原子的 save は `CredentialSource` の契約として SDK 側のゲートが一括で行い、`FileCredentialSource::save` は保持中の `client_id` と消費した refresh token が一致するときだけ書き込む。リクエストごとに `FileCredentialSource` から最新の資格情報を読み込んだ独立 `Client` を作る。
+- 送信前の接続失敗（UDS 接続拒否など）は一時エラーのまま再試行でき、送信後の応答喪失・タイムアウトや refresh 成功後の save 失敗では `mcp-credentials.reauth` の durable マーカーを記録して fail-closed にする。マーカーがある間は旧 refresh token を再提示せず `harmion-mcp connect` を要求する。
 - 本番アダプタ（`apps/mcp/src/adapters.rs`）は `ClientFactory` を保持し、`HarmionDataApi` と `InterpreterApi` の各メソッド呼び出しごとに独立した `Client` を生成する。長時間の `watch` / `call` は他の呼び出しや `cancel` をブロックしない。
 - `connect` は `Client::anonymous` → `connect-start`（v3 offer）→ `connect-status` ポーリング → `connect-complete` → `token_exchange` の順に進む。旧資格情報が存在し `client_id` が異なる場合は、新資格情報を保存する前に旧資格情報で `revoke_self` を呼ぶ（D-46）。失敗しても新接続は成立させ、警告を出す。ctrl-c とタイムアウトでは保留中の要求を `connect-cancel` で取り下げる。
 - `status` は保存済み資格情報（トークンなし）、接続先、可視 Interpreter ツール一覧（MCP ツール名・元の名前・`connected`・`manifest_digest`）と除外情報を表示する。

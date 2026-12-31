@@ -5,13 +5,14 @@
 //! every use, so a refresh is persisted before the new access token is used.
 
 use harmion_client::{
-    Client, Error as ClientError, ProtectedDir,
+    Client, Error as ClientError, ProtectedDir, StoredCredential, encode_reauth_marker,
     protocol::{
         ConnectionInfo, FilterSpec, GrantSpec,
         connect::{
             ConnectionCompleteRequest, ConnectionOffer, ConnectionStatusRequest, validate_offer,
         },
     },
+    reauth_marker_matches,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::Path};
@@ -20,6 +21,7 @@ use crate::{Error, Result};
 
 pub const CREDENTIALS_FILE: &str = "mote-credentials.json";
 const CREDENTIALS_LOCK: &str = "mote-credentials.lock";
+const CREDENTIALS_REAUTH_FILE: &str = "mote-credentials.reauth";
 const CREDENTIALS_VERSION: u32 = 1;
 const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 const REFRESH_SKEW_SECONDS: i64 = 60;
@@ -75,6 +77,34 @@ impl Credentials {
         Ok(Some(credentials))
     }
 
+    /// Load credentials while rejecting a durable re-authentication marker.
+    /// Raw `load` remains available for `connect`/`logout` recovery paths.
+    pub fn load_checked(directory: &Path) -> Result<Option<Self>> {
+        let Some(credentials) = Self::load(directory)? else {
+            return Ok(None);
+        };
+        let protected = ProtectedDir::open(directory).map_err(|error| {
+            Error::Message(format!(
+                "cannot open node directory {}: {error}",
+                directory.display()
+            ))
+        })?;
+        match protected.read(CREDENTIALS_REAUTH_FILE, 4096) {
+            Ok(marker) if reauth_marker_matches(&credentials.stored(), &marker) => {
+                Err(Error::Message(format!(
+                    "the saved Mote connection requires re-authentication; run `mote connect` again (state dir {})",
+                    directory.display()
+                )))
+            }
+            Ok(_) => Ok(Some(credentials)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(credentials)),
+            Err(error) => Err(Error::Message(format!(
+                "cannot read {}: {error}",
+                directory.join(CREDENTIALS_REAUTH_FILE).display()
+            ))),
+        }
+    }
+
     pub fn save(&self, directory: &Path) -> Result<()> {
         self.validate()?;
         let protected = ProtectedDir::open(directory).map_err(|error| {
@@ -92,7 +122,9 @@ impl Credentials {
                     "cannot write {} (mode 0600): {error}",
                     directory.join(CREDENTIALS_FILE).display()
                 ))
-            })
+            })?;
+        let _ = protected.remove(CREDENTIALS_REAUTH_FILE);
+        Ok(())
     }
 
     pub fn clear(directory: &Path) -> Result<()> {
@@ -106,7 +138,10 @@ impl Credentials {
         let path = directory.join(CREDENTIALS_FILE);
         match protected.verify_file(CREDENTIALS_FILE) {
             Ok(()) => match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    let _ = protected.remove(CREDENTIALS_REAUTH_FILE);
+                    Ok(())
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(Error::Message(format!(
                     "cannot remove {}: {error}",
@@ -119,6 +154,34 @@ impl Credentials {
                 path.display()
             ))),
         }
+    }
+
+    fn stored(&self) -> StoredCredential {
+        StoredCredential {
+            client_id: self.client_id.clone(),
+            access_token: self.access_token.clone(),
+            refresh_token: self.refresh_token.clone(),
+        }
+    }
+
+    fn mark_reauth_required(&self, directory: &Path) -> Result<()> {
+        let protected = ProtectedDir::open(directory).map_err(|error| {
+            Error::Message(format!(
+                "cannot open node directory {}: {error}",
+                directory.display()
+            ))
+        })?;
+        protected
+            .replace(
+                CREDENTIALS_REAUTH_FILE,
+                &encode_reauth_marker(&self.stored()),
+            )
+            .map_err(|error| {
+                Error::Message(format!(
+                    "cannot write {}: {error}",
+                    directory.join(CREDENTIALS_REAUTH_FILE).display()
+                ))
+            })
     }
 
     pub fn needs_refresh(&self) -> bool {
@@ -138,7 +201,7 @@ impl Credentials {
         // rotates on every use, so the one that loses the race would otherwise
         // persist a dead token. Reload under the lock before refreshing.
         let _lock = lock_credentials(directory)?;
-        if let Some(current) = Self::load(directory)?
+        if let Some(current) = Self::load_checked(directory)?
             && current.access_token != self.access_token
         {
             // Another process rotated the tokens. Adopt its state first: even an
@@ -150,22 +213,30 @@ impl Credentials {
             }
         }
         let info = connection_info(directory)?;
+        let previous = self.clone();
         let client = Client::anonymous(info).map_err(|error| {
             Error::Message(format!(
                 "cannot open the local token endpoint: {}",
                 friendly_client(&error)
             ))
         })?;
-        let tokens = client
+        let tokens = match client
             .token_refresh(&self.client_id, &self.refresh_token)
             .await
-            .map_err(|error| {
-                Error::Message(format!(
+        {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                if refresh_may_have_consumed(&error) {
+                    let _ = previous.mark_reauth_required(directory);
+                }
+                return Err(Error::Message(format!(
                     "token refresh failed: {}; run `mote connect` again",
                     friendly_client(&error)
-                ))
-            })?;
+                )));
+            }
+        };
         if tokens.expires_in <= 0 {
+            let _ = previous.mark_reauth_required(directory);
             return Err(Error::Message(
                 "OAuth refresh returned no valid lifetime".into(),
             ));
@@ -177,7 +248,13 @@ impl Credentials {
             self.scope = tokens.scope;
         }
         self.validate()?;
-        self.save(directory)
+        if let Err(error) = self.save(directory) {
+            let _ = previous.mark_reauth_required(directory);
+            return Err(Error::Message(format!(
+                "the refreshed Mote credentials could not be saved: {error}; run `mote connect` again"
+            )));
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -204,23 +281,10 @@ impl Credentials {
     }
 }
 
-fn lock_credentials(directory: &Path) -> Result<std::fs::File> {
+pub fn lock_credentials(directory: &Path) -> Result<std::fs::File> {
     let path = directory.join(CREDENTIALS_LOCK);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|error| Error::Message(format!("cannot open {}: {error}", path.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    file.lock()
-        .map_err(|error| Error::Message(format!("cannot lock {}: {error}", path.display())))?;
-    Ok(file)
+    harmion_client::open_credential_lock(&path)
+        .map_err(|error| Error::Message(format!("cannot lock {}: {error}", path.display())))
 }
 
 fn is_hex_64(value: &str) -> bool {
@@ -231,9 +295,35 @@ fn friendly_client(error: &ClientError) -> String {
     match error {
         ClientError::OAuth(code) => format!("token endpoint rejected the request ({code})"),
         ClientError::Api(api) if api.status == 400 => "token endpoint rejected the request".into(),
+        ClientError::Unreachable => "cannot reach the node token endpoint".into(),
+        ClientError::ResponseLost => "the token endpoint response was lost".into(),
+        ClientError::ReauthenticationRequired | ClientError::CredentialReplaced => {
+            "the saved connection requires re-authentication".into()
+        }
         ClientError::Transport => "cannot reach the node token endpoint".into(),
         ClientError::Timeout => "the node token endpoint timed out".into(),
         _ => "token endpoint returned an error".into(),
+    }
+}
+
+fn refresh_may_have_consumed(error: &ClientError) -> bool {
+    match error {
+        ClientError::Unreachable | ClientError::InvalidRequest => false,
+        ClientError::OAuth(code) => code == "invalid_grant",
+        ClientError::Api(api) if api.status == 429 => false,
+        ClientError::Api(api)
+            if api.status == 503
+                && matches!(
+                    api.code.as_ref().map(harmion_client::ApiErrorCode::as_str),
+                    Some("capacity" | "oauth_capacity")
+                ) =>
+        {
+            false
+        }
+        ClientError::Api(api) if api.status >= 400 && api.status < 500 => api.status == 400,
+        ClientError::Api(api) if api.status >= 500 => true,
+        ClientError::Api(_) => false,
+        _ => true,
     }
 }
 

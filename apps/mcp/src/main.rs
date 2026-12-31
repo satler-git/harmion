@@ -34,7 +34,7 @@ enum Command {
         /// Harmion node directory (contains connection.json).
         #[arg(long)]
         node: PathBuf,
-        /// Directory holding credentials.json (defaults to --node).
+        /// Directory holding mcp-credentials.json (defaults to --node).
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Connection name shown in the owner approval screen.
@@ -67,7 +67,7 @@ enum Command {
         /// Harmion node directory (contains connection.json).
         #[arg(long)]
         node: PathBuf,
-        /// Directory holding credentials.json (defaults to --node).
+        /// Directory holding mcp-credentials.json (defaults to --node).
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -76,7 +76,7 @@ enum Command {
         /// Harmion node directory (contains connection.json).
         #[arg(long)]
         node: PathBuf,
-        /// Directory holding credentials.json (defaults to --node).
+        /// Directory holding mcp-credentials.json (defaults to --node).
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Listen address; loopback by default.
@@ -256,7 +256,7 @@ async fn serve_async(
                 eprintln!("harmion-mcp: cannot watch shutdown signals: {error}");
             }
             let _ = shutdown_tx.send(true);
-            match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
+            match tokio::time::timeout(Duration::from_secs(15), &mut server).await {
                 Ok(result) => result,
                 Err(_) => {
                     eprintln!("harmion-mcp: shutdown timed out; closing");
@@ -265,6 +265,16 @@ async fn serve_async(
             }
         }
     };
+    // The background interpreter watch task is aborted when its handle drops;
+    // give an active refresh in that task the same bounded send-through-save
+    // completion window first.
+    let gate = harmion_client::RefreshGate::shared();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while gate.in_flight() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     drop(watch_handle);
     server_result.map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
     eprintln!("harmion-mcp stopped");

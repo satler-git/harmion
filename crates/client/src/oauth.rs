@@ -15,11 +15,14 @@ use crate::{Client, Error, protocol};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use protocol::connect::{TokenRequest, TokenResponse};
 use protocol::{FilterSpec, GrantSpec};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fmt,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex, OnceLock},
+    sync::{Arc, Condvar, Mutex as StdMutex, OnceLock},
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex as TokioMutex;
 
@@ -61,16 +64,87 @@ impl fmt::Debug for StoredCredential {
     }
 }
 
+/// Cross-process lock held for one reload/refresh/save sequence.
+///
+/// Implementations release the lock on drop. File-backed sources use an
+/// owner-only lock file next to the credential file.
+pub trait CredentialLock: Send {}
+
+impl CredentialLock for std::fs::File {}
+
+/// Boxed future returned by [`CredentialSource::lock`].
+pub type CredentialLockFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Box<dyn CredentialLock>, Error>> + Send + 'a>>;
+
+struct NoopCredentialLock;
+impl CredentialLock for NoopCredentialLock {}
+
 /// Supplies the latest persisted credentials and stores rotated ones.
 ///
 /// Implementations read from disk (or a host callback) on every `load`, so a
 /// component that waited on the refresh gate sees a rotation performed by
-/// another component.
+/// another component. `save` validates under the same cross-process lock that
+/// the stored `client_id` and consumed refresh token still match `expected`;
+/// a `connect` replacement therefore cannot be overwritten by an old refresh.
 pub trait CredentialSource: Send + Sync {
     fn load(&self) -> Result<StoredCredential, Error>;
     /// Persist the rotated token pair. Called before the new access token is
     /// used for any request, so a crash cannot lose the new refresh token.
-    fn save(&self, tokens: &OAuthTokens) -> Result<(), Error>;
+    fn save(&self, expected: &StoredCredential, tokens: &OAuthTokens) -> Result<(), Error>;
+    /// Acquire the cross-process lock for an async reload/refresh/save
+    /// sequence without blocking a runtime worker thread.
+    fn lock(&self) -> CredentialLockFuture<'_> {
+        Box::pin(async move { self.lock_sync() })
+    }
+    /// Synchronous lock acquisition used by `load`'s rare pending-save retry.
+    fn lock_sync(&self) -> Result<Box<dyn CredentialLock>, Error> {
+        Ok(Box::new(NoopCredentialLock))
+    }
+    /// Durably record that this refresh token may have been consumed by the
+    /// node, so it must not be presented again. Called after an ambiguous
+    /// post-send failure or a failed save of a rotated pair.
+    fn mark_reauth_required(&self, credential: &StoredCredential) -> Result<(), Error> {
+        let _ = credential;
+        Ok(())
+    }
+    /// Remove the durable re-authentication marker for `credential`.
+    fn clear_reauth_required(&self, credential: &StoredCredential) -> Result<(), Error> {
+        let _ = credential;
+        Ok(())
+    }
+    /// True when the stored credential is marked as requiring reconnection.
+    fn requires_reauth(&self, credential: &StoredCredential) -> Result<bool, Error> {
+        let _ = credential;
+        Ok(false)
+    }
+}
+
+/// Encode the durable marker for a refresh token that may already be consumed.
+/// Only the client id and SHA-256 of the refresh token are stored.
+pub fn encode_reauth_marker(credential: &StoredCredential) -> Vec<u8> {
+    serde_json::json!({
+        "version": 1,
+        "client_id": credential.client_id,
+        "refresh_token_sha256": protocol::hex(&Sha256::digest(credential.refresh_token.as_bytes())),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// True when a marker applies to `credential`. A corrupt or unreadable marker
+/// fails closed rather than silently allowing the old refresh token to be sent.
+pub fn reauth_marker_matches(credential: &StoredCredential, bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return true;
+    };
+    let expected = protocol::hex(&Sha256::digest(credential.refresh_token.as_bytes()));
+    value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+        && value.get("client_id").and_then(serde_json::Value::as_str)
+            == Some(credential.client_id.as_str())
+        && value
+            .get("refresh_token_sha256")
+            .and_then(serde_json::Value::as_str)
+            == Some(expected.as_str())
 }
 
 /// Performs one `oauth-token` refresh request against the local node.
@@ -98,10 +172,6 @@ pub struct RefreshOutcome {
     pub credential: StoredCredential,
     /// True when this call actually presented the refresh token to the node.
     pub refreshed: bool,
-    /// Present when the rotated pair could not be persisted through
-    /// `CredentialSource::save`. The caller can still use `credential`, which
-    /// the gate keeps in memory and retries on the next resolution.
-    pub save_error: Option<String>,
 }
 
 /// Single-flight coordinator for OAuth refresh-token rotation.
@@ -113,18 +183,70 @@ pub struct RefreshOutcome {
 pub struct RefreshGate {
     lock: Arc<TokioMutex<()>>,
     cache: Arc<StdMutex<GateCache>>,
+    inflight: Arc<InFlight>,
 }
 
 #[derive(Clone, Default)]
 struct GateCache {
     pending: Option<PendingCredential>,
+    /// In-process fail-closed set mirroring the durable marker. This also
+    /// protects sources whose marker storage is unavailable.
+    poisoned: BTreeSet<String>,
 }
 
 #[derive(Clone)]
 struct PendingCredential {
     credential: StoredCredential,
     tokens: OAuthTokens,
-    stale_disk: StoredCredential,
+    /// The credential whose refresh token was consumed before the failed save.
+    expected: StoredCredential,
+}
+
+#[derive(Default)]
+struct InFlight {
+    count: StdMutex<usize>,
+    idle: Condvar,
+}
+
+struct ActivityGuard {
+    inflight: Arc<InFlight>,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        if let Ok(mut count) = self.inflight.count.lock() {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.inflight.idle.notify_all();
+            }
+        }
+    }
+}
+
+/// Marks the credential as possibly consumed if the refresh future is dropped
+/// while the request may already have been sent (caller timeout, connection
+/// abort, or process shutdown dropping the task).
+struct RefreshAttempt<'a> {
+    gate: &'a RefreshGate,
+    source: &'a dyn CredentialSource,
+    credential: &'a StoredCredential,
+    armed: bool,
+}
+
+impl Drop for RefreshAttempt<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.mark_consumed(self.source, self.credential);
+        }
+    }
+}
+
+fn credential_key(credential: &StoredCredential) -> String {
+    format!("{}:{}", credential.client_id, credential.refresh_token)
+}
+
+fn same_refresh_identity(left: &StoredCredential, right: &StoredCredential) -> bool {
+    left.client_id == right.client_id && left.refresh_token == right.refresh_token
 }
 
 impl RefreshGate {
@@ -136,6 +258,45 @@ impl RefreshGate {
     pub fn shared() -> Self {
         static GATE: OnceLock<RefreshGate> = OnceLock::new();
         GATE.get_or_init(Self::new).clone()
+    }
+
+    fn enter(&self) -> ActivityGuard {
+        if let Ok(mut count) = self.inflight.count.lock() {
+            *count = count.saturating_add(1);
+        }
+        ActivityGuard {
+            inflight: Arc::clone(&self.inflight),
+        }
+    }
+
+    /// Number of refresh sequences currently inside the cross-process lock.
+    pub fn in_flight(&self) -> usize {
+        self.inflight.count.lock().map(|count| *count).unwrap_or(0)
+    }
+
+    /// Wait up to `timeout` for an in-progress refresh (reload through save) to
+    /// finish. Returns false when the timeout elapsed first.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut count = match self.inflight.count.lock() {
+            Ok(count) => count,
+            Err(error) => error.into_inner(),
+        };
+        while *count > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, result) = match self.inflight.idle.wait_timeout(count, remaining) {
+                Ok(result) => result,
+                Err(error) => error.into_inner(),
+            };
+            count = guard;
+            if result.timed_out() && *count > 0 {
+                return false;
+            }
+        }
+        true
     }
 
     fn clear_pending(&self) {
@@ -157,30 +318,78 @@ impl RefreshGate {
         }
     }
 
-    /// Load the latest credential, preferring an in-memory rotated pair whose
-    /// `save` failed over the older value still on disk. Retries the save when
-    /// the disk still holds the stale credential.
-    fn load_and_reconcile(
+    fn poison(&self, credential: &StoredCredential) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.poisoned.insert(credential_key(credential));
+        }
+    }
+
+    fn unpoison(&self, credential: &StoredCredential) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.poisoned.remove(&credential_key(credential));
+        }
+    }
+
+    fn is_poisoned(&self, credential: &StoredCredential) -> bool {
+        self.cache
+            .lock()
+            .map(|cache| cache.poisoned.contains(&credential_key(credential)))
+            .unwrap_or(true)
+    }
+
+    fn mark_consumed(&self, source: &dyn CredentialSource, credential: &StoredCredential) {
+        self.poison(credential);
+        let _ = source.mark_reauth_required(credential);
+    }
+
+    fn clear_consumed(&self, source: &dyn CredentialSource, credential: &StoredCredential) {
+        self.unpoison(credential);
+        let _ = source.clear_reauth_required(credential);
+    }
+
+    fn check_reauth(
         &self,
         source: &dyn CredentialSource,
-    ) -> Result<(StoredCredential, Option<String>), Error> {
-        let pending = self.pending();
-        match source.load() {
-            Ok(disk) => Ok(self.reconcile_pending(source, pending, disk)),
-            Err(error) => match pending {
-                Some(pending) => {
-                    let save_error = match source.save(&pending.tokens) {
-                        Ok(()) => {
-                            self.clear_pending();
-                            None
-                        }
-                        Err(error) => Some(format!("{error}")),
-                    };
-                    Ok((pending.credential, save_error))
-                }
-                None => Err(error),
-            },
+        credential: &StoredCredential,
+    ) -> Result<(), Error> {
+        if self.is_poisoned(credential) || source.requires_reauth(credential).unwrap_or(true) {
+            return Err(Error::ReauthenticationRequired);
         }
+        Ok(())
+    }
+
+    /// Load the latest credential, preferring an in-memory rotated pair whose
+    /// `save` failed over the older value still on disk. Retries the save when
+    /// the disk still holds the stale credential. The caller holds the
+    /// cross-process lock.
+    fn load_locked(&self, source: &dyn CredentialSource) -> Result<StoredCredential, Error> {
+        let pending = self.pending();
+        let credential = match source.load() {
+            Ok(disk) => self.reconcile_pending(source, pending, disk)?,
+            Err(error) => match pending {
+                Some(pending) => match source.save(&pending.expected, &pending.tokens) {
+                    Ok(()) => {
+                        self.clear_pending();
+                        self.clear_consumed(source, &pending.expected);
+                        pending.credential
+                    }
+                    Err(save_error) => match save_error {
+                        Error::CredentialReplaced => {
+                            self.clear_pending();
+                            self.clear_consumed(source, &pending.expected);
+                            return Err(save_error);
+                        }
+                        _ => {
+                            self.mark_consumed(source, &pending.expected);
+                            return Err(Error::ReauthenticationRequired);
+                        }
+                    },
+                },
+                None => return Err(error),
+            },
+        };
+        self.check_reauth(source, &credential)?;
+        Ok(credential)
     }
 
     fn reconcile_pending(
@@ -188,42 +397,57 @@ impl RefreshGate {
         source: &dyn CredentialSource,
         pending: Option<PendingCredential>,
         disk: StoredCredential,
-    ) -> (StoredCredential, Option<String>) {
+    ) -> Result<StoredCredential, Error> {
         let Some(pending) = pending else {
-            return (disk, None);
+            return Ok(disk);
         };
         if disk == pending.credential {
             self.clear_pending();
-            return (disk, None);
+            self.clear_consumed(source, &pending.expected);
+            return Ok(disk);
         }
-        if disk == pending.stale_disk {
-            return match source.save(&pending.tokens) {
+        if same_refresh_identity(&disk, &pending.expected) {
+            return match source.save(&pending.expected, &pending.tokens) {
                 Ok(()) => {
                     self.clear_pending();
-                    (pending.credential, None)
+                    self.clear_consumed(source, &pending.expected);
+                    Ok(pending.credential)
                 }
-                Err(error) => (pending.credential, Some(format!("{error}"))),
+                Err(Error::CredentialReplaced) => {
+                    self.clear_pending();
+                    self.clear_consumed(source, &pending.expected);
+                    Ok(disk)
+                }
+                Err(_) => {
+                    self.mark_consumed(source, &pending.expected);
+                    Err(Error::ReauthenticationRequired)
+                }
             };
         }
         // Another writer replaced the stale credential with a different value;
         // treat the persisted value as authoritative.
         self.clear_pending();
-        (disk, None)
+        self.clear_consumed(source, &pending.expected);
+        Ok(disk)
     }
 
     /// Synchronous credential load used when constructing a client. Prefers a
     /// rotated in-memory credential when the last disk save failed.
     pub fn load(&self, source: &dyn CredentialSource) -> Result<StoredCredential, Error> {
-        self.load_and_reconcile(source)
-            .map(|(credential, _)| credential)
-    }
-
-    /// Like [`RefreshGate::load`], and also reports a failed re-save attempt.
-    pub fn load_with_status(
-        &self,
-        source: &dyn CredentialSource,
-    ) -> Result<(StoredCredential, Option<String>), Error> {
-        self.load_and_reconcile(source)
+        loop {
+            if self.pending().is_some() {
+                let _lock = source.lock_sync()?;
+                return self.load_locked(source);
+            }
+            let credential = source.load()?;
+            if self.pending().is_some() {
+                // A failed save was recorded while we read the disk; take the
+                // cross-process lock and reconcile it instead of racing a write.
+                continue;
+            }
+            self.check_reauth(source, &credential)?;
+            return Ok(credential);
+        }
     }
 
     /// Resolve usable credentials after `failed_access_token` was rejected with
@@ -242,42 +466,117 @@ impl RefreshGate {
         refresher: &dyn TokenRefresher,
     ) -> Result<RefreshOutcome, Error> {
         let _guard = self.lock.lock().await;
-        let (current, mut save_error) = self.load_and_reconcile(source)?;
+        // Serialize rotation across processes and hold the lock across the
+        // reload, refresh request, and save. The activity guard lets a
+        // graceful shutdown wait for the send-through-save window.
+        let _cross = source.lock().await?;
+        let _activity = self.enter();
+        let current = self.load_locked(source)?;
         if current.access_token != failed_access_token {
             return Ok(RefreshOutcome {
                 credential: current,
                 refreshed: false,
-                save_error,
             });
         }
-        let tokens = refresher
-            .refresh(&current.client_id, &current.refresh_token)
-            .await?;
+        let tokens = {
+            let mut attempt = RefreshAttempt {
+                gate: self,
+                source,
+                credential: &current,
+                armed: true,
+            };
+            let result = refresher
+                .refresh(&current.client_id, &current.refresh_token)
+                .await;
+            attempt.armed = false;
+            result
+        };
+        let tokens = match tokens {
+            Ok(tokens) => tokens,
+            Err(error) => return Err(self.refresh_error(source, &current, error)),
+        };
         let credential = StoredCredential {
-            client_id: current.client_id,
+            client_id: current.client_id.clone(),
             access_token: tokens.access_token.clone(),
             refresh_token: tokens.refresh_token.clone(),
         };
-        let stale_disk = source.load().unwrap_or_else(|_| credential.clone());
-        match source.save(&tokens) {
+        match source.save(&current, &tokens) {
             Ok(()) => {
                 self.clear_pending();
-                save_error = None;
+                self.clear_consumed(source, &current);
+                Ok(RefreshOutcome {
+                    credential,
+                    refreshed: true,
+                })
             }
-            Err(error) => {
+            Err(Error::CredentialReplaced) => {
+                self.clear_pending();
+                self.clear_consumed(source, &current);
+                Err(Error::CredentialReplaced)
+            }
+            Err(_) => {
+                self.mark_consumed(source, &current);
                 self.set_pending(Some(PendingCredential {
-                    credential: credential.clone(),
+                    credential,
                     tokens,
-                    stale_disk,
+                    expected: current,
                 }));
-                save_error = Some(format!("{error}"));
+                Err(Error::ReauthenticationRequired)
             }
         }
-        Ok(RefreshOutcome {
-            credential,
-            refreshed: true,
-            save_error,
-        })
+    }
+
+    /// Decide whether a failed `oauth-token` request consumed the refresh
+    /// token. Pre-send failures leave the credential usable; post-send
+    /// ambiguity and terminal rejections record the durable re-auth marker.
+    fn refresh_error(
+        &self,
+        source: &dyn CredentialSource,
+        current: &StoredCredential,
+        error: Error,
+    ) -> Error {
+        match &error {
+            Error::Unreachable | Error::InvalidRequest => {
+                self.clear_consumed(source, current);
+                error
+            }
+            Error::OAuth(code) if code == "invalid_grant" => {
+                self.mark_consumed(source, current);
+                error
+            }
+            Error::Api(api)
+                if api.status == 429
+                    || (api.status == 503
+                        && matches!(
+                            api.code.as_ref().map(crate::ApiErrorCode::as_str),
+                            Some("capacity" | "oauth_capacity")
+                        )) =>
+            {
+                // The node rejected the request before rotating the token.
+                self.clear_consumed(source, current);
+                error
+            }
+            Error::Api(api) if api.status >= 400 && api.status < 500 => {
+                self.mark_consumed(source, current);
+                error
+            }
+            // A 200 with an invalid body, HTTP 5xx after receiving the request,
+            // timeout, reset, or response truncation: the node may have
+            // committed the rotation, so never present the old token again.
+            Error::Api(_)
+            | Error::ResponseLost
+            | Error::Timeout
+            | Error::Transport
+            | Error::InvalidResponse
+            | Error::Io(_) => {
+                self.mark_consumed(source, current);
+                Error::ReauthenticationRequired
+            }
+            _ => {
+                self.mark_consumed(source, current);
+                Error::ReauthenticationRequired
+            }
+        }
     }
 }
 
@@ -370,8 +669,8 @@ impl OAuthTokens {
 impl Client {
     async fn token_request(&self, request: &TokenRequest) -> Result<OAuthTokens, Error> {
         let body = serde_json::to_vec(request).map_err(|_| Error::InvalidRequest)?;
-        let value = match self.call("oauth-token", &body).await {
-            Ok(value) => value,
+        let bytes = match self.token_call_bytes("oauth-token", &body).await {
+            Ok(bytes) => bytes,
             Err(Error::Api(api))
                 if api.code.as_ref().map(|code| code.as_str()) == Some("invalid_grant") =>
             {
@@ -379,6 +678,7 @@ impl Client {
             }
             Err(error) => return Err(error),
         };
+        let value = protocol::decode_app_json(&bytes).map_err(|_| Error::InvalidResponse)?;
         let response: TokenResponse =
             serde_json::from_value(value).map_err(|_| Error::InvalidResponse)?;
         Ok(OAuthTokens {
@@ -431,7 +731,6 @@ mod tests {
         Mutex as StdMutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
-    use std::time::Duration;
 
     #[test]
     fn token_validation_rejects_bad_client_and_token_ids() {
@@ -468,6 +767,7 @@ mod tests {
     struct MemorySource {
         credential: StdMutex<StoredCredential>,
         saves: AtomicUsize,
+        reauth: StdMutex<BTreeSet<String>>,
     }
 
     impl MemorySource {
@@ -475,6 +775,7 @@ mod tests {
             Self {
                 credential: StdMutex::new(credential),
                 saves: AtomicUsize::new(0),
+                reauth: StdMutex::new(BTreeSet::new()),
             }
         }
     }
@@ -484,12 +785,43 @@ mod tests {
             Ok(self.credential.lock().unwrap().clone())
         }
 
-        fn save(&self, tokens: &OAuthTokens) -> Result<(), Error> {
+        fn save(&self, expected: &StoredCredential, tokens: &OAuthTokens) -> Result<(), Error> {
             let mut credential = self.credential.lock().unwrap();
+            if !same_refresh_identity(&credential, expected) {
+                return Err(Error::CredentialReplaced);
+            }
+            self.reauth
+                .lock()
+                .unwrap()
+                .remove(&credential_key(expected));
             credential.access_token = tokens.access_token.clone();
             credential.refresh_token = tokens.refresh_token.clone();
             self.saves.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        fn mark_reauth_required(&self, credential: &StoredCredential) -> Result<(), Error> {
+            self.reauth
+                .lock()
+                .unwrap()
+                .insert(credential_key(credential));
+            Ok(())
+        }
+
+        fn clear_reauth_required(&self, credential: &StoredCredential) -> Result<(), Error> {
+            self.reauth
+                .lock()
+                .unwrap()
+                .remove(&credential_key(credential));
+            Ok(())
+        }
+
+        fn requires_reauth(&self, credential: &StoredCredential) -> Result<bool, Error> {
+            Ok(self
+                .reauth
+                .lock()
+                .unwrap()
+                .contains(&credential_key(credential)))
         }
     }
 
@@ -583,6 +915,7 @@ mod tests {
         saves: AtomicUsize,
         save_attempts: AtomicUsize,
         fail: AtomicBool,
+        reauth: StdMutex<BTreeSet<String>>,
     }
 
     impl FailingSaveSource {
@@ -592,6 +925,7 @@ mod tests {
                 saves: AtomicUsize::new(0),
                 save_attempts: AtomicUsize::new(0),
                 fail: AtomicBool::new(true),
+                reauth: StdMutex::new(BTreeSet::new()),
             }
         }
     }
@@ -601,21 +935,52 @@ mod tests {
             Ok(self.credential.lock().unwrap().clone())
         }
 
-        fn save(&self, tokens: &OAuthTokens) -> Result<(), Error> {
+        fn save(&self, expected: &StoredCredential, tokens: &OAuthTokens) -> Result<(), Error> {
             self.save_attempts.fetch_add(1, Ordering::SeqCst);
             if self.fail.load(Ordering::SeqCst) {
                 return Err(Error::InvalidResponse);
             }
             let mut credential = self.credential.lock().unwrap();
+            if !same_refresh_identity(&credential, expected) {
+                return Err(Error::CredentialReplaced);
+            }
+            self.reauth
+                .lock()
+                .unwrap()
+                .remove(&credential_key(expected));
             credential.access_token = tokens.access_token.clone();
             credential.refresh_token = tokens.refresh_token.clone();
             self.saves.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+
+        fn mark_reauth_required(&self, credential: &StoredCredential) -> Result<(), Error> {
+            self.reauth
+                .lock()
+                .unwrap()
+                .insert(credential_key(credential));
+            Ok(())
+        }
+
+        fn clear_reauth_required(&self, credential: &StoredCredential) -> Result<(), Error> {
+            self.reauth
+                .lock()
+                .unwrap()
+                .remove(&credential_key(credential));
+            Ok(())
+        }
+
+        fn requires_reauth(&self, credential: &StoredCredential) -> Result<bool, Error> {
+            Ok(self
+                .reauth
+                .lock()
+                .unwrap()
+                .contains(&credential_key(credential)))
+        }
     }
 
     #[tokio::test]
-    async fn failed_save_keeps_rotated_pair_in_memory_and_never_reuses_old_refresh_token() {
+    async fn failed_save_fails_closed_and_never_reuses_old_refresh_token() {
         let old_access = "aa".repeat(32);
         let old_refresh = "bb".repeat(32);
         let source = Arc::new(FailingSaveSource::new(stored(&old_access, &old_refresh)));
@@ -623,42 +988,289 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         let gate = RefreshGate::new();
+        let error = gate
+            .resolve_after_unauthorized(&old_access, source.as_ref(), refresher.as_ref())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::ReauthenticationRequired),
+            "{error:?}"
+        );
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+        // The disk still holds the stale pair because saving failed.
+        assert_eq!(source.load().unwrap().access_token, old_access);
+        assert!(
+            source
+                .requires_reauth(&stored(&old_access, &old_refresh))
+                .unwrap()
+        );
+
+        // The next call retries the in-memory save, still fails, and remains
+        // fail-closed instead of presenting the consumed refresh token again.
+        let repeated = gate
+            .resolve_after_unauthorized(&old_access, source.as_ref(), refresher.as_ref())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(repeated, Error::ReauthenticationRequired),
+            "{repeated:?}"
+        );
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+        assert!(gate.load(source.as_ref()).is_err());
+
+        // A fresh gate (restart) must not present the stale refresh token either.
+        let restarted = RefreshGate::new();
+        let restarted_error = restarted
+            .resolve_after_unauthorized(&old_access, source.as_ref(), refresher.as_ref())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(restarted_error, Error::ReauthenticationRequired),
+            "{restarted_error:?}"
+        );
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+
+        // Once saving succeeds, the retry persists the held pair.
+        source.fail.store(false, Ordering::SeqCst);
+        let loaded = gate.load(source.as_ref()).unwrap();
+        assert_eq!(loaded.access_token, "11".repeat(32));
+        assert_eq!(source.load().unwrap().access_token, "11".repeat(32));
+        assert_eq!(source.load().unwrap().refresh_token, "22".repeat(32));
+        assert_eq!(source.saves.load(Ordering::SeqCst), 1);
+    }
+
+    enum RefreshFailure {
+        None,
+        Unreachable,
+        ResponseLost,
+    }
+
+    struct ControllableRefresher {
+        calls: AtomicUsize,
+        failure: std::sync::Mutex<RefreshFailure>,
+    }
+
+    impl TokenRefresher for ControllableRefresher {
+        fn refresh<'a>(
+            &'a self,
+            _client_id: &'a str,
+            _refresh_token: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<OAuthTokens, Error>> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let failure = match &*self.failure.lock().unwrap() {
+                RefreshFailure::None => 0,
+                RefreshFailure::Unreachable => 1,
+                RefreshFailure::ResponseLost => 2,
+            };
+            Box::pin(async move {
+                match failure {
+                    1 => Err(Error::Unreachable),
+                    2 => Err(Error::ResponseLost),
+                    _ => Ok(OAuthTokens {
+                        access_token: "11".repeat(32),
+                        refresh_token: "22".repeat(32),
+                        expires_in: 600,
+                        scope: "read:all".into(),
+                    }),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_token_endpoint_keeps_credential_retryable() {
+        let old_access = "aa".repeat(32);
+        let old_refresh = "bb".repeat(32);
+        let source = Arc::new(MemorySource::new(stored(&old_access, &old_refresh)));
+        let refresher = Arc::new(ControllableRefresher {
+            calls: AtomicUsize::new(0),
+            failure: StdMutex::new(RefreshFailure::Unreachable),
+        });
+        let gate = RefreshGate::new();
+        let error = gate
+            .resolve_after_unauthorized(&old_access, source.as_ref(), refresher.as_ref())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Unreachable), "{error:?}");
+        assert!(
+            !source
+                .requires_reauth(&stored(&old_access, &old_refresh))
+                .unwrap()
+        );
+        assert_eq!(source.load().unwrap().refresh_token, old_refresh);
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+
+        *refresher.failure.lock().unwrap() = RefreshFailure::None;
         let outcome = gate
             .resolve_after_unauthorized(&old_access, source.as_ref(), refresher.as_ref())
             .await
             .unwrap();
         assert!(outcome.refreshed);
-        assert!(outcome.save_error.is_some());
         assert_eq!(outcome.credential.access_token, "11".repeat(32));
-        assert_eq!(outcome.credential.refresh_token, "22".repeat(32));
-        // The disk still holds the stale pair because saving failed.
-        assert_eq!(source.load().unwrap().access_token, old_access);
-        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(source.load().unwrap().refresh_token, "22".repeat(32));
+    }
 
-        // Presenting the old rejected access token again adopts the in-memory
-        // pair without presenting the old (rotated) refresh token again.
-        let adopted = gate
+    #[tokio::test]
+    async fn post_send_ambiguous_failure_marks_reauth_across_restart() {
+        let old_access = "aa".repeat(32);
+        let old_refresh = "bb".repeat(32);
+        let source = Arc::new(MemorySource::new(stored(&old_access, &old_refresh)));
+        let refresher = Arc::new(ControllableRefresher {
+            calls: AtomicUsize::new(0),
+            failure: StdMutex::new(RefreshFailure::ResponseLost),
+        });
+        let gate = RefreshGate::new();
+        let error = gate
             .resolve_after_unauthorized(&old_access, source.as_ref(), refresher.as_ref())
             .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::ReauthenticationRequired),
+            "{error:?}"
+        );
+        assert!(
+            source
+                .requires_reauth(&stored(&old_access, &old_refresh))
+                .unwrap()
+        );
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(source.load().unwrap().refresh_token, old_refresh);
+
+        *refresher.failure.lock().unwrap() = RefreshFailure::None;
+        let restarted = RefreshGate::new();
+        let error = restarted
+            .resolve_after_unauthorized(&old_access, source.as_ref(), refresher.as_ref())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::ReauthenticationRequired),
+            "{error:?}"
+        );
+        assert_eq!(
+            refresher.calls.load(Ordering::SeqCst),
+            1,
+            "the consumed refresh token must never be presented again"
+        );
+    }
+
+    struct HangingRefresher {
+        calls: AtomicUsize,
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    impl TokenRefresher for HangingRefresher {
+        fn refresh<'a>(
+            &'a self,
+            _client_id: &'a str,
+            _refresh_token: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<OAuthTokens, Error>> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let started = Arc::clone(&self.started);
+            Box::pin(async move {
+                started.notify_one();
+                std::future::pending::<Result<OAuthTokens, Error>>().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_refresh_marks_credential_consumed() {
+        let old_access = "aa".repeat(32);
+        let old_refresh = "bb".repeat(32);
+        let source = Arc::new(MemorySource::new(stored(&old_access, &old_refresh)));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let refresher = Arc::new(HangingRefresher {
+            calls: AtomicUsize::new(0),
+            started: Arc::clone(&started),
+        });
+        let gate = RefreshGate::new();
+        let task = {
+            let gate = gate.clone();
+            let source = Arc::clone(&source);
+            let refresher = Arc::clone(&refresher);
+            let failed = old_access.clone();
+            tokio::spawn(async move {
+                gate.resolve_after_unauthorized(&failed, source.as_ref(), refresher.as_ref())
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
             .unwrap();
-        assert!(!adopted.refreshed);
-        assert!(adopted.save_error.is_some());
-        assert_eq!(adopted.credential.access_token, "11".repeat(32));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            source
+                .requires_reauth(&stored(&old_access, &old_refresh))
+                .unwrap()
+        );
         assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
 
-        // `load` prefers the in-memory pair over the stale disk value.
-        let loaded = gate.load(source.as_ref()).unwrap();
-        assert_eq!(loaded.access_token, "11".repeat(32));
-        assert!(source.save_attempts.load(Ordering::SeqCst) >= 3);
+        let restarted = RefreshGate::new();
+        let success = CountingRefresher {
+            calls: AtomicUsize::new(0),
+        };
+        let error = restarted
+            .resolve_after_unauthorized(&old_access, source.as_ref(), &success)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::ReauthenticationRequired),
+            "{error:?}"
+        );
+        assert_eq!(success.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.in_flight(), 0);
+    }
 
-        // Once saving succeeds, the retry persists the held pair.
-        source.fail.store(false, Ordering::SeqCst);
-        let (loaded, save_error) = gate.load_with_status(source.as_ref()).unwrap();
-        assert!(save_error.is_none());
-        assert_eq!(loaded.access_token, "11".repeat(32));
-        assert_eq!(source.load().unwrap().access_token, "11".repeat(32));
-        assert_eq!(source.load().unwrap().refresh_token, "22".repeat(32));
-        assert_eq!(source.saves.load(Ordering::SeqCst), 1);
+    #[tokio::test]
+    async fn concurrent_connect_replacement_makes_old_refresh_save_fail() {
+        let old_access = "aa".repeat(32);
+        let old_refresh = "bb".repeat(32);
+        let source = Arc::new(MemorySource::new(stored(&old_access, &old_refresh)));
+        struct ReplacingRefresher {
+            source: Arc<MemorySource>,
+        }
+        impl TokenRefresher for ReplacingRefresher {
+            fn refresh<'a>(
+                &'a self,
+                _client_id: &'a str,
+                _refresh_token: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<OAuthTokens, Error>> + Send + 'a>> {
+                let source = Arc::clone(&self.source);
+                Box::pin(async move {
+                    // Simulate a `connect` replacement while the refresh was in flight.
+                    let mut credential = source.credential.lock().unwrap();
+                    credential.client_id = "44".repeat(32);
+                    credential.access_token = "55".repeat(32);
+                    credential.refresh_token = "66".repeat(32);
+                    Ok(OAuthTokens {
+                        access_token: "11".repeat(32),
+                        refresh_token: "22".repeat(32),
+                        expires_in: 600,
+                        scope: "read:all".into(),
+                    })
+                })
+            }
+        }
+        let gate = RefreshGate::new();
+        let error = gate
+            .resolve_after_unauthorized(
+                &old_access,
+                source.as_ref(),
+                &ReplacingRefresher {
+                    source: Arc::clone(&source),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::CredentialReplaced), "{error:?}");
+        // The replacement credential must remain intact.
+        let current = source.load().unwrap();
+        assert_eq!(current.client_id, "44".repeat(32));
+        assert_eq!(current.access_token, "55".repeat(32));
+        assert_eq!(current.refresh_token, "66".repeat(32));
+        assert_eq!(source.saves.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -683,6 +1295,86 @@ mod tests {
             .unwrap();
         assert!(refreshed.refreshed);
         assert_eq!(refreshed.credential.access_token, "11".repeat(32));
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn token_transport_separates_unreachable_from_response_loss() {
+        let socket_path = std::path::PathBuf::from("/tmp").join(format!(
+            "hc-{}-{}.sock",
+            std::process::id(),
+            &protocol::hex(&crate::random_id().unwrap())[..8]
+        ));
+        let info = protocol::ConnectionInfo {
+            version: protocol::CONNECTION_INFO_VERSION,
+            cluster_id: protocol::hex(&[1; 32]),
+            node_id: protocol::hex(&[2; 32]),
+            socket: Some(socket_path.to_string_lossy().into_owned()),
+            endpoint: None,
+            certificate: None,
+        };
+        let client = Client::anonymous(info)
+            .unwrap()
+            .with_token_deadline(Duration::from_millis(80));
+        let client_id = "33".repeat(32);
+        let refresh_token = "44".repeat(32);
+        // No listener: connection setup fails before any request is sent.
+        let error = client
+            .token_refresh(&client_id, &refresh_token)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Unreachable), "{error:?}");
+
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            // Accept and hold the connection past the client deadline without
+            // sending a response: the request was sent, so the outcome is
+            // ambiguous rather than unreachable.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(stream);
+        });
+        let error = client
+            .token_refresh(&client_id, &refresh_token)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::ResponseLost), "{error:?}");
+        server.abort();
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[tokio::test]
+    async fn wait_idle_waits_for_the_refresh_to_finish() {
+        let source = Arc::new(MemorySource::new(stored(
+            &"aa".repeat(32),
+            &"bb".repeat(32),
+        )));
+        let refresher = Arc::new(CountingRefresher {
+            calls: AtomicUsize::new(0),
+        });
+        let gate = RefreshGate::new();
+        let failed = "aa".repeat(32);
+        let task = {
+            let gate = gate.clone();
+            let source = Arc::clone(&source);
+            let refresher = Arc::clone(&refresher);
+            tokio::spawn(async move {
+                gate.resolve_after_unauthorized(&failed, source.as_ref(), refresher.as_ref())
+                    .await
+            })
+        };
+        while gate.in_flight() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let waiter = {
+            let gate = gate.clone();
+            tokio::task::spawn_blocking(move || gate.wait_idle(Duration::from_secs(1)))
+        };
+        assert!(waiter.await.unwrap());
+        assert_eq!(gate.in_flight(), 0);
+        assert!(task.await.unwrap().unwrap().refreshed);
         assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
     }
 }

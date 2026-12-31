@@ -594,17 +594,10 @@ impl ProviderLoop {
     async fn access_token(&self) -> Result<[u8; 32], String> {
         let disk = Credentials::load(&self.dir)?;
         let now = auth::now_seconds();
-        // Hold the cross-process credential lock only when a refresh may be
-        // needed, so a rotation by another `wiki-server` process is adopted
-        // instead of presenting a consumed refresh token.
-        let _lock = if disk.needs_refresh(now) {
-            Some(auth::lock_credentials(&self.dir)?)
-        } else {
-            None
-        };
-        let stored = self.gate.load(self.source.as_ref()).map_err(|_| {
-            "cannot load node credentials through the shared refresh gate".to_owned()
-        })?;
+        let stored = self
+            .gate
+            .load(self.source.as_ref())
+            .map_err(|error| auth::refresh_failure_message(&self.dir, &error))?;
         if disk.needs_refresh(now) && stored.access_token == disk.access_token {
             let token_client = Client::anonymous(self.info.clone())
                 .map_err(|error| format!("cannot open the node token endpoint: {error}"))?;
@@ -617,11 +610,6 @@ impl ProviderLoop {
                 )
                 .await
                 .map_err(|error| auth::refresh_failure_message(&self.dir, &error))?;
-            if outcome.save_error.is_some() {
-                eprintln!(
-                    "provider: warning: refreshed credentials could not be saved; keeping them in memory"
-                );
-            }
             return protocol::unhex::<32>(&outcome.credential.access_token)
                 .map_err(|_| "node token endpoint returned an invalid access token".to_owned());
         }
@@ -644,7 +632,6 @@ impl ProviderLoop {
                         );
                     }
                     gate_entries += 1;
-                    let _lock = auth::lock_credentials(&self.dir)?;
                     let token_client = Client::anonymous(self.info.clone())
                         .map_err(|error| format!("cannot open the node token endpoint: {error}"))?;
                     let failed = protocol::hex(&access);
@@ -655,11 +642,6 @@ impl ProviderLoop {
                         .map_err(|error| auth::refresh_failure_message(&self.dir, &error))?;
                     if outcome.refreshed {
                         actual_refresh = true;
-                    }
-                    if outcome.save_error.is_some() {
-                        eprintln!(
-                            "provider: warning: refreshed credentials could not be saved; keeping them in memory"
-                        );
                     }
                 }
                 Err(error) => return Err(format!("attach failed: {error}")),

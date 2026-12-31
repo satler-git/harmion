@@ -100,8 +100,24 @@ pub(super) fn serve(path: &Path, node: PathBuf) -> Result<(), Box<dyn std::error
     clients.lock().expect("clients lock").shutdown_all();
     join_handlers(handlers);
     provider_loop::shutdown(provider_stop, provider_threads);
+    wait_for_refresh_shutdown();
     eprintln!("wiki-server stopped");
     Ok(())
+}
+
+/// Bounded wait for an OAuth refresh (reload through save) that is still in
+/// flight in a request handler, subscription pump, or provider loop when the
+/// server is asked to stop. Interrupting between node rotation and disk save
+/// would leave a consumed refresh token on disk.
+fn wait_for_refresh_shutdown() {
+    let gate = crate::auth::shared_refresh_gate();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while gate.in_flight() > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if gate.in_flight() > 0 {
+        eprintln!("wiki-server: an OAuth refresh did not finish before shutdown; exiting anyway");
+    }
 }
 
 /// A fresh node may not have created `$XDG_RUNTIME_DIR/harmion` yet; the

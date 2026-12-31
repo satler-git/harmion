@@ -133,6 +133,32 @@ pub fn app_socket(node_id_hex: &str) -> std::io::Result<PathBuf> {
     Ok(node_socket_dir(node_id_hex)?.join("app.sock"))
 }
 
+/// Open and exclusively lock an owner-only credential lock file.
+///
+/// Uses `flock` on Unix so separate open file descriptions conflict even
+/// within one process (two independent refresh gates sharing the same
+/// directory), and across processes. The lock is released when the returned
+/// file is dropped.
+pub fn open_credential_lock(path: &Path) -> io::Result<File> {
+    let file = options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+    }
+    #[cfg(not(unix))]
+    {
+        file.lock()?;
+    }
+    Ok(file)
+}
+
 #[derive(Clone, Debug)]
 pub struct ProtectedDir {
     root: PathBuf,

@@ -66,6 +66,18 @@ fn render_error(error: &Error) -> String {
         Error::Client(harmion_client::Error::Transport) => {
             "cannot reach the node; is harmiond running?".into()
         }
+        Error::Client(harmion_client::Error::Unreachable) => {
+            "cannot reach the node token endpoint; check harmiond".into()
+        }
+        Error::Client(harmion_client::Error::ResponseLost) => {
+            "the node token response was lost; reconnect the app".into()
+        }
+        Error::Client(harmion_client::Error::ReauthenticationRequired) => {
+            "the saved connection requires re-authentication; run `mote connect`".into()
+        }
+        Error::Client(harmion_client::Error::CredentialReplaced) => {
+            "the saved connection was replaced; run `mote connect`".into()
+        }
         Error::Client(harmion_client::Error::Timeout) => "the node did not answer in time".into(),
         Error::Client(harmion_client::Error::InvalidDiscovery) => {
             "node directory has an invalid connection.json".into()

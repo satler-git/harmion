@@ -12,6 +12,19 @@ pub enum Error {
     InvalidResponse,
     Transport,
     Timeout,
+    /// The token endpoint was not reached before any request bytes were sent
+    /// (for example a missing or refusing Unix socket, or a failed connection
+    /// setup). The refresh token is still safe to retry.
+    Unreachable,
+    /// The token request may have reached the node, but its response was lost,
+    /// timed out, or was malformed. The refresh token may already be consumed.
+    ResponseLost,
+    /// Stored credentials cannot be rotated automatically; the app must
+    /// reconnect instead of presenting the old refresh token again.
+    ReauthenticationRequired,
+    /// A concurrent connection replacement changed the stored `client_id` or
+    /// consumed refresh token before a rotation could be saved.
+    CredentialReplaced,
     /// A non-200 App API response, with its status, error code, optional batch
     /// index, and raw response body preserved.
     Api(ApiError),
@@ -30,6 +43,21 @@ impl fmt::Display for Error {
             // owner. Keep the structured Debug form for variant-level errors,
             // but render API bodies as text instead of a byte array.
             Self::Api(error) => error.fmt(formatter),
+            Self::Unreachable => {
+                write!(formatter, "the node token endpoint is unreachable")
+            }
+            Self::ResponseLost => {
+                write!(formatter, "the node token endpoint response was lost")
+            }
+            Self::ReauthenticationRequired => {
+                write!(
+                    formatter,
+                    "the stored credentials require re-authentication"
+                )
+            }
+            Self::CredentialReplaced => {
+                write!(formatter, "the stored credentials were replaced")
+            }
             other => write!(formatter, "{other:?}"),
         }
     }

@@ -1,5 +1,5 @@
 //! Native App API client. Does not open node databases or execute node use cases.
-pub use harmion_local::ProtectedDir;
+pub use harmion_local::{ProtectedDir, open_credential_lock};
 pub use harmion_protocol as protocol;
 mod error;
 mod export_directory;
@@ -15,8 +15,9 @@ pub use error::{ApiError, ApiErrorCode, Error};
 pub use frontier::FrontierWait;
 pub use management::{ManagementClient, ManagementSubscription};
 pub use oauth::{
-    CredentialSource, OAuthTokens, RefreshGate, RefreshOutcome, StoredCredential, TokenRefresher,
-    parse_scope,
+    CredentialLock, CredentialLockFuture, CredentialSource, OAuthTokens, RefreshGate,
+    RefreshOutcome, StoredCredential, TokenRefresher, encode_reauth_marker, parse_scope,
+    reauth_marker_matches,
 };
 pub use protocol::frontier::Frontier;
 pub use provider::{ProviderClient, ProviderEvent};
@@ -134,6 +135,9 @@ pub struct Client {
     credential: RwLock<[u8; 32]>,
     token_format: protocol::TokenFormat,
     refresh: Option<Arc<RefreshConfig>>,
+    /// Per-client deadline for the local OAuth token endpoint. Normal App API
+    /// calls keep their operation-specific deadlines in `call_bytes`.
+    token_deadline: Duration,
 }
 
 struct RefreshConfig {
@@ -162,6 +166,7 @@ impl Client {
             credential: RwLock::new(credential),
             token_format: protocol::TokenFormat::V1,
             refresh: None,
+            token_deadline: DEADLINE,
         })
     }
 
@@ -175,6 +180,12 @@ impl Client {
     /// Attach a credential source using the process-wide shared refresh gate.
     pub fn with_shared_refresh(self, source: Arc<dyn CredentialSource>) -> Self {
         self.with_refresh(source, RefreshGate::shared())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_token_deadline(mut self, deadline: Duration) -> Self {
+        self.token_deadline = deadline;
+        self
     }
 
     /// Build a client whose initial credential is loaded from `source`.
@@ -209,6 +220,7 @@ pub(crate) fn test_client(transport: Transport, credential: [u8; 32]) -> Client 
         credential: RwLock::new(credential),
         token_format: protocol::TokenFormat::V1,
         refresh: None,
+        token_deadline: DEADLINE,
     }
 }
 
@@ -688,7 +700,7 @@ impl Client {
         Err(api_error(response).await)
     }
 
-    async fn request_once(
+    fn build_request(
         &self,
         credential: [u8; 32],
         operation: &str,
@@ -696,15 +708,7 @@ impl Client {
         owner: Option<&OwnerAssertion>,
         read_only: bool,
         resume_wait: ResumeWait,
-    ) -> Result<(Response<Incoming>, Connection), Error> {
-        let stream = open_transport(&self.transport).await?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|_| Error::Transport)?;
-        let connection = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        let connection = Connection(connection);
+    ) -> Result<Request<Full<Bytes>>, Error> {
         let mut authorization =
             hyper::header::HeaderValue::from_str(&format!("Bearer {}", protocol::hex(&credential)))
                 .map_err(|_| Error::InvalidRequest)?;
@@ -739,11 +743,91 @@ impl Client {
         let request = builder
             .body(Full::new(Bytes::copy_from_slice(body)))
             .map_err(|_| Error::InvalidRequest)?;
+        Ok(request)
+    }
+
+    async fn request_once(
+        &self,
+        credential: [u8; 32],
+        operation: &str,
+        body: &[u8],
+        owner: Option<&OwnerAssertion>,
+        read_only: bool,
+        resume_wait: ResumeWait,
+    ) -> Result<(Response<Incoming>, Connection), Error> {
+        let stream = open_transport(&self.transport).await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| Error::Transport)?;
+        let connection = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let connection = Connection(connection);
+        let request =
+            self.build_request(credential, operation, body, owner, read_only, resume_wait)?;
         let response = sender
             .send_request(request)
             .await
             .map_err(|_| Error::Transport)?;
         Ok((response, connection))
+    }
+
+    /// Send the local OAuth token request with a strict send-phase split.
+    ///
+    /// Connection establishment failures are reported as [`Error::Unreachable`]:
+    /// the node never received the refresh token and retrying is safe. Once the
+    /// HTTP request has been sent, a timeout, reset, or malformed reply is
+    /// [`Error::ResponseLost`] because the node may already have committed a
+    /// refresh-token rotation.
+    pub(crate) async fn token_call_bytes(
+        &self,
+        operation: &str,
+        body: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        if operation.is_empty()
+            || !operation
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'-')
+            || body.len() > MAX_RECORD_BYTES
+        {
+            return Err(Error::InvalidRequest);
+        }
+        let credential = self.credential_bytes();
+        let request =
+            self.build_request(credential, operation, body, None, false, ResumeWait::Wait)?;
+        let stream = match timeout(self.token_deadline, open_transport(&self.transport)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(_)) | Err(_) => return Err(Error::Unreachable),
+        };
+        let (mut sender, connection) = match timeout(
+            self.token_deadline,
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+        )
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) | Err(_) => return Err(Error::Unreachable),
+        };
+        let _connection = Connection(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
+        let response = match timeout(self.token_deadline, sender.send_request(request)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) | Err(_) => return Err(Error::ResponseLost),
+        };
+        let status = response.status();
+        if status == hyper::StatusCode::OK {
+            let limited = Limited::new(response.into_body(), MAX_APP_RESPONSE_BYTES);
+            let bytes = match timeout(self.token_deadline, limited.collect()).await {
+                Ok(Ok(body)) => body.to_bytes().to_vec(),
+                Ok(Err(_)) | Err(_) => return Err(Error::ResponseLost),
+            };
+            return Ok(bytes);
+        }
+        match timeout(self.token_deadline, api_error(response)).await {
+            Ok(error) => Err(error),
+            Err(_) => Err(Error::api_status(status.as_u16())),
+        }
     }
 
     async fn refresh_after_unauthorized(&self, failed: [u8; 32]) -> Result<RefreshOutcome, Error> {

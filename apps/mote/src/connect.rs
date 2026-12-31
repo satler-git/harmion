@@ -153,7 +153,10 @@ where
             render_error(&error)
         );
     }
-    credentials.save(&directory)?;
+    {
+        let _lock = auth::lock_credentials(&directory)?;
+        credentials.save(&directory)?;
+    }
     if output.json {
         writeln!(
             io::stdout(),
@@ -353,7 +356,7 @@ pub(super) async fn open_client(
                 .with_token_format(protocol::TokenFormat::V2))
         }
         None => {
-            let mut credentials = Credentials::load(&directory)?.ok_or_else(|| {
+            let mut credentials = Credentials::load_checked(&directory)?.ok_or_else(|| {
                 Error::Message(format!(
                     "no Mote credentials for {}; run `mote connect` or pass --token-file/MOTE_TOKEN",
                     directory.display()
@@ -364,6 +367,9 @@ pub(super) async fn open_client(
             } else if credentials.needs_refresh()
                 && let Err(error) = credentials.refresh(&directory).await
             {
+                // A post-send ambiguity or failed save has recorded a durable
+                // re-auth marker; fail closed instead of using the old token.
+                let _ = Credentials::load_checked(&directory)?;
                 eprintln!(
                     "mote: warning: OAuth refresh failed; using the current access token: {}",
                     render_error(&error)

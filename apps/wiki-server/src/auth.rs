@@ -18,13 +18,14 @@ use harmion_client::protocol::interpreter::ProviderId;
 use harmion_client::protocol::{self, ConnectionInfo, FilterSpec};
 use harmion_client::{
     CredentialSource, Error as ClientError, OAuthTokens, ProtectedDir, RefreshGate,
-    StoredCredential, parse_scope,
+    StoredCredential, encode_reauth_marker, parse_scope, reauth_marker_matches,
 };
 use serde::{Deserialize, Serialize};
 
 pub const CREDENTIALS_FILE: &str = "credentials.json";
 pub const CONNECTION_FILE: &str = "connection.json";
 pub(crate) const CREDENTIALS_LOCK: &str = "credentials.lock";
+pub(crate) const CREDENTIALS_REAUTH_FILE: &str = "credentials.reauth";
 const CREDENTIALS_VERSION: u32 = 1;
 const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 /// Refresh shortly before the node would reject the access token.
@@ -63,13 +64,70 @@ impl CredentialSource for FileCredentialSource {
         })
     }
 
-    fn save(&self, tokens: &OAuthTokens) -> Result<(), ClientError> {
+    fn save(&self, expected: &StoredCredential, tokens: &OAuthTokens) -> Result<(), ClientError> {
         let mut credentials =
             Credentials::load(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        if credentials.client_id != expected.client_id {
+            return Err(ClientError::CredentialReplaced);
+        }
+        if credentials.refresh_token != expected.refresh_token {
+            // Another writer already rotated or replaced the pair. Treat only
+            // the exact new pair as an idempotent retry; otherwise refuse to
+            // overwrite the newer credentials.
+            let already_new = credentials.access_token == tokens.access_token
+                && credentials.refresh_token == tokens.refresh_token;
+            if !already_new {
+                return Err(ClientError::CredentialReplaced);
+            }
+            self.clear_reauth_required(expected)?;
+            return Ok(());
+        }
         credentials.apply_refresh(tokens.clone(), now_seconds());
         credentials
             .save(&self.dir)
+            .map_err(|_| ClientError::InvalidResponse)?;
+        let _ = self.clear_reauth_required(expected);
+        Ok(())
+    }
+
+    fn lock(&self) -> harmion_client::CredentialLockFuture<'_> {
+        let dir = self.dir.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let file = lock_credentials(&dir).map_err(|_| ClientError::InvalidResponse)?;
+                Ok(Box::new(file) as Box<dyn harmion_client::CredentialLock>)
+            })
+            .await
+            .map_err(|_| ClientError::InvalidResponse)?
+        })
+    }
+
+    fn lock_sync(&self) -> Result<Box<dyn harmion_client::CredentialLock>, ClientError> {
+        let file = lock_credentials(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        Ok(Box::new(file))
+    }
+
+    fn mark_reauth_required(&self, credential: &StoredCredential) -> Result<(), ClientError> {
+        let directory = ProtectedDir::open(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        directory
+            .replace(CREDENTIALS_REAUTH_FILE, &encode_reauth_marker(credential))
             .map_err(|_| ClientError::InvalidResponse)
+    }
+
+    fn clear_reauth_required(&self, _credential: &StoredCredential) -> Result<(), ClientError> {
+        let directory = ProtectedDir::open(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        directory
+            .remove(CREDENTIALS_REAUTH_FILE)
+            .map_err(|_| ClientError::InvalidResponse)
+    }
+
+    fn requires_reauth(&self, credential: &StoredCredential) -> Result<bool, ClientError> {
+        let directory = ProtectedDir::open(&self.dir).map_err(|_| ClientError::InvalidResponse)?;
+        match directory.read(CREDENTIALS_REAUTH_FILE, 4096) {
+            Ok(bytes) => Ok(reauth_marker_matches(credential, &bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(ClientError::InvalidResponse),
+        }
     }
 }
 
@@ -86,20 +144,8 @@ pub(crate) fn credential_source(dir: &Path) -> Arc<FileCredentialSource> {
 /// file is owner-only like the credential file.
 pub(crate) fn lock_credentials(dir: &Path) -> Result<std::fs::File, String> {
     let path = dir.join(CREDENTIALS_LOCK);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    file.lock()
-        .map_err(|error| format!("cannot lock {}: {error}", path.display()))?;
-    Ok(file)
+    harmion_client::open_credential_lock(&path)
+        .map_err(|error| format!("cannot lock {}: {error}", path.display()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,7 +257,9 @@ impl Credentials {
                     "cannot write {} (mode 0600): {error}",
                     dir.join(CREDENTIALS_FILE).display()
                 )
-            })
+            })?;
+        let _ = directory.remove(CREDENTIALS_REAUTH_FILE);
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -337,7 +385,13 @@ pub fn refresh_failure_message(dir: &Path, error: &ClientError) -> String {
     match error {
         ClientError::OAuth(code) if code == "invalid_grant" => reconnect,
         ClientError::Api(api) if api.status == 400 => reconnect,
-        ClientError::Transport | ClientError::Timeout => format!(
+        ClientError::ReauthenticationRequired
+        | ClientError::CredentialReplaced
+        | ClientError::ResponseLost => reconnect,
+        ClientError::Unreachable
+        | ClientError::Io(_)
+        | ClientError::Transport
+        | ClientError::Timeout => format!(
             "cannot reach the node token endpoint ({}); the saved credentials were not changed",
             dir.display()
         ),
@@ -545,5 +599,310 @@ mod tests {
             &ClientError::OAuth("invalid_grant".to_owned()),
         );
         assert!(message.contains("wiki-server connect"), "{message}");
+    }
+
+    use harmion_client::{OAuthTokens, StoredCredential, TokenRefresher};
+    use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RefreshMode {
+        Success,
+        Unreachable,
+        ResponseLost,
+    }
+
+    struct ScriptedRefresher {
+        calls: AtomicUsize,
+        mode: Mutex<RefreshMode>,
+        delay: std::time::Duration,
+    }
+
+    impl ScriptedRefresher {
+        fn new(mode: RefreshMode, delay: std::time::Duration) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                mode: Mutex::new(mode),
+                delay,
+            }
+        }
+
+        fn set_mode(&self, mode: RefreshMode) {
+            *self.mode.lock().unwrap() = mode;
+        }
+    }
+
+    impl TokenRefresher for ScriptedRefresher {
+        fn refresh<'a>(
+            &'a self,
+            _client_id: &'a str,
+            _refresh_token: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<OAuthTokens, ClientError>> + Send + 'a>,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mode = *self.mode.lock().unwrap();
+            let delay = self.delay;
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                match mode {
+                    RefreshMode::Success => Ok(OAuthTokens {
+                        access_token: "44".repeat(32),
+                        refresh_token: "55".repeat(32),
+                        expires_in: 600,
+                        scope: "read:all".into(),
+                    }),
+                    RefreshMode::Unreachable => Err(ClientError::Unreachable),
+                    RefreshMode::ResponseLost => Err(ClientError::ResponseLost),
+                }
+            })
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn stored_old() -> StoredCredential {
+        StoredCredential {
+            client_id: CLIENT.to_owned(),
+            access_token: ACCESS.to_owned(),
+            refresh_token: REFRESH.to_owned(),
+        }
+    }
+
+    #[test]
+    fn independent_gates_on_one_file_refresh_once() {
+        let directory = TempDir::new("independent-gates");
+        credentials().save(&directory.path).unwrap();
+        let source = Arc::new(FileCredentialSource::new(&directory.path));
+        let refresher = Arc::new(ScriptedRefresher::new(
+            RefreshMode::Success,
+            std::time::Duration::from_millis(50),
+        ));
+        let outcomes = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let source = Arc::clone(&source);
+                let refresher = Arc::clone(&refresher);
+                handles.push(scope.spawn(move || {
+                    let gate = RefreshGate::new();
+                    let runtime = runtime();
+                    runtime
+                        .block_on(gate.resolve_after_unauthorized(
+                            ACCESS,
+                            source.as_ref(),
+                            refresher.as_ref(),
+                        ))
+                        .unwrap()
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            refresher.calls.load(Ordering::SeqCst),
+            1,
+            "only one process/gate may present the refresh token"
+        );
+        let refreshed = outcomes.iter().filter(|outcome| outcome.refreshed).count();
+        assert_eq!(refreshed, 1);
+        for outcome in outcomes {
+            assert_eq!(outcome.credential.access_token, "44".repeat(32));
+            assert_eq!(outcome.credential.refresh_token, "55".repeat(32));
+        }
+        let persisted = serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(directory.path.join(CREDENTIALS_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted["access_token"], "44".repeat(32));
+        assert_eq!(persisted["refresh_token"], "55".repeat(32));
+    }
+
+    #[test]
+    fn post_send_ambiguity_marks_durable_reauth_and_survives_restart() {
+        let directory = TempDir::new("ambiguous");
+        credentials().save(&directory.path).unwrap();
+        let source = Arc::new(FileCredentialSource::new(&directory.path));
+        let refresher = Arc::new(ScriptedRefresher::new(
+            RefreshMode::ResponseLost,
+            std::time::Duration::ZERO,
+        ));
+        let gate = RefreshGate::new();
+        let error = runtime()
+            .block_on(gate.resolve_after_unauthorized(ACCESS, source.as_ref(), refresher.as_ref()))
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::ReauthenticationRequired),
+            "{error:?}"
+        );
+        assert!(directory.path.join(CREDENTIALS_REAUTH_FILE).exists());
+        assert!(source.requires_reauth(&stored_old()).unwrap());
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+
+        // A fresh source and gate simulate restarting the process.
+        let restarted_source = Arc::new(FileCredentialSource::new(&directory.path));
+        let restarted = RefreshGate::new();
+        refresher.set_mode(RefreshMode::Success);
+        let error = runtime()
+            .block_on(restarted.resolve_after_unauthorized(
+                ACCESS,
+                restarted_source.as_ref(),
+                refresher.as_ref(),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::ReauthenticationRequired),
+            "{error:?}"
+        );
+        assert_eq!(
+            refresher.calls.load(Ordering::SeqCst),
+            1,
+            "the consumed refresh token must not be presented again after restart"
+        );
+    }
+
+    #[test]
+    fn unreachable_token_endpoint_does_not_mark_or_consume_the_token() {
+        let directory = TempDir::new("unreachable");
+        credentials().save(&directory.path).unwrap();
+        let source = Arc::new(FileCredentialSource::new(&directory.path));
+        let refresher = Arc::new(ScriptedRefresher::new(
+            RefreshMode::Unreachable,
+            std::time::Duration::ZERO,
+        ));
+        let gate = RefreshGate::new();
+        let error = runtime()
+            .block_on(gate.resolve_after_unauthorized(ACCESS, source.as_ref(), refresher.as_ref()))
+            .unwrap_err();
+        assert!(matches!(error, ClientError::Unreachable), "{error:?}");
+        assert!(!directory.path.join(CREDENTIALS_REAUTH_FILE).exists());
+        assert!(!source.requires_reauth(&stored_old()).unwrap());
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+
+        refresher.set_mode(RefreshMode::Success);
+        let outcome = runtime()
+            .block_on(gate.resolve_after_unauthorized(ACCESS, source.as_ref(), refresher.as_ref()))
+            .unwrap();
+        assert!(outcome.refreshed);
+        assert_eq!(outcome.credential.access_token, "44".repeat(32));
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn save_rejects_a_client_replacement_and_keeps_the_new_credentials() {
+        let directory = TempDir::new("replace");
+        credentials().save(&directory.path).unwrap();
+        let source = FileCredentialSource::new(&directory.path);
+        let expected = stored_old();
+        let mut replacement = credentials();
+        replacement.client_id = "44".repeat(32);
+        replacement.access_token = "55".repeat(32);
+        replacement.refresh_token = "66".repeat(32);
+        replacement.save(&directory.path).unwrap();
+        let error = source
+            .save(
+                &expected,
+                &OAuthTokens {
+                    access_token: "11".repeat(32),
+                    refresh_token: "22".repeat(32),
+                    expires_in: 600,
+                    scope: "read:all".into(),
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::CredentialReplaced),
+            "{error:?}"
+        );
+        let persisted = Credentials::load(&directory.path).unwrap();
+        assert_eq!(persisted.client_id, "44".repeat(32));
+        assert_eq!(persisted.access_token, "55".repeat(32));
+        assert_eq!(persisted.refresh_token, "66".repeat(32));
+    }
+
+    struct FailingSaveFileSource(FileCredentialSource);
+
+    impl CredentialSource for FailingSaveFileSource {
+        fn load(&self) -> Result<StoredCredential, ClientError> {
+            self.0.load()
+        }
+
+        fn save(
+            &self,
+            _expected: &StoredCredential,
+            _tokens: &OAuthTokens,
+        ) -> Result<(), ClientError> {
+            Err(ClientError::InvalidResponse)
+        }
+
+        fn lock(&self) -> harmion_client::CredentialLockFuture<'_> {
+            self.0.lock()
+        }
+
+        fn lock_sync(&self) -> Result<Box<dyn harmion_client::CredentialLock>, ClientError> {
+            self.0.lock_sync()
+        }
+
+        fn mark_reauth_required(&self, credential: &StoredCredential) -> Result<(), ClientError> {
+            self.0.mark_reauth_required(credential)
+        }
+
+        fn clear_reauth_required(&self, credential: &StoredCredential) -> Result<(), ClientError> {
+            self.0.clear_reauth_required(credential)
+        }
+
+        fn requires_reauth(&self, credential: &StoredCredential) -> Result<bool, ClientError> {
+            self.0.requires_reauth(credential)
+        }
+    }
+
+    #[test]
+    fn save_failure_after_refresh_marks_durable_reauth_across_restart() {
+        let directory = TempDir::new("save-failure");
+        credentials().save(&directory.path).unwrap();
+        let failing = FailingSaveFileSource(FileCredentialSource::new(&directory.path));
+        let refresher = Arc::new(ScriptedRefresher::new(
+            RefreshMode::Success,
+            std::time::Duration::ZERO,
+        ));
+        let gate = RefreshGate::new();
+        let error = runtime()
+            .block_on(gate.resolve_after_unauthorized(ACCESS, &failing, refresher.as_ref()))
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::ReauthenticationRequired),
+            "{error:?}"
+        );
+        assert!(directory.path.join(CREDENTIALS_REAUTH_FILE).exists());
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+        let persisted = Credentials::load(&directory.path).unwrap();
+        assert_eq!(persisted.access_token, ACCESS);
+        assert_eq!(persisted.refresh_token, REFRESH);
+
+        let restart_source = FileCredentialSource::new(&directory.path);
+        let restarted = RefreshGate::new();
+        let error = runtime()
+            .block_on(restarted.resolve_after_unauthorized(
+                ACCESS,
+                &restart_source,
+                refresher.as_ref(),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::ReauthenticationRequired),
+            "{error:?}"
+        );
+        assert_eq!(
+            refresher.calls.load(Ordering::SeqCst),
+            1,
+            "a failed save must never lead to re-presenting the consumed refresh token"
+        );
     }
 }
