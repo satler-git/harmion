@@ -60,6 +60,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Dp
@@ -85,6 +86,46 @@ internal fun Modifier.reportVisibleLine(layout: TextLayoutResult?, report: (Stri
         } else null
         report(excerpt)
     }
+
+/**
+ * The layout text only when it matches [transformed]. A text field delivers its
+ * layout asynchronously, so a recomposition can still hold the previous result.
+ */
+internal fun currentLayoutTextFor(
+    layoutText: String?,
+    transformed: TransformedText,
+): String? = layoutText?.takeIf { it == transformed.text.text }
+
+/** Returns [layout] only when its measured text still matches [transformed]. */
+internal fun currentLayoutFor(
+    layout: TextLayoutResult?,
+    transformed: TransformedText,
+): TextLayoutResult? =
+    layout?.takeIf { currentLayoutTextFor(it.layoutInput.text.text, transformed) != null }
+
+/**
+ * Maps a source offset into the layout's transformed coordinates. The result
+ * is clamped to the layout's own text length, not the current transformed text
+ * length, so a stale layout can never receive an out-of-range offset.
+ */
+internal fun layoutOffsetFor(
+    mapping: OffsetMapping,
+    sourceOffset: Int,
+    layoutTextLength: Int,
+): Int {
+    val length = layoutTextLength.coerceAtLeast(0)
+    return mapping.originalToTransformed(sourceOffset.coerceAtLeast(0)).coerceIn(0, length)
+}
+
+/** Maps a layout offset back to a source offset clamped to the source text. */
+internal fun sourceOffsetFor(
+    mapping: OffsetMapping,
+    transformedOffset: Int,
+    sourceTextLength: Int,
+): Int {
+    val length = sourceTextLength.coerceAtLeast(0)
+    return mapping.transformedToOriginal(transformedOffset.coerceAtLeast(0)).coerceIn(0, length)
+}
 
 /** Targets whose link spans do not resolve in [index]. */
 internal fun missingLinkTargets(
@@ -166,7 +207,7 @@ internal fun EditorTextRun(
     }
     val itemsByLine = remember(listItems) { listItems.associateBy { it.line } }
     val controls =
-        remember(value.text, focused, foldedStarts) {
+        remember(value.text, value.selection, focused, foldedStarts) {
             visibleListControls(
                 value.text,
                 if (focused) activeLines(value) else emptySet(),
@@ -179,6 +220,7 @@ internal fun EditorTextRun(
     var cursorBoxSize by remember { mutableStateOf(IntSize.Zero) }
     val latestValue by rememberUpdatedState(value)
     val latestLayout by rememberUpdatedState(layout)
+    val latestTransformed by rememberUpdatedState(transformed)
     val latestScrollKey by rememberUpdatedState(scrollKey)
     LaunchedEffect(focused, cursorRequester != null) {
         val requester = cursorRequester ?: return@LaunchedEffect
@@ -186,7 +228,7 @@ internal fun EditorTextRun(
         snapshotFlow {
             CursorScroll(
                 latestValue.selection.min,
-                latestLayout,
+                currentLayoutFor(latestLayout, latestTransformed),
                 latestScrollKey,
                 cursorBoxSize,
             )
@@ -210,25 +252,29 @@ internal fun EditorTextRun(
             modifier
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 24.dp)
-                .reportVisibleLine(layout, onVisibleLine)
+                .reportVisibleLine(currentLayoutFor(layout, transformed), onVisibleLine)
                 .drawBehind {
-                    val textLayout = layout ?: return@drawBehind
-                    if (textLayout.layoutInput.text.text != transformed.text.text) return@drawBehind
+                    val textLayout = currentLayoutFor(layout, transformed) ?: return@drawBehind
+                    val layoutLength = textLayout.layoutInput.text.length
                     val mapping = transformed.offsetMapping
-                    val lastOffset = transformed.text.length
                     for ((index, item) in listItems.withIndex()) {
                         if (item.line !in guideLines) continue
-                        val firstLine = textLayout.getLineForOffset(mapping.originalToTransformed(item.start))
-                        val lastLine = textLayout.getLineForOffset(mapping.originalToTransformed(item.end))
+                        val firstLine =
+                            textLayout.getLineForOffset(layoutOffsetFor(mapping, item.start, layoutLength))
+                        val lastLine =
+                            textLayout.getLineForOffset(layoutOffsetFor(mapping, item.end, layoutLength))
                         // The innermost indent marks this item's own level.
-                        val offset = mapping.originalToTransformed(guideAnchor(item.start, item.indent))
+                        val offset =
+                            layoutOffsetFor(mapping, guideAnchor(item.start, item.indent), layoutLength)
                         val x = textLayout.getHorizontalPosition(offset, usePrimaryDirection = true)
                         // Keep the guide unbroken through the gap before the next
                         // item at the same depth; a shallower or deeper line ends it.
                         val next = listItems.getOrNull(index + 1)
                         val nextLine =
                             if (next != null && next.line == item.line + 1 && next.depth == item.depth) {
-                                textLayout.getLineForOffset(mapping.originalToTransformed(next.start))
+                                textLayout.getLineForOffset(
+                                    layoutOffsetFor(mapping, next.start, layoutLength),
+                                )
                             } else {
                                 -1
                             }
@@ -256,14 +302,16 @@ internal fun EditorTextRun(
                             val first = itemsByLine[guide.fromLine] ?: continue
                             val last = itemsByLine[guide.toLine] ?: continue
                             val parentVisual =
-                                mapping
-                                    .originalToTransformed(guideAnchor(parent.start, parent.indent))
-                                    .coerceIn(0, lastOffset)
+                                layoutOffsetFor(
+                                    mapping,
+                                    guideAnchor(parent.start, parent.indent),
+                                    layoutLength,
+                                )
                             val x = textLayout.getHorizontalPosition(parentVisual, usePrimaryDirection = true)
                             val firstVisual =
-                                mapping.originalToTransformed(first.start).coerceIn(0, lastOffset)
+                                layoutOffsetFor(mapping, first.start, layoutLength)
                             val lastVisual =
-                                mapping.originalToTransformed(last.end).coerceIn(0, lastOffset)
+                                layoutOffsetFor(mapping, last.end, layoutLength)
                             val top =
                                 textLayout.getLineTop(textLayout.getLineForOffset(firstVisual))
                             val bottom =
@@ -283,11 +331,13 @@ internal fun EditorTextRun(
                     val corner = QUOTE_BAR_RADIUS.toPx()
                     for (bar in quoteBars) {
                         val firstOffset =
-                            mapping.originalToTransformed(bar.start).coerceIn(0, lastOffset)
+                            layoutOffsetFor(mapping, bar.start, layoutLength)
                         val lastOffsetInBar =
-                            mapping
-                                .originalToTransformed((bar.end - 1).coerceAtLeast(bar.start))
-                                .coerceIn(0, lastOffset)
+                            layoutOffsetFor(
+                                mapping,
+                                (bar.end - 1).coerceAtLeast(bar.start),
+                                layoutLength,
+                            )
                         val firstLine = textLayout.getLineForOffset(firstOffset)
                         val lastLine = textLayout.getLineForOffset(lastOffsetInBar)
                         val top = textLayout.getLineTop(firstLine)
@@ -303,13 +353,17 @@ internal fun EditorTextRun(
                     val renderedMissing =
                         missingRanges.mapNotNull { range ->
                             val start =
-                                mapping
-                                    .originalToTransformed(range.first.coerceIn(0, value.text.length))
-                                    .coerceIn(0, lastOffset)
+                                layoutOffsetFor(
+                                    mapping,
+                                    range.first.coerceIn(0, value.text.length),
+                                    layoutLength,
+                                )
                             val end =
-                                mapping
-                                    .originalToTransformed((range.last + 1).coerceIn(0, value.text.length))
-                                    .coerceIn(start, lastOffset)
+                                layoutOffsetFor(
+                                    mapping,
+                                    (range.last + 1).coerceIn(0, value.text.length),
+                                    layoutLength,
+                                ).coerceAtLeast(start)
                             if (end > start) start until end else null
                         }
                     drawDashedUnderlines(textLayout, renderedMissing, FolioColors.MissingLinkBody)
@@ -340,12 +394,14 @@ internal fun EditorTextRun(
                         val dx = up.position.x - down.position.x
                         val dy = up.position.y - down.position.y
                         if (dx * dx + dy * dy > slop * slop) return@awaitEachGesture
-                        val layoutResult = layout ?: return@awaitEachGesture
+                        val currentValue = latestValue
+                        val currentTransformed = latestTransformed
+                        val layoutResult =
+                            currentLayoutFor(latestLayout, currentTransformed) ?: return@awaitEachGesture
+                        val mapping = currentTransformed.offsetMapping
                         val transformedOffset = layoutResult.getOffsetForPosition(up.position)
                         val sourceOffset =
-                            transformed.offsetMapping
-                                .transformedToOriginal(transformedOffset)
-                                .coerceIn(0, value.text.length)
+                            sourceOffsetFor(mapping, transformedOffset, currentValue.text.length)
                         // A tap past the line's right edge must be resolved
                         // before marker/link checks: getOffsetForPosition then
                         // points at the next line's first character.
@@ -354,12 +410,12 @@ internal fun EditorTextRun(
                             val visualStart = layoutResult.getLineStart(tappedLayoutLine)
                             val sourceEnd =
                                 sourceLineEndForVisualStart(
-                                    value.text,
+                                    currentValue.text,
                                     visualStart,
-                                    transformed.offsetMapping,
+                                    mapping,
                                 )
                             onValueChange(
-                                value.copy(
+                                currentValue.copy(
                                     selection = TextRange(sourceEnd),
                                     composition = null,
                                 ),
@@ -373,7 +429,7 @@ internal fun EditorTextRun(
                             try { uriHandler.openUri(url) } catch (_: IllegalArgumentException) { /* No browser installed. */ }
                             return@awaitEachGesture
                         }
-                        val link = linkAt(value.text, sourceOffset)
+                        val link = linkAt(currentValue.text, sourceOffset)
                         if (link != null) {
                             onOpenLink(link)
                             return@awaitEachGesture
@@ -392,13 +448,16 @@ internal fun EditorTextRun(
         visualTransformation = preview,
         onTextLayout = { layout = it },
     )
-        val textLayout = layout
+        val textLayout = currentLayoutFor(layout, transformed)
         if (textLayout != null && focused && cursorRequester != null) {
             val mapping = transformed.offsetMapping
+            val layoutLength = textLayout.layoutInput.text.length
             val cursor =
-                mapping
-                    .originalToTransformed(value.selection.min.coerceIn(0, value.text.length))
-                    .coerceIn(0, transformed.text.length)
+                layoutOffsetFor(
+                    mapping,
+                    value.selection.min.coerceIn(0, value.text.length),
+                    layoutLength,
+                )
             val line = textLayout.getLineForOffset(cursor)
             val top = textLayout.getLineTop(line)
             val bottom = textLayout.getLineBottom(line)
@@ -414,10 +473,10 @@ internal fun EditorTextRun(
             }
         }
       }
-      val textLayout = layout
+      val textLayout = currentLayoutFor(layout, transformed)
       if (textLayout != null) {
         val mapping = transformed.offsetMapping
-        val lastOffset = transformed.text.length
+        val layoutLength = textLayout.layoutInput.text.length
         val foldLabel = stringResource(R.string.action_fold)
         val unfoldLabel = stringResource(R.string.action_unfold)
         val checkLabel = stringResource(R.string.action_toggle_check)
@@ -425,10 +484,7 @@ internal fun EditorTextRun(
         val foldWidthPx = with(density) { foldWidth.toPx() }
         for (control in controls) {
             if (control.hasChildren) {
-                val visual =
-                    mapping
-                        .originalToTransformed(control.markerStart)
-                        .coerceIn(0, lastOffset)
+                val visual = layoutOffsetFor(mapping, control.markerStart, layoutLength)
                 val markerLeft = textLayout.getHorizontalPosition(visual, usePrimaryDirection = true)
                 val line = textLayout.getLineForOffset(visual)
                 val top = textLayout.getLineTop(line)
@@ -469,10 +525,7 @@ internal fun EditorTextRun(
             }
             val checked = control.checked
             if (checked != null) {
-                val visual =
-                    mapping
-                        .originalToTransformed(control.markerStart)
-                        .coerceIn(0, lastOffset)
+                val visual = layoutOffsetFor(mapping, control.markerStart, layoutLength)
                 controlSlotRect(textLayout, visual, includeTrailingSpace = true)?.let { rect ->
                     Box(
                         Modifier

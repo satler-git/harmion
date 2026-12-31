@@ -562,16 +562,18 @@ internal fun EditorScreen(
             segments.indices.all { index ->
                 val segment = segments[index]
                 val next = nextSegments[index]
-                val start = layout.segmentStarts[index]
+                val start = layout.segmentStarts.getOrNull(index)
                 val length =
                     if (segment is WidgetSegment) segment.end - segment.start else texts[index].text.length
-                segment::class == next::class && start == next.start && start + length == next.end &&
+                start != null && segment::class == next::class && start == next.start &&
+                    start + length == next.end &&
                     (segment !is CodeSegment || next !is CodeSegment || segment.block.language == next.block.language)
             }
         ) {
             return
         }
-        val offset = layout.segmentStarts[focusedSegment] + value.selection.min
+        val segmentStart = layout.segmentStarts.getOrNull(focusedSegment) ?: return
+        val offset = segmentStart + value.selection.min
         val fresh = initialTexts(nextSegments, body)
         val target = textSegmentIndexForOffset(nextSegments, offset)
         if (target != null) {
@@ -615,7 +617,7 @@ internal fun EditorScreen(
         val segment = segments.getOrNull(segmentIndex) as? WidgetSegment ?: return
         val layout = layoutEditor(baseBody, segments, currentTexts())
         val body = layout.body
-        val start = layout.segmentStarts[segmentIndex]
+        val start = layout.segmentStarts.getOrNull(segmentIndex) ?: return
         if (start < 0) return
         val length = segment.end - segment.start
         if (length <= 0) return
@@ -636,7 +638,7 @@ internal fun EditorScreen(
         val segment = segments.getOrNull(segmentIndex) ?: return
         val layout = layoutEditor(baseBody, segments, currentTexts())
         val body = layout.body
-        val start = layout.segmentStarts[segmentIndex]
+        val start = layout.segmentStarts.getOrNull(segmentIndex) ?: return
         if (start < 0) return
         val length =
             when (segment) {

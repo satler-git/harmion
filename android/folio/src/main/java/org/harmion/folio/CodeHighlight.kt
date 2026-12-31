@@ -123,10 +123,12 @@ class CodeStyle(
         val highlighted = highlightCode(text.text, language)
         if (hideFences == null) return TransformedText(highlighted, OffsetMapping.Identity)
         val range = codeDisplayRange(text.text, hideFences)
+        val sourceLength = text.text.length
         val body = highlighted.subSequence(range.first, range.last + 1)
         return TransformedText(body, object : OffsetMapping {
             override fun originalToTransformed(offset: Int) = (offset - range.first).coerceIn(0, body.length)
-            override fun transformedToOriginal(offset: Int) = range.first + offset
+            override fun transformedToOriginal(offset: Int) =
+                (range.first + offset.coerceIn(0, body.length)).coerceIn(0, sourceLength)
         })
     }
 }

@@ -70,4 +70,31 @@ class EditorStateTest {
         assertEquals("x", reconciled[0].text)
         assertEquals(body, assembleBody(body, segments, reconciled.map { it.text }))
     }
+
+    @Test
+    fun `malformed segment bounds are sliced safely`() {
+        val body = "hello"
+        val codeBlock =
+            Block.Code(
+                range = BlockRange(0, 0, 1, 1),
+                info = "",
+                language = "rust",
+                text = "",
+                closed = true,
+            )
+        val segments =
+            listOf(
+                TextSegment(-3, 2),
+                TextSegment(2, 99),
+                TextSegment(4, 2),
+                TextSegment(99, 120),
+                CodeSegment(-1, 3, codeBlock, -1),
+                CodeSegment(3, 2, codeBlock, 3),
+            )
+
+        val values = initialTexts(segments, body)
+
+        assertEquals(listOf("he", "llo", "", "", "hel", ""), values.map { it.text })
+        assertEquals(values.map { it.text.length }, values.map { it.selection.start })
+    }
 }

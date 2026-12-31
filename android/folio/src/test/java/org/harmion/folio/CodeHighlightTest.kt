@@ -132,4 +132,24 @@ class CodeHighlightTest {
         assertEquals(0, transformed.offsetMapping.originalToTransformed(0))
         assertEquals(text.length, transformed.offsetMapping.originalToTransformed(text.length))
     }
+
+    @Test
+    fun `transformedToOriginal clamps offsets to the source`() {
+        val text = "```js\nconst n = 1;\n```\n"
+        val hidden = CodeStyle("js", hideFences = true).filter(AnnotatedString(text))
+        assertEquals(
+            hidden.offsetMapping.transformedToOriginal(hidden.text.length),
+            hidden.offsetMapping.transformedToOriginal(hidden.text.length + 50),
+        )
+        assertEquals(
+            hidden.offsetMapping.transformedToOriginal(0),
+            hidden.offsetMapping.transformedToOriginal(-5),
+        )
+        assertTrue(hidden.offsetMapping.transformedToOriginal(hidden.text.length + 50) <= text.length)
+
+        val open = CodeStyle("js", hideFences = false).filter(AnnotatedString(text))
+        val clamped = open.offsetMapping.transformedToOriginal(open.text.length + 50)
+        assertTrue(clamped <= text.length)
+        assertEquals(open.offsetMapping.transformedToOriginal(open.text.length), clamped)
+    }
 }
