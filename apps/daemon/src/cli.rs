@@ -55,6 +55,8 @@ pub(crate) struct RunOptions {
     pub peer_listen: Option<SocketAddr>,
     #[arg(long, value_parser = clap::value_parser!(u64).range(0..=3600))]
     pub sync_seconds: Option<u64>,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(0..=3600))]
+    pub signed_https_sync_seconds: Option<u64>,
     #[arg(long, action = clap::ArgAction::Set)]
     pub bootstrap_cluster_root: Option<bool>,
     #[arg(long, value_enum)]
@@ -118,12 +120,33 @@ mod tests {
         };
         assert!(options.bootstrap_cluster_root.is_none());
         assert!(options.sync_seconds.is_none());
+        assert!(options.signed_https_sync_seconds.is_none());
+    }
+
+    #[test]
+    fn parses_signed_https_sync_seconds_independently() {
+        let cli = Cli::try_parse_from([
+            "harmiond",
+            "run",
+            "node",
+            "--sync-seconds",
+            "30",
+            "--signed-https-sync-seconds",
+            "120",
+        ])
+        .unwrap();
+        let Command::Run { options, .. } = cli.command else {
+            panic!("expected run")
+        };
+        assert_eq!(options.sync_seconds, Some(30));
+        assert_eq!(options.signed_https_sync_seconds, Some(120));
     }
 
     #[test]
     fn rejects_invalid_options_before_opening_node() {
         for args in [
             vec!["--sync-seconds", "3601"],
+            vec!["--signed-https-sync-seconds", "3601"],
             vec!["--peer-transport", "other"],
             vec!["--discovery", "other"],
             vec!["--bootstrap-cluster-root"],

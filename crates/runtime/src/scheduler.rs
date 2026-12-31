@@ -20,6 +20,7 @@ pub use policy::{BlockReason, OpenGate, PolicyGate, SyncControl, SyncGate, SyncT
 pub use runner::Scheduler;
 #[allow(unused_imports)]
 pub(crate) use schedule::{
-    AUTO_SYNC_DEADLINE, MANUAL_SYNC_DEADLINE, MAX_ROUNDS, peer_is_due, retry_due_micros,
+    AUTO_SYNC_DEADLINE, MANUAL_SYNC_DEADLINE, MAX_ROUNDS, auto_interval, due_interval, peer_is_due,
+    retry_due_micros,
 };
 pub use state::SchedulerState;

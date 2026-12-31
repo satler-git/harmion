@@ -1,11 +1,92 @@
 use super::failures::retry_delay;
 use super::policy::{BlockReason, PolicyGate, SyncControl, SyncGate, SyncTrigger};
-use super::schedule::{MAX_BACKOFF_MICROS, SyncSchedule, restore_due_micros, retry_due_micros};
+use super::schedule::{
+    MAX_BACKOFF_MICROS, SyncSchedule, auto_interval, due_interval, restore_due_micros,
+    retry_due_micros,
+};
 use super::{is_reachability, is_unreachable};
 use harmion_domain::NodeId;
+use harmion_node::membership::PeerKey;
 use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::time::Instant;
+
+#[test]
+fn peer_transports_have_independent_periodic_intervals() {
+    let iroh = PeerKey::Iroh([1; 32]);
+    let https = PeerKey::SignedHttps([2; 32]);
+    let tls = PeerKey::TlsCertificate(vec![3; 4]);
+    assert_eq!(auto_interval(&iroh, 30, 300), Some(Duration::from_secs(30)));
+    assert_eq!(auto_interval(&tls, 30, 300), Some(Duration::from_secs(30)));
+    assert_eq!(
+        auto_interval(&https, 30, 300),
+        Some(Duration::from_secs(300))
+    );
+    // A zero Signed-HTTPS interval disables only that transport.
+    assert_eq!(auto_interval(&iroh, 30, 0), Some(Duration::from_secs(30)));
+    assert_eq!(auto_interval(&https, 30, 0), None);
+    // Host-triggered gated sweeps keep the legacy `0 = always due` behavior
+    // for non-Signed-HTTPS peers while Signed-HTTPS stays disabled.
+    assert_eq!(due_interval(&iroh, 0, 300), Some(Duration::from_secs(0)));
+    assert_eq!(due_interval(&https, 0, 300), None);
+}
+
+#[test]
+fn zero_sync_seconds_disables_every_periodic_interval() {
+    let connections = [
+        (NodeId([1; 32]), PeerKey::Iroh([1; 32])),
+        (NodeId([2; 32]), PeerKey::SignedHttps([2; 32])),
+        (NodeId([3; 32]), PeerKey::TlsCertificate(vec![3; 4])),
+    ];
+    for (_, key) in &connections {
+        assert_eq!(auto_interval(key, 0, 300), None);
+        assert_eq!(auto_interval(key, 0, 0), None);
+    }
+    assert_eq!(due_interval(&PeerKey::SignedHttps([2; 32]), 0, 300), None);
+    let scheduled: BTreeSet<NodeId> = connections
+        .iter()
+        .filter(|(_, key)| auto_interval(key, 0, 300).is_some())
+        .map(|(node, _)| *node)
+        .collect();
+    assert!(scheduled.is_empty());
+}
+
+#[test]
+fn iroh_and_signed_https_peers_become_due_on_their_own_intervals() {
+    let iroh = NodeId([1; 32]);
+    let https = NodeId([2; 32]);
+    let peers = BTreeSet::from([iroh, https]);
+    let now = Instant::now();
+    let iroh_interval = auto_interval(&PeerKey::Iroh([9; 32]), 30, 300).unwrap();
+    let https_interval = auto_interval(&PeerKey::SignedHttps([8; 32]), 30, 300).unwrap();
+    let mut schedule = SyncSchedule::default();
+    assert_eq!(schedule.start_ready(peers.clone(), false, now).len(), 2);
+    schedule.complete(iroh, 0, now + iroh_interval, None);
+    schedule.complete(https, 0, now + https_interval, None);
+    // Neither peer is due before the shorter interval.
+    assert!(
+        schedule
+            .start_ready(peers.clone(), false, now + Duration::from_secs(29))
+            .is_empty()
+    );
+    // The iroh peer is due after sync_seconds, not after the Signed-HTTPS
+    // interval.
+    assert_eq!(
+        schedule.start_ready(peers.clone(), false, now + iroh_interval),
+        [iroh]
+    );
+    schedule.complete(iroh, 0, now + Duration::from_secs(10_000), None);
+    assert!(
+        schedule
+            .start_ready(peers.clone(), false, now + Duration::from_secs(299))
+            .is_empty()
+    );
+    // The Signed-HTTPS peer waits for its own 300-second interval.
+    assert_eq!(
+        schedule.start_ready(peers, false, now + https_interval),
+        [https]
+    );
+}
 
 #[test]
 fn policy_gate_blocks_with_stable_reason() {

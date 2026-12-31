@@ -1,7 +1,7 @@
 # native 複数ノード同期の実行
 
 状態: 手順 / 対象: native（harmiond・harmion CLI/TUI）
-最終更新: 2026-12-30
+最終更新: 2026-12-31
 正となる実装: [apps/daemon](../../apps/daemon)、[apps/cli](../../apps/cli)
 
 Unix用のnative管理CLIで、署名付き参加・退役・却下証明をノード間で伝播する。Query/Subscribeはアプリ向け App API が提供し、管理プレーンの購読・進捗通知・キャンセルは CLI/TUI と管理プロトコルが扱う。ブラウザ OAuth・管理 Web・`admin.secret` は廃止した。Interpreterはnativeで登録・承認・Provider WebSocket・呼び出し仲介を実装する。Worker/DOはローカルworkerdで実装・検証し、2026-11-26にhub.satler.devへ初回デプロイ済み。CLI/TUI は OS 認証（UDS peer credential / 遠隔は SSH stdio ブリッジ）で管理プレーンへ接続し、通常アプリの App API はローカルでは HTTP over UDS を使う。
@@ -174,7 +174,7 @@ target/debug/harmion --node ./recovery peer approve ./node-b/peer.json
 
 削除は`content delete CONTENT_ID TOKEN REQUEST_FILE`。管理`content inspect CONTENT_ID`で削除済みContentを取得でき、`content keep`で削除競合の生存を選べる。`content restore CONTENT_ID TOKEN BODY_FILE REQUEST_FILE`は既知フィールドを置換する操作で、このCLIコマンドは本文しか指定しないため、既知の属性・kindを消す。属性を含む復元はSDKのSaveRequestで全フィールドを明示する。
 
-自ノードからの自動同期は起動時、Contentの新規保存が確定したとき、および周期照合で行う。周期は標準30秒で、`--sync-seconds 1`等で変更できる。0では自ノードからの開始は手動操作に限り、復帰監視も起動しない。認証済みPeerからの同期は受け付ける。到達不能なPeerは通常は保存後も最大1時間のbackoffとjitterに従い、状態が変化した時だけstderrへ記録する。SIGINT/SIGTERMで接続taskと同期taskを停止する。再起動後もID・鍵・ログ・cursor・編集token・再送結果を保持する。
+自ノードからの自動同期は起動時、Contentの新規保存が確定したとき、および周期照合で行う。周期は標準30秒で、`--sync-seconds 1`等で変更できる。署名HTTPSのWorker Peerは独自の周期（標準300秒、`--signed-https-sync-seconds`）で照合し、iroh Peerの周期は変えない。`--sync-seconds 0`では自ノードからの開始は手動操作に限り、署名HTTPS Peerの定期同期も無効になり、復帰監視も起動しない。認証済みPeerからの同期は受け付ける。到達不能なPeerは通常は保存後も最大1時間のbackoffとjitterに従い、状態が変化した時だけstderrへ記録する。SIGINT/SIGTERMで接続taskと同期taskを停止する。再起動後もID・鍵・ログ・cursor・編集token・再送結果を保持する。
 
 ### 復帰・ネットワーク変化による再試行
 

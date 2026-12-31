@@ -6,8 +6,8 @@
 use crate::{
     Result,
     config::{
-        CERTIFICATE_FILE, CONFIG_FILE, DATABASE_FILE, IROH_SECRET_FILE, NodeConfig,
-        PRIVATE_KEY_FILE,
+        CERTIFICATE_FILE, CONFIG_FILE, DATABASE_FILE, DEFAULT_SIGNED_HTTPS_SYNC_SECONDS,
+        DEFAULT_SYNC_SECONDS, IROH_SECRET_FILE, NodeConfig, PRIVATE_KEY_FILE,
     },
     storage,
 };
@@ -26,6 +26,7 @@ pub struct InitializeOptions {
     pub cluster_id: Option<String>,
     pub use_iroh: bool,
     pub sync_seconds: u64,
+    pub signed_https_sync_seconds: u64,
     pub relay_urls: Option<Vec<String>>,
     pub public_lookup: bool,
     pub peer_listen: SocketAddr,
@@ -36,7 +37,8 @@ impl Default for InitializeOptions {
         Self {
             cluster_id: None,
             use_iroh: true,
-            sync_seconds: 30,
+            sync_seconds: DEFAULT_SYNC_SECONDS,
+            signed_https_sync_seconds: DEFAULT_SIGNED_HTTPS_SYNC_SECONDS,
             relay_urls: None,
             public_lookup: true,
             peer_listen: "127.0.0.1:0".parse().expect("literal address"),
@@ -67,6 +69,7 @@ pub fn initialize(root: impl AsRef<Path>, options: &InitializeOptions) -> Result
         log_epoch: harmion_protocol::hex(&SystemHost.random_bytes()?),
         peer_listen: options.peer_listen,
         sync_seconds: options.sync_seconds,
+        signed_https_sync_seconds: options.signed_https_sync_seconds,
         use_iroh: options.use_iroh,
         relay_urls: options.relay_urls.clone(),
         public_lookup: options.public_lookup,
@@ -115,6 +118,7 @@ pub fn restore(
         log_epoch: harmion_protocol::hex(&SystemHost.random_bytes()?),
         peer_listen: options.peer_listen,
         sync_seconds: options.sync_seconds,
+        signed_https_sync_seconds: options.signed_https_sync_seconds,
         use_iroh: options.use_iroh,
         relay_urls: options.relay_urls.clone(),
         public_lookup: options.public_lookup,

@@ -449,8 +449,17 @@ impl CredentialSource for MemorySource {
         Ok(self.credential.lock().unwrap().clone())
     }
 
-    fn save(&self, tokens: &harmion_client::OAuthTokens) -> Result<(), harmion_client::Error> {
+    fn save(
+        &self,
+        expected: &harmion_client::StoredCredential,
+        tokens: &harmion_client::OAuthTokens,
+    ) -> Result<(), harmion_client::Error> {
         let mut credential = self.credential.lock().unwrap();
+        if credential.client_id != expected.client_id
+            || credential.refresh_token != expected.refresh_token
+        {
+            return Err(harmion_client::Error::CredentialReplaced);
+        }
         credential.access_token = tokens.access_token.clone();
         credential.refresh_token = tokens.refresh_token.clone();
         self.saves.fetch_add(1, Ordering::SeqCst);

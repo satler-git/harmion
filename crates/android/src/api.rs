@@ -8,7 +8,11 @@
 use harmion_protocol::unhex_bytes;
 use harmion_runtime::{
     BlockReason, ConfigOverrides, InitializeOptions, NodeConfig, NodeRuntime, RuntimeOptions,
-    SyncTrigger, initialize as node_initialize, initialize::is_initialized, storage,
+    SyncTrigger,
+    config::{DEFAULT_SIGNED_HTTPS_SYNC_SECONDS, DEFAULT_SYNC_SECONDS},
+    initialize as node_initialize,
+    initialize::is_initialized,
+    storage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -87,6 +91,8 @@ struct HostOptions {
     #[serde(default)]
     sync_seconds: Option<u64>,
     #[serde(default)]
+    signed_https_sync_seconds: Option<u64>,
+    #[serde(default)]
     public_lookup: Option<bool>,
     #[serde(default)]
     relay_urls: Option<Vec<String>>,
@@ -128,6 +134,7 @@ fn overrides(options: &HostOptions) -> Result<ConfigOverrides, String> {
             None => None,
         },
         sync_seconds: options.sync_seconds,
+        signed_https_sync_seconds: options.signed_https_sync_seconds,
         use_iroh: options.use_iroh,
         public_lookup: options.public_lookup,
         relay_urls: options.relay_urls.clone(),
@@ -170,7 +177,10 @@ pub fn initialize(root: &str, options: &str) -> String {
     let init = InitializeOptions {
         cluster_id: options.cluster_id.clone(),
         use_iroh: options.use_iroh.unwrap_or(true),
-        sync_seconds: options.sync_seconds.unwrap_or(30),
+        sync_seconds: options.sync_seconds.unwrap_or(DEFAULT_SYNC_SECONDS),
+        signed_https_sync_seconds: options
+            .signed_https_sync_seconds
+            .unwrap_or(DEFAULT_SIGNED_HTTPS_SYNC_SECONDS),
         relay_urls: options.relay_urls.clone(),
         public_lookup: options.public_lookup.unwrap_or(true),
         peer_listen,
@@ -663,6 +673,7 @@ mod tests {
         assert_eq!(connection["connection"]["node_id"], init["node_id"]);
         let config = parse(&config(root));
         assert_eq!(config["config"]["sync_seconds"], 0);
+        assert_eq!(config["config"]["signed_https_sync_seconds"], 300);
         let _ = stop(handle);
     }
 }

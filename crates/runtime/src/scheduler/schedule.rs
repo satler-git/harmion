@@ -1,6 +1,6 @@
 use super::failures::{is_reachability, is_unreachable, retry_delay};
 use harmion_domain::NodeId;
-use harmion_node::{Error, storage::Transaction};
+use harmion_node::{Error, membership::PeerKey, storage::Transaction};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
@@ -27,6 +27,42 @@ const AUTO_DUE_GRACE_MICROS: i64 = 5 * 60 * 1_000_000;
 
 /// Maximum concurrent outgoing rounds, matching the scheduler's slot count.
 pub(crate) const MAX_ROUNDS: usize = 4;
+
+/// Interval used for automatic periodic rounds to one peer. Signed-HTTPS
+/// (Worker) peers have their own cadence; every other transport follows
+/// `sync_seconds`. A zero `sync_seconds` disables automatic sync entirely, and
+/// a zero Signed-HTTPS interval disables only that transport's periodic rounds.
+pub(crate) fn auto_interval(
+    key: &PeerKey,
+    sync_seconds: u64,
+    signed_https_sync_seconds: u64,
+) -> Option<Duration> {
+    if sync_seconds == 0 {
+        return None;
+    }
+    let seconds = if matches!(key, PeerKey::SignedHttps(_)) {
+        signed_https_sync_seconds
+    } else {
+        sync_seconds
+    };
+    (seconds != 0).then(|| Duration::from_secs(seconds))
+}
+
+/// Interval used when a host-triggered gated sweep (`sync_gated`) evaluates
+/// whether a peer is due. Legacy transports keep the historical `sync_seconds
+/// == 0` behavior (always due); Signed-HTTPS peers follow [`auto_interval`] so
+/// they stay disabled when automatic sync is off.
+pub(crate) fn due_interval(
+    key: &PeerKey,
+    sync_seconds: u64,
+    signed_https_sync_seconds: u64,
+) -> Option<Duration> {
+    if matches!(key, PeerKey::SignedHttps(_)) {
+        auto_interval(key, sync_seconds, signed_https_sync_seconds)
+    } else {
+        Some(Duration::from_secs(sync_seconds))
+    }
+}
 
 /// A capacity (429) failure is a temporary rate-limit answer, not an offline
 /// peer. After bounded in-round retries are exhausted, retry sooner than the

@@ -434,6 +434,7 @@ impl NodeRuntime {
                         store,
                         transport,
                         seconds,
+                        signed_https_seconds: config.signed_https_sync_seconds,
                         gate,
                         control,
                         state,
@@ -560,7 +561,8 @@ impl NodeRuntime {
         // failure or a recent completed round is not due yet; retrying it here
         // is what made an offline peer cost a timeout on every background wake.
         let manual = trigger == SyncTrigger::Manual;
-        let interval_micros = (self.config.sync_seconds as i64).saturating_mul(1_000_000);
+        let sync_seconds = self.config.sync_seconds;
+        let signed_https_sync_seconds = self.config.signed_https_sync_seconds;
         let now = SystemHost.now_micros();
         let peers = self
             .store
@@ -568,9 +570,19 @@ impl NodeRuntime {
                 s.transaction(|tx| {
                     let mut due = Vec::new();
                     for peer in tx.peers()? {
-                        if !manual && !scheduler::peer_is_due(tx, peer.node, now, interval_micros)?
-                        {
-                            continue;
+                        if !manual {
+                            let Some(interval) = scheduler::due_interval(
+                                &peer.key,
+                                sync_seconds,
+                                signed_https_sync_seconds,
+                            ) else {
+                                continue;
+                            };
+                            let interval_micros =
+                                (interval.as_secs() as i64).saturating_mul(1_000_000);
+                            if !scheduler::peer_is_due(tx, peer.node, now, interval_micros)? {
+                                continue;
+                            }
                         }
                         due.push(peer.node);
                     }

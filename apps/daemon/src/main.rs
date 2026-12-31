@@ -159,6 +159,7 @@ fn run_options(options: &RunOptions) -> Result<RuntimeOptions> {
     let overrides = ConfigOverrides {
         peer_listen: options.peer_listen,
         sync_seconds: options.sync_seconds,
+        signed_https_sync_seconds: options.signed_https_sync_seconds,
         use_iroh: options
             .peer_transport
             .map(|transport| matches!(transport, PeerTransport::Iroh)),

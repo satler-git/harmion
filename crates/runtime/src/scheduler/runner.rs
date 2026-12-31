@@ -1,17 +1,31 @@
 use super::{
     failures::{failure_code, is_reachability, is_unreachable, retry_delay, retrying_of},
     policy::{ManualOutcome, SyncControl, SyncGate, SyncTrigger},
-    schedule::{AUTO_SYNC_DEADLINE, SyncSchedule, restore_due_micros},
+    schedule::{AUTO_SYNC_DEADLINE, SyncSchedule, auto_interval, restore_due_micros},
     state::SchedulerState,
 };
 use futures_util::FutureExt;
+use harmion_domain::NodeId;
 use harmion_net_native::{SharedStore, SystemHost, sync};
 use harmion_node::{application::Host, storage::Store};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::time::Instant;
+
+fn peer_base(
+    peer_intervals: &BTreeMap<NodeId, Option<Duration>>,
+    node: NodeId,
+    fallback: Duration,
+) -> Duration {
+    peer_intervals
+        .get(&node)
+        .copied()
+        .flatten()
+        .unwrap_or(fallback)
+}
 
 /// Sync scheduler inputs. Grouped so the loop signature stays readable and so a
 /// host can construct the scheduler without a positional argument list.
@@ -19,6 +33,7 @@ pub struct Scheduler {
     pub store: SharedStore<harmion_store_sqlite::SqliteStore>,
     pub transport: Arc<harmion_net_native::NativeTransport>,
     pub seconds: u64,
+    pub signed_https_seconds: u64,
     pub gate: Arc<dyn SyncGate>,
     pub control: Arc<SyncControl>,
     pub state: Arc<Mutex<SchedulerState>>,
@@ -33,6 +48,7 @@ impl Scheduler {
             store,
             transport,
             seconds,
+            signed_https_seconds,
             gate,
             control,
             state,
@@ -42,11 +58,12 @@ impl Scheduler {
         let store = store.clone();
         let transport = transport.clone();
         let seconds = *seconds;
+        let signed_https_seconds = *signed_https_seconds;
         let gate = gate.clone();
         let control = control.clone();
         let state = state.clone();
         let base = Duration::from_secs(seconds);
-        let interval_micros = (seconds as i64).saturating_mul(1_000_000);
+        let fallback_interval_micros = (seconds as i64).saturating_mul(1_000_000);
         let seed_now = SystemHost.now_micros();
         // A cold start must not retry a peer that just failed. The runtime is
         // stopped between background wakes, so the in-memory schedule alone is
@@ -58,7 +75,13 @@ impl Scheduler {
             .run(move |s| {
                 s.transaction(|tx| {
                     let mut entries = Vec::new();
+                    let mut intervals: BTreeMap<_, Option<Duration>> = BTreeMap::new();
                     for peer in tx.peers()? {
+                        let interval = auto_interval(&peer.key, seconds, signed_https_seconds);
+                        intervals.insert(peer.node, interval);
+                        let interval_micros = interval
+                            .map(|interval| (interval.as_secs() as i64).saturating_mul(1_000_000))
+                            .unwrap_or(fallback_interval_micros);
                         let failure = tx.sync_failure(peer.node)?;
                         let failed = failure
                             .as_ref()
@@ -69,13 +92,17 @@ impl Scheduler {
                         let due = restore_due_micros(failure.as_ref(), interval_micros, seed_now);
                         entries.push((peer.node, due, failed, unreachable));
                     }
-                    Ok(entries)
+                    Ok((entries, intervals))
                 })
             })
             .await;
+        let mut peer_intervals: BTreeMap<NodeId, Option<Duration>> = BTreeMap::new();
         let mut schedule = SyncSchedule::default();
         match seed {
-            Ok(entries) => schedule.seed(entries, seed_now, Instant::now()),
+            Ok((entries, intervals)) => {
+                peer_intervals = intervals;
+                schedule.seed(entries, seed_now, Instant::now());
+            }
             Err(error) => {
                 tracing::warn!(%error, "could not restore sync retry state; peers are due")
             }
@@ -105,9 +132,10 @@ impl Scheduler {
                 let mut state = state.lock().expect("scheduler state");
                 for (node, outcome) in manual {
                     let node_hex = harmion_protocol::hex(&node.0);
+                    let cadence = peer_base(&peer_intervals, node, base);
                     match outcome {
                         ManualOutcome::Success => {
-                            schedule.manual_complete(node, None, now, base);
+                            schedule.manual_complete(node, None, now, cadence);
                             state.last_success_at = Some(now_micros);
                             // Only the peer that failed clears its own error; a
                             // healthy peer succeeding does not hide a real problem.
@@ -119,10 +147,10 @@ impl Scheduler {
                             }
                         }
                         ManualOutcome::Cleared => {
-                            schedule.manual_complete(node, None, now, base);
+                            schedule.manual_complete(node, None, now, cadence);
                         }
                         ManualOutcome::Failure(code) => {
-                            schedule.manual_complete(node, Some(code), now, base);
+                            schedule.manual_complete(node, Some(code), now, cadence);
                             if !is_reachability(code) {
                                 state.last_error = Some(format!("{node_hex}: {code}"));
                                 state.last_error_peer = Some(node_hex);
@@ -183,14 +211,9 @@ impl Scheduler {
             let seen = store.take_peers_seen();
             let seen_now = Instant::now();
             for node in seen {
-                schedule.peer_seen(node, seen_now, base);
+                schedule.peer_seen(node, seen_now, peer_base(&peer_intervals, node, base));
             }
-            let peers = match store
-                .run(|s| {
-                    s.transaction(|tx| Ok(tx.peers()?.into_iter().map(|peer| peer.node).collect()))
-                })
-                .await
-            {
+            let peers = match store.run(|s| s.transaction(|tx| tx.peers())).await {
                 Ok(peers) => {
                     failures = 0;
                     peers
@@ -205,6 +228,16 @@ impl Scheduler {
                     continue;
                 }
             };
+            let mut intervals: BTreeMap<NodeId, Option<Duration>> = BTreeMap::new();
+            let scheduled: BTreeSet<NodeId> = peers
+                .iter()
+                .filter_map(|peer| {
+                    let interval = auto_interval(&peer.key, seconds, signed_https_seconds);
+                    intervals.insert(peer.node, interval);
+                    interval.map(|_| peer.node)
+                })
+                .collect();
+            peer_intervals = intervals;
             let triggers = control.take();
             let trigger = triggers.last().copied();
             // A manual round is already run in full by the caller; queuing a
@@ -219,7 +252,7 @@ impl Scheduler {
                 local_save = true;
             }
             let started =
-                schedule.start_ready(peers, std::mem::take(&mut local_save), Instant::now());
+                schedule.start_ready(scheduled, std::mem::take(&mut local_save), Instant::now());
             if !started.is_empty() {
                 let now = SystemHost.now_micros();
                 let mut state = state.lock().expect("scheduler state");
@@ -301,7 +334,8 @@ impl Scheduler {
                                     (previous.saturating_add(1), Some(code))
                                 }
                             };
-                            let delay = retry_delay(base, failed, code);
+                            let cadence = peer_base(&peer_intervals, node, base);
+                            let delay = retry_delay(cadence, failed, code);
                             let jitter = u16::from_be_bytes(
                                 SystemHost.random_bytes().map(|bytes| [bytes[0], bytes[1]]).unwrap_or([0, 0]),
                             ) as u64 % 1000;
