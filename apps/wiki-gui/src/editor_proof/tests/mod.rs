@@ -730,6 +730,11 @@ fn leave(ui: &mut Ui) {
     ui.update();
 }
 
+fn advance_ui(ui: &mut Ui, millis: u64) {
+    ui.tick(std::time::Instant::now() + std::time::Duration::from_millis(millis));
+    ui.update();
+}
+
 #[test]
 fn typing_a_marker_wraps_ascii_and_japanese_selections() {
     for (label, source, selected) in [
@@ -740,7 +745,8 @@ fn typing_a_marker_wraps_ascii_and_japanese_selections() {
             ("*", "*", "*"),
             ("`", "`", "`"),
             ("~", "~", "~"),
-            ("[", "[[", "]]"),
+            ("[", "[", "]"),
+            ("(", "(", ")"),
         ] {
             let proof = Proof::new();
             proof.source.set(source.to_owned());
@@ -764,14 +770,9 @@ fn typing_a_marker_wraps_ascii_and_japanese_selections() {
                 "{label}: typing {typed:?} wraps the selection"
             );
             let caret = start + open.len() + selected.len();
-            let expected_selection = if open == close {
-                (start + open.len(), start + open.len() + selected.len())
-            } else {
-                (caret, caret)
-            };
             assert_eq!(
                 selection(&proof),
-                expected_selection,
+                (start + open.len(), start + open.len() + selected.len()),
                 "{label}: typing {typed:?} keeps the right inner range"
             );
             let text = proof.source.get_untracked();
@@ -779,6 +780,68 @@ fn typing_a_marker_wraps_ascii_and_japanese_selections() {
             assert!(text[caret..].starts_with(close), "{label}: {text}");
         }
     }
+}
+
+#[test]
+fn pressing_bracket_twice_nests_a_link_around_the_selection() {
+    let proof = Proof::new();
+    let source = "前 選択 後";
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    let start = source.find("選択").unwrap();
+    let end = start + "選択".len();
+    proof.host.focus();
+    proof.editor.select(start, end);
+    ui.update();
+
+    typ(&mut ui, "[");
+    assert_eq!(proof.source.get_untracked(), "前 [選択] 後");
+    assert_eq!(
+        selection(&proof),
+        (start + 1, end + 1),
+        "the inner text stays selected after the first bracket"
+    );
+
+    typ(&mut ui, "[");
+    assert_eq!(proof.source.get_untracked(), "前 [[選択]] 後");
+    assert_eq!(
+        selection(&proof),
+        (start + 2, end + 2),
+        "the inner text stays selected after the second bracket"
+    );
+}
+
+#[test]
+fn typing_parenthesis_wraps_the_selection_and_undoes() {
+    let proof = Proof::new();
+    let source = "前 選択 後";
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    let start = source.find("選択").unwrap();
+    let end = start + "選択".len();
+    proof.host.focus();
+    proof.editor.select(start, end);
+    ui.update();
+
+    typ(&mut ui, "(");
+    assert_eq!(proof.source.get_untracked(), "前 (選択) 後");
+    assert_eq!(
+        selection(&proof),
+        (start + 1, end + 1),
+        "the inner text stays selected inside the parentheses"
+    );
+
+    key(
+        &mut ui,
+        Key::Character("z".into()),
+        None,
+        Modifiers::PRIMARY,
+    );
+    assert_eq!(
+        proof.source.get_untracked(),
+        source,
+        "one undo restores the selected source"
+    );
 }
 
 #[test]
@@ -1042,10 +1105,14 @@ fn table_cell_keys_do_not_wrap_the_main_editor_selection() {
     assert_eq!(proof.source.get_untracked(), source);
     assert_eq!(selection(&proof), (start, end));
 
+    typ(&mut ui, "(");
+    assert_eq!(proof.source.get_untracked(), source);
+    assert_eq!(selection(&proof), (start, end));
+
     named(&mut ui, NamedKey::Enter, Modifiers::default());
     ui.update();
     let after = proof.source.get_untracked();
-    assert!(after.contains("| *[ | d |"), "{after}");
+    assert!(after.contains("| *[( | d |"), "{after}");
     assert!(after.contains("word"), "{after}");
     assert!(!after.contains("*word*"), "{after}");
     assert_eq!(selection(&proof), (start, end));
@@ -6126,6 +6193,226 @@ fn an_attachment_context_menu_offers_copy_save_and_external_open() {
     }
 }
 
+fn attachment_action_proof() -> Proof {
+    let proof = Proof::new();
+    proof.source.set("intro\n\n![[id:att]]\n".to_owned());
+    let mut state = attachment_embed("att", "receipt.png", Some(tiny_png()));
+    if let EmbedState::Resolved(content) = &mut state
+        && let Some(attachment) = content.attachment.as_mut()
+    {
+        // The action row is anchored to the image's right edge; a 4x3
+        // placeholder puts it off the window and makes it unclickable.
+        attachment.width = Some(400);
+        attachment.height = Some(300);
+    }
+    proof.resolver.insert(&page_embed("att"), state);
+    proof
+}
+
+fn mount_attachment_actions(proof: &Proof) -> Ui {
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+    let image = image_node(proof).expect("the image is drawn");
+    let rect = with_doc(|d| d.window_rect(image).expect("image laid out"));
+    hover_at(&mut ui, at(rect, 0.5, 0.5));
+    ui
+}
+
+#[test]
+fn copy_attachment_button_shows_check_then_restores() {
+    let proof = attachment_action_proof();
+    let mut ui = mount_attachment_actions(&proof);
+    let copy_glyph = icons::CONTENT_COPY.ch.to_string();
+    let check_glyph = icons::CHECK.ch.to_string();
+
+    click_text_node(&mut ui, &proof, &copy_glyph);
+    let texts = text_nodes(&proof);
+    assert!(texts.contains(&check_glyph), "{texts:?}");
+    assert!(
+        !texts.contains(&copy_glyph),
+        "the copy icon is replaced by the check: {texts:?}"
+    );
+    assert_eq!(
+        proof.resolver.copied_attachments(),
+        vec!["receipt.png".to_owned()]
+    );
+    assert!(proof.resolver.notifications().is_empty());
+
+    advance_ui(&mut ui, 1_600);
+    let texts = text_nodes(&proof);
+    assert!(!texts.contains(&check_glyph), "{texts:?}");
+    assert!(texts.contains(&copy_glyph), "{texts:?}");
+}
+
+#[test]
+fn copy_attachment_failure_shows_a_warning_and_notification() {
+    let proof = attachment_action_proof();
+    proof
+        .resolver
+        .set_copy_result(Err("wl-copy exited with 1".to_owned()));
+    let mut ui = mount_attachment_actions(&proof);
+    let copy_glyph = icons::CONTENT_COPY.ch.to_string();
+    let warning_glyph = icons::WARNING.ch.to_string();
+
+    click_text_node(&mut ui, &proof, &copy_glyph);
+    let texts = text_nodes(&proof);
+    assert!(texts.contains(&warning_glyph), "{texts:?}");
+    assert_eq!(
+        proof.resolver.notifications(),
+        vec!["コピーできませんでした".to_owned()]
+    );
+
+    advance_ui(&mut ui, 1_600);
+    let texts = text_nodes(&proof);
+    assert!(!texts.contains(&warning_glyph), "{texts:?}");
+    assert!(texts.contains(&copy_glyph), "{texts:?}");
+}
+
+#[test]
+fn save_attachment_success_shows_check_and_saved_path() {
+    let proof = attachment_action_proof();
+    proof
+        .resolver
+        .set_save_result(Ok(Some(std::path::PathBuf::from("Downloads/receipt.png"))));
+    let mut ui = mount_attachment_actions(&proof);
+    let download_glyph = icons::DOWNLOAD.ch.to_string();
+    let check_glyph = icons::CHECK.ch.to_string();
+
+    click_text_node(&mut ui, &proof, &download_glyph);
+    let texts = text_nodes(&proof);
+    assert!(texts.contains(&check_glyph), "{texts:?}");
+    assert!(
+        !texts.contains(&download_glyph),
+        "the download icon is replaced by the check: {texts:?}"
+    );
+    assert_eq!(
+        proof.resolver.notifications(),
+        vec!["保存しました: Downloads/receipt.png".to_owned()]
+    );
+
+    advance_ui(&mut ui, 1_600);
+    let texts = text_nodes(&proof);
+    assert!(!texts.contains(&check_glyph), "{texts:?}");
+    assert!(texts.contains(&download_glyph), "{texts:?}");
+}
+
+#[test]
+fn save_attachment_cancel_keeps_the_button_and_shows_nothing() {
+    let proof = attachment_action_proof();
+    proof.resolver.set_save_result(Ok(None));
+    let mut ui = mount_attachment_actions(&proof);
+    let download_glyph = icons::DOWNLOAD.ch.to_string();
+    let check_glyph = icons::CHECK.ch.to_string();
+
+    click_text_node(&mut ui, &proof, &download_glyph);
+    let texts = text_nodes(&proof);
+    assert!(texts.contains(&download_glyph), "{texts:?}");
+    assert!(!texts.contains(&check_glyph), "{texts:?}");
+    assert!(proof.resolver.notifications().is_empty());
+
+    advance_ui(&mut ui, 1_600);
+    let texts = text_nodes(&proof);
+    assert!(texts.contains(&download_glyph), "{texts:?}");
+    assert!(proof.resolver.notifications().is_empty());
+}
+
+#[test]
+fn save_attachment_failure_shows_a_warning_and_notification() {
+    let proof = attachment_action_proof();
+    proof
+        .resolver
+        .set_save_result(Err("画像を保存できません: disk full".to_owned()));
+    let mut ui = mount_attachment_actions(&proof);
+    let download_glyph = icons::DOWNLOAD.ch.to_string();
+    let warning_glyph = icons::WARNING.ch.to_string();
+
+    click_text_node(&mut ui, &proof, &download_glyph);
+    let texts = text_nodes(&proof);
+    assert!(texts.contains(&warning_glyph), "{texts:?}");
+    assert_eq!(
+        proof.resolver.notifications(),
+        vec!["保存できませんでした".to_owned()]
+    );
+
+    advance_ui(&mut ui, 1_600);
+    let texts = text_nodes(&proof);
+    assert!(!texts.contains(&warning_glyph), "{texts:?}");
+    assert!(texts.contains(&download_glyph), "{texts:?}");
+}
+
+#[test]
+fn attachment_context_menu_copy_and_save_show_notifications() {
+    let proof = attachment_action_proof();
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+    let image = image_node(&proof).expect("the image is drawn");
+    let rect = with_doc(|d| d.window_rect(image).expect("image laid out"));
+    let right_click = at(rect, 0.5, 0.5);
+    let open_menu = |ui: &mut Ui| {
+        click_with(
+            ui,
+            right_click,
+            PointerButton::Secondary,
+            Modifiers::default(),
+            0,
+        );
+    };
+
+    open_menu(&mut ui);
+    click_text_node(&mut ui, &proof, "画像をコピー");
+    assert_eq!(
+        proof.resolver.notifications(),
+        vec!["コピーしました".to_owned()]
+    );
+
+    proof
+        .resolver
+        .set_save_result(Ok(Some(std::path::PathBuf::from("Downloads/receipt.png"))));
+    open_menu(&mut ui);
+    click_text_node(&mut ui, &proof, "名前を付けて保存");
+    assert_eq!(
+        proof.resolver.notifications(),
+        vec![
+            "コピーしました".to_owned(),
+            "保存しました: Downloads/receipt.png".to_owned()
+        ]
+    );
+
+    proof
+        .resolver
+        .set_copy_result(Err("wl-copy exited with 1".to_owned()));
+    open_menu(&mut ui);
+    click_text_node(&mut ui, &proof, "画像をコピー");
+    assert_eq!(
+        proof.resolver.notifications().last().map(String::as_str),
+        Some("コピーできませんでした")
+    );
+
+    proof.resolver.set_save_result(Ok(None));
+    let before_cancel = proof.resolver.notifications().len();
+    open_menu(&mut ui);
+    click_text_node(&mut ui, &proof, "名前を付けて保存");
+    assert_eq!(
+        proof.resolver.notifications().len(),
+        before_cancel,
+        "a cancelled save dialog stays quiet"
+    );
+
+    proof
+        .resolver
+        .set_save_result(Err("画像を保存できません: disk full".to_owned()));
+    open_menu(&mut ui);
+    click_text_node(&mut ui, &proof, "名前を付けて保存");
+    assert_eq!(
+        proof.resolver.notifications().last().map(String::as_str),
+        Some("保存できませんでした")
+    );
+}
+
 #[test]
 fn contain_size_keeps_the_aspect_ratio_and_never_upscales_inline() {
     assert_eq!(
@@ -6796,6 +7083,28 @@ fn fold_chevron_hides_children_and_is_view_state_outside_undo() {
     let chevron = row_clickable_rect(&proof, 1).expect("fold chevron is clickable");
     click(&mut ui, at(chevron, 0.5, 0.5), 30);
     assert!(proof.folded.get_untracked().is_empty());
+}
+
+#[test]
+fn fold_chevron_on_a_link_leading_item_does_not_open_the_link() {
+    let proof = Proof::new();
+    proof
+        .source
+        .set("intro\n- [[Page]]\n  - child\n".to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+
+    let chevron = row_clickable_rect(&proof, 1).expect("fold chevron is clickable");
+    click(&mut ui, at(chevron, 0.5, 0.5), 10);
+
+    let parent = proof.source.get_untracked().find("- [[Page]]").unwrap();
+    assert_eq!(proof.folded.get_untracked(), vec![parent]);
+    assert!(
+        proof.links.borrow().is_empty(),
+        "folding a line that begins with a link must not activate the link"
+    );
 }
 
 #[test]

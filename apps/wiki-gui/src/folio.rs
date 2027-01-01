@@ -15,11 +15,11 @@
 
 use super::*;
 use crate::editor_proof::{
-    AttachmentContent, CollectionContent, CollectionItem, CompletionBinding, CompletionUi,
-    EditorOptions, EmbedContent, EmbedEdit, EmbedRef, EmbedResolver, EmbedState, FindHighlights,
-    LinkActivation, LinkClick, LinkGesture, LinkKind, LinkOpener, TitleSet, completion_popup_view,
-    contain_size, editor_view, embed_cache_key, embed_has_fragment, embeds_in, hash_of,
-    intrinsic_embed_state, title_set,
+    AttachmentContent, AttachmentSaveDone, CollectionContent, CollectionItem, CompletionBinding,
+    CompletionUi, EditorOptions, EmbedContent, EmbedEdit, EmbedRef, EmbedResolver, EmbedState,
+    FindHighlights, LinkActivation, LinkClick, LinkGesture, LinkKind, LinkOpener, TitleSet,
+    completion_popup_view, contain_size, editor_view, embed_cache_key, embed_has_fragment,
+    embeds_in, hash_of, intrinsic_embed_state, title_set,
 };
 use crate::folio_cards::{
     LinkRows, PageCard, TwoHopRow, card_grid_with_gesture, column_count, dedupe_links,
@@ -1463,8 +1463,8 @@ pub(crate) struct FolioState {
     /// While the backlink update is running: disables the prompt's button and
     /// switches its label to `更新中…`.
     rename_updating: Signal<bool>,
-    /// A quiet transient status line after the backlink update finishes.
-    rename_toast: Signal<Option<String>>,
+    /// A quiet transient notification shown at the bottom of the window.
+    toast: Signal<Option<String>>,
     /// Pages whose backlink rewrite is still waiting for its save to settle.
     rename_pending: Rc<RefCell<Option<RenamePending>>>,
     /// The tab right-click menu, anchored at the pointer's window position.
@@ -1872,7 +1872,7 @@ impl FolioState {
             rename_prompt: signal(None),
             rename_notice: signal(None),
             rename_updating: signal(false),
-            rename_toast: signal(None),
+            toast: signal(None),
             rename_pending: Rc::new(RefCell::new(None)),
             tab_menu: signal(None),
             link_menu: signal(None),
@@ -3268,14 +3268,14 @@ impl FolioState {
                 if self.palette_open.get_untracked() {
                     self.close_palette();
                 }
-                self.show_rename_toast("展開してコピーしました".to_owned());
+                self.show_toast("展開してコピーしました".to_owned());
             }
             Err(error) => {
                 eprintln!("wiki-gui: transclude copy failed: {error:?}");
                 if self.palette_open.get_untracked() {
                     self.palette_notice.set(Some("展開できません".to_owned()));
                 }
-                self.show_rename_toast("展開できません".to_owned());
+                self.show_toast("展開できません".to_owned());
             }
         }
     }
@@ -8487,18 +8487,18 @@ impl FolioState {
                 format!("{} ページを更新できませんでした", pending.failed),
             )));
         } else if total > 0 {
-            self.show_rename_toast(format!("他 {total} ページの参照を更新しました"));
+            self.show_toast(format!("他 {total} ページの参照を更新しました"));
         }
     }
 
-    /// Shows the quiet status line after the backlink update finishes and
-    /// clears it after a moment, unless a newer notice replaced it.
-    fn show_rename_toast(&self, message: String) {
-        self.rename_toast.set(Some(message.clone()));
+    /// Shows a quiet transient notification and clears it after a moment,
+    /// unless a newer notice replaced it.
+    fn show_toast(&self, message: String) {
+        self.toast.set(Some(message.clone()));
         let state = self.clone();
         set_timeout(Duration::from_millis(2_500), move || {
-            if state.rename_toast.get_untracked().as_deref() == Some(message.as_str()) {
-                state.rename_toast.set(None);
+            if state.toast.get_untracked().as_deref() == Some(message.as_str()) {
+                state.toast.set(None);
             }
         });
     }
@@ -9977,7 +9977,7 @@ pub(crate) fn layout(state: &FolioState) -> Div {
         .child(dyn_view({
             let state = state.clone();
             move || {
-                let Some(message) = state.rename_toast.get() else {
+                let Some(message) = state.toast.get() else {
                     return div().into_view();
                 };
                 div()
@@ -11544,7 +11544,15 @@ fn copy_attachment_to_clipboard(bytes: &[u8], media_type: &str) -> Result<(), St
             .write_all(bytes)
             .map_err(|error| format!("画像をクリップボードへコピーできません: {error}"))?;
     }
-    let _ = child.wait();
+    let status = child
+        .wait()
+        .map_err(|error| format!("画像をクリップボードへコピーできません: {error}"))?;
+    if !status.success() {
+        return Err(match status.code() {
+            Some(code) => format!("画像をクリップボードへコピーできません（終了コード {code}）"),
+            None => "画像をクリップボードへコピーできません（中断されました）".to_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -11699,7 +11707,7 @@ fn read_clipboard_image() -> ClipboardImage {
     }
 }
 
-fn save_attachment_as(name: &str, bytes: &[u8]) -> Result<(), String> {
+fn save_attachment_as(name: &str, bytes: &[u8], done: AttachmentSaveDone) {
     use std::process::{Command, Stdio};
     let name = safe_attachment_name(name);
     let downloads = downloads_dir();
@@ -11723,33 +11731,48 @@ fn save_attachment_as(name: &str, bytes: &[u8]) -> Result<(), String> {
         ),
     ];
     for (program, args) in dialogs {
-        let Ok(child) = Command::new(program)
+        let child = match Command::new(program)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-        else {
-            continue;
+        {
+            Ok(child) => child,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                done(Err(format!("保存ダイアログを開けません: {error}")));
+                return;
+            }
         };
         let bytes = bytes.to_vec();
-        std::thread::spawn(move || {
-            let Ok(output) = child.wait_with_output() else {
-                return;
-            };
-            if !output.status.success() {
-                return;
-            }
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if path.is_empty() {
-                return;
-            }
-            if let Err(error) = std::fs::write(&path, bytes) {
-                eprintln!("wiki-gui: 画像を保存できません: {error}");
-            }
+        let (_, owner) = create_root(|| ());
+        let sender = owner.with(|| {
+            let done = done.clone();
+            ui_channel(move |outcome: Result<Option<std::path::PathBuf>, String>| {
+                done(outcome);
+                owner.dispose();
+            })
         });
-        return Ok(());
+        std::thread::spawn(move || {
+            let outcome = match child.wait_with_output() {
+                Ok(output) if output.status.success() => {
+                    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    if path.is_empty() {
+                        Ok(None)
+                    } else {
+                        std::fs::write(&path, bytes)
+                            .map(|()| Some(std::path::PathBuf::from(path)))
+                            .map_err(|error| format!("画像を保存できません: {error}"))
+                    }
+                }
+                Ok(_) => Ok(None),
+                Err(error) => Err(format!("保存ダイアログの完了を待てません: {error}")),
+            };
+            sender.send(outcome);
+        });
+        return;
     }
-    write_unique_attachment(&downloads, &name, bytes).map(|_| ())
+    done(write_unique_attachment(&downloads, &name, bytes).map(Some));
 }
 
 fn open_attachment_externally(name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -12648,16 +12671,35 @@ impl EmbedResolver for FolioEmbedResolver {
         }));
     }
 
-    fn copy_attachment(&self, name: &str, bytes: &Arc<[u8]>, media_type: &str) {
-        if let Err(error) = copy_attachment_to_clipboard(bytes, media_type) {
-            eprintln!("wiki-gui: {name}: {error}");
+    fn copy_attachment(
+        &self,
+        name: &str,
+        bytes: &Arc<[u8]>,
+        media_type: &str,
+    ) -> Result<(), String> {
+        match copy_attachment_to_clipboard(bytes, media_type) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                tracing::warn!(name = %name, error = %error, "cannot copy attachment");
+                Err(error)
+            }
         }
     }
 
-    fn save_attachment(&self, name: &str, bytes: &Arc<[u8]>) {
-        if let Err(error) = save_attachment_as(name, bytes) {
-            eprintln!("wiki-gui: {name}: {error}");
-        }
+    fn save_attachment(&self, name: &str, bytes: &Arc<[u8]>, done: AttachmentSaveDone) {
+        let log_name = name.to_owned();
+        let finish = done;
+        let done: AttachmentSaveDone = Rc::new(move |result| {
+            if let Err(error) = &result {
+                tracing::warn!(name = %log_name, error = %error, "cannot save attachment");
+            }
+            finish(result);
+        });
+        save_attachment_as(name, bytes, done);
+    }
+
+    fn notify(&self, message: &str) {
+        self.state.show_toast(message.to_owned());
     }
 
     fn open_attachment_external(&self, name: &str, bytes: &Arc<[u8]>, _media_type: &str) {

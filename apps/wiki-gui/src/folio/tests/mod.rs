@@ -5590,7 +5590,7 @@ fn the_backlink_update_button_shows_progress_then_a_toast() {
     assert!(!state.rename_updating.get_untracked());
     assert!(state.rename_prompt.get_untracked().is_none());
     assert_eq!(
-        state.rename_toast.get_untracked().as_deref(),
+        state.toast.get_untracked().as_deref(),
         Some("他 1 ページの参照を更新しました")
     );
     assert!(visible_text().contains("他 1 ページの参照を更新しました"));
@@ -9071,7 +9071,7 @@ fn palette_copy_expanded_runs_off_the_ui_thread_and_copies_on_completion() {
         "the expanded and rewritten text is copied after completion: {requests:?}"
     );
     assert_eq!(
-        state.rename_toast.get_untracked().as_deref(),
+        state.toast.get_untracked().as_deref(),
         Some("展開してコピーしました")
     );
 }

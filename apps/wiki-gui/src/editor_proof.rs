@@ -22,8 +22,8 @@ use crate::folio_theme::{
     FIND_ACTIVE, FIND_MATCH, HAIRLINE, HAIRLINE_STRONG, HIT_TARGET, HORIZONTAL_RULE_WIDTH,
     INLINE_CODE_BG, INLINE_CODE_TEXT, LINE_BODY, LINE_CODE, LINE_CODE_EDITOR, LINE_EMBED,
     LINE_EMBED_BODY, LINE_TITLE, MISSING_BODY, RADIUS_ACTION, RADIUS_CONTROL, RADIUS_ICON,
-    RADIUS_ROUND, RADIUS_TINY, SCRIM_POPOVER, SURFACE, SURFACE_HOVER, SURFACE_RAISED, TEXT,
-    TEXT_FAINT, TEXT_MUTED, TYPE_BODY, TYPE_CAPTION, TYPE_CODE_EDITOR, TYPE_DETAIL,
+    RADIUS_ROUND, RADIUS_TINY, SCRIM_POPOVER, SUCCESS, SURFACE, SURFACE_HOVER, SURFACE_RAISED,
+    TEXT, TEXT_FAINT, TEXT_MUTED, TYPE_BODY, TYPE_CAPTION, TYPE_CODE_EDITOR, TYPE_DETAIL,
     TYPE_EMBED_BODY, TYPE_EMBED_TITLE, TYPE_H1, TYPE_H2, TYPE_H3, TYPE_INLINE_CODE, TYPE_LABEL,
     TYPE_SMALL,
 };
@@ -61,9 +61,9 @@ use link::{PendingLinkClick, link_hit_at, link_is_missing};
 mod embed;
 use self::embed::*;
 pub(crate) use self::embed::{
-    AttachmentContent, CollectionContent, CollectionItem, EmbedContent, EmbedEdit, EmbedRef,
-    EmbedResolver, EmbedState, contain_size, embed_cache_key, embed_has_fragment, embeds_in,
-    intrinsic_embed_state,
+    AttachmentContent, AttachmentSaveDone, CollectionContent, CollectionItem, EmbedContent,
+    EmbedEdit, EmbedRef, EmbedResolver, EmbedState, contain_size, embed_cache_key,
+    embed_has_fragment, embeds_in, intrinsic_embed_state,
 };
 mod interpreter;
 #[cfg(test)]
@@ -1774,8 +1774,8 @@ fn apply_edit_rules(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) -> 
     true
 }
 
-/// Types around the selection: `*`, `` ` ``, `~` and `[` wrap it instead of replacing it, and
-/// `Ctrl+B` makes the selection bold. Only the focused main editor wraps; keys in a table cell
+/// Types around the selection: `*`, `` ` ``, `~`, `[` and `(` wrap it instead of replacing it,
+/// and `Ctrl+B` makes the selection bold. Only the focused main editor wraps; keys in a table cell
 /// (or another editor descendant) leave the main editor's selection alone.
 fn auto_surround(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) {
     if event.is_default_prevented() {
@@ -1797,7 +1797,8 @@ fn auto_surround(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) {
             Some("*") => ("*", "*"),
             Some("`") => ("`", "`"),
             Some("~") => ("~", "~"),
-            Some("[") => ("[[", "]]"),
+            Some("[") => ("[", "]"),
+            Some("(") => ("(", ")"),
             _ => return,
         }
     };
@@ -1810,14 +1811,11 @@ fn auto_surround(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) {
             let selected = &e.text[start..end];
             let inner_start = start + open.len();
             let inner_end = inner_start + selected.len();
-            // Symmetric markers keep the inner text selected so pressing the
-            // same marker again nests it (`*a*` -> `**a**`, `~a~` -> `~~a~~`).
-            // The bracket pair is a complete link and collapses inside it.
-            let (anchor, focus) = if open == close {
-                (inner_start, inner_end)
-            } else {
-                (inner_end, inner_end)
-            };
+            // Every marker keeps the inner text selected so pressing the same
+            // marker again nests it (`*a*` -> `**a**`, `~a~` -> `~~a~~`,
+            // `[a]` -> `[[a]]`), and the caret can step out to follow with
+            // another marker.
+            let (anchor, focus) = (inner_start, inner_end);
             Some((
                 start..end,
                 format!("{open}{selected}{close}"),
@@ -2046,7 +2044,15 @@ fn fold_chevron_view(
         .items_center()
         .justify_start()
         .cursor(CursorIcon::Pointer)
-        .on_click(move |_| {
+        // Claim the press like the task checkbox: the editor's link hit-test
+        // otherwise runs at the pointer in the left gutter and opens a link
+        // that begins the line, while the click also toggles the fold.
+        .on_pointer_down(move |event| {
+            event.prevent_default();
+            event.stop_propagation();
+        })
+        .on_click(move |event| {
+            event.stop_propagation();
             let Some((text, anchor, focus)) =
                 editor.with(|e| (e.text.to_string(), e.anchor, e.focus))
             else {
@@ -3672,6 +3678,8 @@ impl MenuHandle {
 
 /// An in-memory resolver: the proof fills it directly, the shell backs it with a
 /// prefetched signal cache.
+type SaveAttachmentResult = Result<Option<std::path::PathBuf>, String>;
+
 #[derive(Clone, Default)]
 pub(crate) struct StaticEmbedResolver {
     entries: Rc<RefCell<HashMap<String, EmbedState>>>,
@@ -3681,6 +3689,9 @@ pub(crate) struct StaticEmbedResolver {
     copied_attachments: Rc<RefCell<Vec<String>>>,
     saved_attachments: Rc<RefCell<Vec<String>>>,
     externally_opened_attachments: Rc<RefCell<Vec<String>>>,
+    copy_result: Rc<RefCell<Option<Result<(), String>>>>,
+    save_result: Rc<RefCell<Option<SaveAttachmentResult>>>,
+    notifications: Rc<RefCell<Vec<String>>>,
     reruns: Rc<RefCell<Vec<String>>>,
     cancels: Rc<RefCell<Vec<String>>>,
 }
@@ -3732,6 +3743,21 @@ impl StaticEmbedResolver {
     pub(crate) fn cancels(&self) -> Vec<String> {
         self.cancels.borrow().clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_copy_result(&self, result: Result<(), String>) {
+        *self.copy_result.borrow_mut() = Some(result);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_save_result(&self, result: SaveAttachmentResult) {
+        *self.save_result.borrow_mut() = Some(result);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notifications(&self) -> Vec<String> {
+        self.notifications.borrow().clone()
+    }
 }
 
 impl EmbedResolver for StaticEmbedResolver {
@@ -3768,12 +3794,28 @@ impl EmbedResolver for StaticEmbedResolver {
             .push(embed_cache_key(embed));
     }
 
-    fn copy_attachment(&self, name: &str, _bytes: &Arc<[u8]>, _media_type: &str) {
+    fn copy_attachment(
+        &self,
+        name: &str,
+        _bytes: &Arc<[u8]>,
+        _media_type: &str,
+    ) -> Result<(), String> {
         self.copied_attachments.borrow_mut().push(name.to_owned());
+        self.copy_result.borrow().clone().unwrap_or(Ok(()))
     }
 
-    fn save_attachment(&self, name: &str, _bytes: &Arc<[u8]>) {
+    fn save_attachment(&self, name: &str, _bytes: &Arc<[u8]>, done: AttachmentSaveDone) {
         self.saved_attachments.borrow_mut().push(name.to_owned());
+        let outcome = self
+            .save_result
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| Ok(Some(std::path::PathBuf::from(name))));
+        done(outcome);
+    }
+
+    fn notify(&self, message: &str) {
+        self.notifications.borrow_mut().push(message.to_owned());
     }
 
     fn open_attachment_external(&self, name: &str, _bytes: &Arc<[u8]>, _media_type: &str) {
@@ -3847,12 +3889,21 @@ impl EmbedResolver for SeenResolver {
         self.inner.open_attachment(name, bytes, width, height);
     }
 
-    fn copy_attachment(&self, name: &str, bytes: &Arc<[u8]>, media_type: &str) {
-        self.inner.copy_attachment(name, bytes, media_type);
+    fn copy_attachment(
+        &self,
+        name: &str,
+        bytes: &Arc<[u8]>,
+        media_type: &str,
+    ) -> Result<(), String> {
+        self.inner.copy_attachment(name, bytes, media_type)
     }
 
-    fn save_attachment(&self, name: &str, bytes: &Arc<[u8]>) {
-        self.inner.save_attachment(name, bytes);
+    fn save_attachment(&self, name: &str, bytes: &Arc<[u8]>, done: AttachmentSaveDone) {
+        self.inner.save_attachment(name, bytes, done);
+    }
+
+    fn notify(&self, message: &str) {
+        self.inner.notify(message);
     }
 
     fn open_attachment_external(&self, name: &str, bytes: &Arc<[u8]>, media_type: &str) {

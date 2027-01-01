@@ -1,4 +1,5 @@
 use super::super::*;
+use std::time::Duration;
 
 /// The largest width and height a picture can take when fitted into a box:
 /// `contain`. With `allow_upscale` false a smaller original keeps its natural
@@ -34,9 +35,38 @@ pub(crate) fn inline_image_max_height() -> f32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttachmentFeedback {
+    Idle,
+    Success,
+    Failure,
+}
+
+fn set_attachment_feedback(
+    feedback: Signal<AttachmentFeedback>,
+    generation: Rc<Cell<u64>>,
+    next: AttachmentFeedback,
+) {
+    let token = generation.get().wrapping_add(1);
+    generation.set(token);
+    if !feedback.is_alive() {
+        return;
+    }
+    feedback.set(next);
+    if next == AttachmentFeedback::Idle {
+        return;
+    }
+    set_timeout(Duration::from_millis(1_500), move || {
+        if generation.get() == token && feedback.is_alive() {
+            feedback.set(AttachmentFeedback::Idle);
+        }
+    });
+}
+
 pub(crate) fn image_action_button(
     symbol: &'static icons::Symbol,
     label: &'static str,
+    feedback: Signal<AttachmentFeedback>,
     action: impl Fn() + 'static,
 ) -> Div {
     div()
@@ -49,12 +79,32 @@ pub(crate) fn image_action_button(
         .bg(SCRIM_POPOVER)
         .cursor(CursorIcon::Pointer)
         .hover(|style| style.bg(SURFACE_HOVER))
+        .transition_of([Prop::Scale, Prop::Opacity], Transition::ms(160).ease_out())
+        .dyn_style(move |mut style| {
+            let (scale, opacity) = match feedback.get() {
+                AttachmentFeedback::Idle => (1.0_f32, 1.0_f32),
+                AttachmentFeedback::Success => (1.10_f32, 1.0_f32),
+                AttachmentFeedback::Failure => (0.94_f32, 0.85_f32),
+            };
+            style.scale_x = Some(scale);
+            style.scale_y = Some(scale);
+            style.opacity = Some(opacity);
+            style
+        })
         .access(move |access| access.role(Role::Button).label(label))
         .on_click(move |event| {
             event.stop_propagation();
             action();
         })
-        .child(icon(symbol, 14.0_f32).text_color(TEXT_MUTED))
+        .child(dyn_view(move || match feedback.get() {
+            AttachmentFeedback::Idle => icon(symbol, 14.0_f32).text_color(TEXT_MUTED).into_view(),
+            AttachmentFeedback::Success => {
+                icon(icons::CHECK, 14.0_f32).text_color(SUCCESS).into_view()
+            }
+            AttachmentFeedback::Failure => icon(icons::WARNING, 14.0_f32)
+                .text_color(DANGER)
+                .into_view(),
+        }))
 }
 
 /// An attachment image is inline: no cap, no frame, no closing line. The
@@ -101,6 +151,13 @@ pub(crate) fn attachment_block_view(
     let hovered = signal(false);
     let menu = signal(false);
     let menu_handle = MenuHandle::new(menu, resolver.clone());
+    // The button feedback lives outside the hover `dyn_view`, so hiding and
+    // showing the action row rebuilds the buttons without losing their state.
+    let copy_feedback = signal(AttachmentFeedback::Idle);
+    let copy_generation = Rc::new(Cell::new(0u64));
+    let save_feedback = signal(AttachmentFeedback::Idle);
+    let save_generation = Rc::new(Cell::new(0u64));
+    let open_feedback = signal(AttachmentFeedback::Idle);
     let open_resolver = resolver.clone();
     let open_menu = menu_handle.clone();
     let open_name = name.clone();
@@ -206,6 +263,11 @@ pub(crate) fn attachment_block_view(
         let copy_menu = action_menu.clone();
         let save_menu = action_menu.clone();
         let external_menu = action_menu.clone();
+        let copy_feedback_button = copy_feedback;
+        let copy_generation_button = copy_generation.clone();
+        let save_feedback_button = save_feedback;
+        let save_generation_button = save_generation.clone();
+        let open_feedback_button = open_feedback;
         div()
             .absolute()
             .right(12.0_f32)
@@ -216,22 +278,60 @@ pub(crate) fn attachment_block_view(
             .child(image_action_button(
                 icons::CONTENT_COPY,
                 "画像をコピー",
+                copy_feedback_button,
                 move || {
                     copy_menu.close();
-                    copy_resolver.copy_attachment(&copy_name, &copy_bytes, &copy_media_type);
+                    match copy_resolver.copy_attachment(&copy_name, &copy_bytes, &copy_media_type) {
+                        Ok(()) => set_attachment_feedback(
+                            copy_feedback_button,
+                            copy_generation_button.clone(),
+                            AttachmentFeedback::Success,
+                        ),
+                        Err(_) => {
+                            copy_resolver.notify("コピーできませんでした");
+                            set_attachment_feedback(
+                                copy_feedback_button,
+                                copy_generation_button.clone(),
+                                AttachmentFeedback::Failure,
+                            );
+                        }
+                    }
                 },
             ))
             .child(image_action_button(
                 icons::DOWNLOAD,
                 "名前を付けて保存",
+                save_feedback_button,
                 move || {
                     save_menu.close();
-                    save_resolver.save_attachment(&save_name, &save_bytes);
+                    let notify_resolver = save_resolver.clone();
+                    let done_generation = save_generation_button.clone();
+                    let done: AttachmentSaveDone = Rc::new(move |outcome| match outcome {
+                        Ok(Some(path)) => {
+                            set_attachment_feedback(
+                                save_feedback_button,
+                                done_generation.clone(),
+                                AttachmentFeedback::Success,
+                            );
+                            notify_resolver.notify(&format!("保存しました: {}", path.display()));
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            set_attachment_feedback(
+                                save_feedback_button,
+                                done_generation.clone(),
+                                AttachmentFeedback::Failure,
+                            );
+                            notify_resolver.notify("保存できませんでした");
+                        }
+                    });
+                    save_resolver.save_attachment(&save_name, &save_bytes, done);
                 },
             ))
             .child(image_action_button(
                 icons::OPEN_IN_NEW,
                 "外部アプリで開く",
+                open_feedback_button,
                 move || {
                     external_menu.close();
                     open_resolver.open_attachment_external(
@@ -275,7 +375,10 @@ pub(crate) fn attachment_block_view(
                     let menu = menu_handle.clone();
                     move || {
                         menu.close();
-                        resolver.copy_attachment(&name, &bytes, &media_type);
+                        match resolver.copy_attachment(&name, &bytes, &media_type) {
+                            Ok(()) => resolver.notify("コピーしました"),
+                            Err(_) => resolver.notify("コピーできませんでした"),
+                        }
                     }
                 }))
                 .child(embed_menu_item("名前を付けて保存", sans.as_str(), {
@@ -285,7 +388,16 @@ pub(crate) fn attachment_block_view(
                     let menu = menu_handle.clone();
                     move || {
                         menu.close();
-                        resolver.save_attachment(&name, &bytes);
+                        let notify_resolver = resolver.clone();
+                        let done: AttachmentSaveDone = Rc::new(move |outcome| match outcome {
+                            Ok(Some(path)) => {
+                                notify_resolver
+                                    .notify(&format!("保存しました: {}", path.display()));
+                            }
+                            Ok(None) => {}
+                            Err(_) => notify_resolver.notify("保存できませんでした"),
+                        });
+                        resolver.save_attachment(&name, &bytes, done);
                     }
                 }))
                 .child(embed_menu_item("外部アプリで開く", sans.as_str(), {

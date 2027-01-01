@@ -1,6 +1,7 @@
 //! Embed model types shared by the editor proof and the Folio shell.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -36,6 +37,10 @@ pub(crate) struct AttachmentContent {
     /// is still pending or after it arrived.
     pub(crate) failure: Option<crate::source::AttachmentFailure>,
 }
+
+/// Completion of an attachment save on the UI thread: `Ok(Some(path))` saved,
+/// `Ok(None)` cancelled, `Err(message)` failed.
+pub(crate) type AttachmentSaveDone = Rc<dyn Fn(Result<Option<PathBuf>, String>)>;
 
 /// The content an embed points at.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -184,10 +189,21 @@ pub(crate) trait EmbedResolver {
     }
 
     /// Copies an attachment original to the system clipboard.
-    fn copy_attachment(&self, _name: &str, _bytes: &Arc<[u8]>, _media_type: &str) {}
+    fn copy_attachment(
+        &self,
+        _name: &str,
+        _bytes: &Arc<[u8]>,
+        _media_type: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 
-    /// Saves an attachment original to a user-chosen file.
-    fn save_attachment(&self, _name: &str, _bytes: &Arc<[u8]>) {}
+    /// Saves an attachment original to a user-chosen file. `done` runs on the
+    /// UI thread when the save dialog or fallback write finishes.
+    fn save_attachment(&self, _name: &str, _bytes: &Arc<[u8]>, _done: AttachmentSaveDone) {}
+
+    /// Shows a quiet transient notification in the shell.
+    fn notify(&self, _message: &str) {}
 
     /// Opens an attachment original in an external application.
     fn open_attachment_external(&self, _name: &str, _bytes: &Arc<[u8]>, _media_type: &str) {}
