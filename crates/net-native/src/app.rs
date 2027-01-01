@@ -79,6 +79,11 @@ pub async fn serve<S: Store + Send + 'static>(
             accepted = listener.accept() => accepted?.0,
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
+            tracing::warn!(
+                service = "App UDS",
+                limit = CONNECTION_LIMIT,
+                "connection limit reached; dropping connection"
+            );
             continue;
         };
         let context = context.clone();
@@ -149,6 +154,11 @@ pub async fn serve_tls<S: Store + Send + 'static>(
             accepted = listener.accept() => accepted?.0,
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
+            tracing::warn!(
+                service = "App TLS",
+                limit = CONNECTION_LIMIT,
+                "connection limit reached; dropping connection"
+            );
             continue;
         };
         let acceptor = acceptor.clone();
@@ -157,7 +167,18 @@ pub async fn serve_tls<S: Store + Send + 'static>(
             let _permit = permit;
             let stream = match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
                 Ok(Ok(stream)) => stream,
-                Ok(Err(_)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    tracing::warn!(service = "App TLS", %error, "TLS handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        service = "App TLS",
+                        timeout_secs = HANDSHAKE_TIMEOUT.as_secs(),
+                        "TLS handshake timed out"
+                    );
+                    return;
+                }
             };
             let (activity, mut progress) = watch::channel(());
             let idle = async move {
@@ -207,29 +228,11 @@ fn encode_response(value: &Json, limit: usize) -> Option<Vec<u8>> {
     serde_json::to_writer(&mut output, value).ok()?;
     Some(output.bytes)
 }
-fn response(status: StatusCode, value: Json) -> Response<Body> {
-    response_with_header(status, value, None)
-}
-fn response_with_header(
+fn build_response(
     status: StatusCode,
-    value: Json,
+    bytes: Vec<u8>,
     retry_after: Option<&'static str>,
 ) -> Response<Body> {
-    response_with_limit(status, value, MAX_APP_RESPONSE_BYTES, retry_after)
-}
-fn response_with_limit(
-    status: StatusCode,
-    value: Json,
-    limit: usize,
-    retry_after: Option<&'static str>,
-) -> Response<Body> {
-    let (status, bytes) = match encode_response(&value, limit) {
-        Some(bytes) => (status, bytes),
-        None => (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            br#"{"error":"response_too_large"}"#.to_vec(),
-        ),
-    };
     let mut builder = Response::builder()
         .status(status)
         .header("content-type", "application/json")
@@ -246,14 +249,126 @@ fn response_with_limit(
         )
         .expect("static headers")
 }
-fn failure(error: Error) -> Response<Body> {
+
+fn success(info: &RequestInfo, value: Json, limit: usize) -> Response<Body> {
+    match encode_response(&value, limit) {
+        Some(bytes) => build_response(StatusCode::OK, bytes, None),
+        None => {
+            info.log_rejection(StatusCode::PAYLOAD_TOO_LARGE, "response_too_large", None);
+            build_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                br#"{"error":"response_too_large"}"#.to_vec(),
+                None,
+            )
+        }
+    }
+}
+
+fn error_response(
+    info: &RequestInfo,
+    status: StatusCode,
+    code: &str,
+    index: Option<u32>,
+    value: Json,
+    limit: usize,
+    retry_after: Option<&'static str>,
+) -> Response<Body> {
+    let (status, bytes, code, index) = match encode_response(&value, limit) {
+        Some(bytes) => (status, bytes, code, index),
+        None => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            br#"{"error":"response_too_large"}"#.to_vec(),
+            "response_too_large",
+            None,
+        ),
+    };
+    info.log_rejection(status, code, index);
+    build_response(status, bytes, retry_after)
+}
+
+fn reject(info: &RequestInfo, status: StatusCode, code: &'static str) -> Response<Body> {
+    let retry_after = (status == StatusCode::TOO_MANY_REQUESTS).then_some("1");
+    error_response(
+        info,
+        status,
+        code,
+        None,
+        json!({"error":code}),
+        MAX_APP_RESPONSE_BYTES,
+        retry_after,
+    )
+}
+
+fn failure(error: Error, info: &RequestInfo) -> Response<Body> {
     let (status, code, index) = crate::error_map::parts(&error);
     let mut body = json!({"error":code});
     if let Some(index) = index {
         body["index"] = json!(index);
     }
     let retry_after = (status == StatusCode::TOO_MANY_REQUESTS).then_some("1");
-    response_with_header(status, body, retry_after)
+    error_response(
+        info,
+        status,
+        code,
+        index,
+        body,
+        MAX_APP_RESPONSE_BYTES,
+        retry_after,
+    )
+}
+
+#[derive(Debug)]
+struct RequestInfo {
+    method: hyper::Method,
+    operation: String,
+}
+
+impl RequestInfo {
+    fn from_request(request: &Request<Incoming>) -> Self {
+        let path = request.uri().path();
+        Self {
+            method: request.method().clone(),
+            operation: path.strip_prefix("/app/v1/").unwrap_or(path).to_owned(),
+        }
+    }
+
+    fn log_rejection(&self, status: StatusCode, code: &str, index: Option<u32>) {
+        let method = self.method.as_str();
+        let operation = self.operation.as_str();
+        let status = status.as_u16();
+        match status {
+            400 | 404 => {
+                tracing::debug!(
+                    method,
+                    operation,
+                    status,
+                    error = code,
+                    index = ?index,
+                    "App API request rejected"
+                );
+            }
+            500..=599 => {
+                tracing::error!(
+                    method,
+                    operation,
+                    status,
+                    error = code,
+                    index = ?index,
+                    "App API request failed"
+                );
+            }
+            _ => {
+                tracing::warn!(
+                    method,
+                    operation,
+                    status,
+                    error = code,
+                    index = ?index,
+                    "App API request rejected"
+                );
+            }
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadMode {
@@ -300,21 +415,16 @@ async fn respond<S: Store + Send + 'static>(
     mut request: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
     let _ = activity.send(());
+    let info = RequestInfo::from_request(&request);
     let provider_upgrade =
         request.method() == hyper::Method::GET && request.uri().path() == "/provider/v2/connect";
     if !crate::peer::single_host(request.headers(), harmion_protocol::TLS_NAME)
         || (request.headers().contains_key("origin") && !provider_upgrade)
     {
-        return Ok(response(
-            StatusCode::BAD_REQUEST,
-            json!({"error":"invalid_request"}),
-        ));
+        return Ok(reject(&info, StatusCode::BAD_REQUEST, "invalid_request"));
     }
     if request.uri().query().is_some() {
-        return Ok(response(
-            StatusCode::BAD_REQUEST,
-            json!({"error":"invalid_request"}),
-        ));
+        return Ok(reject(&info, StatusCode::BAD_REQUEST, "invalid_request"));
     }
     let credential = if request.headers().get_all("authorization").iter().count() == 1 {
         request
@@ -329,16 +439,13 @@ async fn respond<S: Store + Send + 'static>(
     };
     if request.method() == hyper::Method::GET && request.uri().path() == "/provider/v2/connect" {
         if request.headers().contains_key(hyper::header::ORIGIN) {
-            return Ok(failure(harmion_node::Error::Forbidden.into()));
+            return Ok(failure(harmion_node::Error::Forbidden.into(), &info));
         }
         let Some(credential) = credential else {
-            return Ok(failure(harmion_node::Error::Unauthenticated.into()));
+            return Ok(failure(harmion_node::Error::Unauthenticated.into(), &info));
         };
         let Ok(_request_permit) = context.request_slots.clone().try_acquire_owned() else {
-            return Ok(response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error":"capacity"}),
-            ));
+            return Ok(reject(&info, StatusCode::SERVICE_UNAVAILABLE, "capacity"));
         };
         let auth = credential.clone();
         let caller = match context
@@ -349,14 +456,15 @@ async fn respond<S: Store + Send + 'static>(
             .await
         {
             Ok(caller) => caller,
-            Err(error) => return Ok(failure(error)),
+            Err(error) => return Ok(failure(error, &info)),
         };
         let key = match validate_upgrade(request.headers()) {
             Ok(key) => key,
             Err(_) => {
-                return Ok(response(
+                return Ok(reject(
+                    &info,
                     StatusCode::BAD_REQUEST,
-                    json!({"error":"invalid_websocket_upgrade"}),
+                    "invalid_websocket_upgrade",
                 ));
             }
         };
@@ -379,10 +487,7 @@ async fn respond<S: Store + Send + 'static>(
         return Ok(switching_protocols(&key));
     }
     if request.method() != hyper::Method::POST {
-        return Ok(response(
-            StatusCode::BAD_REQUEST,
-            json!({"error":"invalid_request"}),
-        ));
+        return Ok(reject(&info, StatusCode::BAD_REQUEST, "invalid_request"));
     }
     let operation = request
         .uri()
@@ -393,19 +498,13 @@ async fn respond<S: Store + Send + 'static>(
     let mode = match read_mode(request.headers()) {
         Ok(mode) => mode,
         Err(()) => {
-            return Ok(response(
-                StatusCode::BAD_REQUEST,
-                json!({"error":"invalid_read_mode"}),
-            ));
+            return Ok(reject(&info, StatusCode::BAD_REQUEST, "invalid_read_mode"));
         }
     };
     let resume_wait = match crate::subscriptions::ResumeWait::from_headers(request.headers()) {
         Ok(wait) => wait,
         Err(()) => {
-            return Ok(response(
-                StatusCode::BAD_REQUEST,
-                json!({"error":"invalid_request"}),
-            ));
+            return Ok(reject(&info, StatusCode::BAD_REQUEST, "invalid_request"));
         }
     };
     let public = operation == "oauth-token"
@@ -415,7 +514,7 @@ async fn respond<S: Store + Send + 'static>(
         );
     let limit = if operation == "original-prepare" {
         let Some(auth) = credential.clone() else {
-            return Ok(failure(harmion_node::Error::Unauthenticated.into()));
+            return Ok(failure(harmion_node::Error::Unauthenticated.into(), &info));
         };
         if let Err(err) = context
             .store
@@ -428,7 +527,7 @@ async fn respond<S: Store + Send + 'static>(
             })
             .await
         {
-            return Ok(failure(err));
+            return Ok(failure(err, &info));
         }
         MAX_ORIGINAL_UPLOAD
     } else if operation == "interpreter-call" {
@@ -439,7 +538,7 @@ async fn respond<S: Store + Send + 'static>(
         harmion_protocol::connect::MAX_OFFER_BYTES
     } else {
         if !public && credential.is_none() {
-            return Ok(failure(harmion_node::Error::Unauthenticated.into()));
+            return Ok(failure(harmion_node::Error::Unauthenticated.into(), &info));
         }
         MAX_RECORD_BYTES
     };
@@ -454,21 +553,16 @@ async fn respond<S: Store + Send + 'static>(
             if operation == "interpreter-call" {
                 return Ok(failure(
                     harmion_node::Error::InterpreterInputTooLarge.into(),
+                    &info,
                 ));
             }
             if operation == "interpreter-register" {
-                return Ok(failure(harmion_node::Error::InvalidRequest.into()));
+                return Ok(failure(harmion_node::Error::InvalidRequest.into(), &info));
             }
-            return Ok(response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                json!({"error":"invalid_body"}),
-            ));
+            return Ok(reject(&info, StatusCode::PAYLOAD_TOO_LARGE, "invalid_body"));
         }
         Err(_) => {
-            return Ok(response(
-                StatusCode::REQUEST_TIMEOUT,
-                json!({"error":"timeout"}),
-            ));
+            return Ok(reject(&info, StatusCode::REQUEST_TIMEOUT, "timeout"));
         }
     };
     let _ = activity.send(());
@@ -476,15 +570,12 @@ async fn respond<S: Store + Send + 'static>(
     // credential: the code/refresh token or one-time request secret is the proof.
     if operation == "oauth-token" {
         let Ok(_public_permit) = context.public_slots.clone().try_acquire_owned() else {
-            return Ok(response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error":"capacity"}),
-            ));
+            return Ok(reject(&info, StatusCode::SERVICE_UNAVAILABLE, "capacity"));
         };
         return Ok(
             match crate::connect::handle_token(&context.store, &body).await {
-                Ok(value) => response(StatusCode::OK, value),
-                Err(error) => failure(error),
+                Ok(value) => success(&info, value, MAX_APP_RESPONSE_BYTES),
+                Err(error) => failure(error, &info),
             },
         );
     }
@@ -496,32 +587,26 @@ async fn respond<S: Store + Send + 'static>(
         "connect-start" | "connect-status" | "connect-cancel" | "connect-complete"
     ) {
         let Ok(_public_permit) = context.public_slots.clone().try_acquire_owned() else {
-            return Ok(response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error":"capacity"}),
-            ));
+            return Ok(reject(&info, StatusCode::SERVICE_UNAVAILABLE, "capacity"));
         };
         return Ok(
             match crate::connect::handle_public(&context.store, &operation, body.to_vec()).await {
-                Ok(value) => response(StatusCode::OK, value),
-                Err(error) => failure(error),
+                Ok(value) => success(&info, value, MAX_APP_RESPONSE_BYTES),
+                Err(error) => failure(error, &info),
             },
         );
     }
     let Some(credential) = credential else {
-        return Ok(failure(harmion_node::Error::Unauthenticated.into()));
+        return Ok(failure(harmion_node::Error::Unauthenticated.into(), &info));
     };
     let Ok(_request_permit) = context.request_slots.clone().try_acquire_owned() else {
-        return Ok(response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error":"capacity"}),
-        ));
+        return Ok(reject(&info, StatusCode::SERVICE_UNAVAILABLE, "capacity"));
     };
     if operation == "frontier" {
         let outcome = crate::frontier::current(&context.store, credential, &body).await;
         return Ok(match outcome {
-            Ok(value) => response(StatusCode::OK, value),
-            Err(error) => failure(error),
+            Ok(value) => success(&info, value, MAX_APP_RESPONSE_BYTES),
+            Err(error) => failure(error, &info),
         });
     }
     if operation == "frontier-wait" {
@@ -534,8 +619,8 @@ async fn respond<S: Store + Send + 'static>(
         )
         .await;
         return Ok(match outcome {
-            Ok(value) => response(StatusCode::OK, value),
-            Err(error) => failure(error),
+            Ok(value) => success(&info, value, MAX_APP_RESPONSE_BYTES),
+            Err(error) => failure(error, &info),
         });
     }
     if operation == "original-open" {
@@ -562,7 +647,7 @@ async fn respond<S: Store + Send + 'static>(
                         .boxed_unsync(),
                 )
                 .unwrap(),
-            Err(err) => failure(err),
+            Err(err) => failure(err, &info),
         });
     }
     let response_limit = if operation == "interpreter-call" {
@@ -580,8 +665,8 @@ async fn respond<S: Store + Send + 'static>(
     )
     .await;
     Ok(match result {
-        Ok(value) => response_with_limit(StatusCode::OK, value, response_limit, None),
-        Err(error) => failure(error),
+        Ok(value) => success(&info, value, response_limit),
+        Err(error) => failure(error, &info),
     })
 }
 

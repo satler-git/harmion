@@ -19,6 +19,62 @@ pub(super) const MAX_REQUEST_BYTES: u64 = 4 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a caller waits for the daemon's answer to `ping`.
 const PING_TIMEOUT: Duration = Duration::from_secs(1);
+/// The daemon's stderr log under the Mote state directory.
+const DAEMON_LOG_FILE: &str = "mote-hud.log";
+/// A log larger than this is rotated to one `.old` generation at daemon start.
+const DAEMON_LOG_MAX_BYTES: u64 = 1_048_576;
+
+fn log_path_in(directory: &std::path::Path) -> PathBuf {
+    directory.join(DAEMON_LOG_FILE)
+}
+
+fn rotated_log_path(path: &std::path::Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".old");
+    PathBuf::from(name)
+}
+
+/// Resolves the state directory and creates it private to the user.
+fn daemon_log_path() -> Result<PathBuf, String> {
+    let directory = mote::state_dir().map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(log_path_in(&directory))
+}
+
+/// Opens the daemon log for appending. An existing log over the size limit is
+/// first rotated to one `.old` generation, replacing any previous one, so the
+/// new log starts empty. The file is created, and kept, mode 0600.
+fn open_daemon_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > DAEMON_LOG_MAX_BYTES => {
+            std::fs::rename(path, rotated_log_path(path))?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    #[cfg(unix)]
+    let mut options = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.mode(0o600);
+        options
+    };
+    #[cfg(not(unix))]
+    let mut options = std::fs::OpenOptions::new();
+    let file = options.create(true).append(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
 
 /// Whether a process behind the socket is answering, not merely accepting
 /// connections. A daemon whose IPC is wedged still accepts, and a command sent
@@ -44,12 +100,31 @@ pub(super) fn connect_or_start() -> bool {
         return true;
     }
     let exe = std::env::current_exe().expect("the current binary");
-    let _ = Command::new(exe)
+    let stderr = match daemon_log_path() {
+        Ok(path) => match open_daemon_log(&path) {
+            Ok(file) => Stdio::from(file),
+            Err(error) => {
+                eprintln!(
+                    "mote-hud: cannot open the daemon log {}: {error}",
+                    path.display()
+                );
+                Stdio::inherit()
+            }
+        },
+        Err(error) => {
+            eprintln!("mote-hud: cannot resolve the daemon log path: {error}");
+            Stdio::inherit()
+        }
+    };
+    if let Err(error) = Command::new(exe)
         .arg("--daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(stderr)
+        .spawn()
+    {
+        eprintln!("mote-hud: cannot start the daemon: {error}");
+    }
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(2) {
         if reachable(&path) {
@@ -297,7 +372,31 @@ where
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, Mutex};
+
+    /// A unique temporary directory, removed when the test ends.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "mote-hud-log-{}-{}-{label}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("the test log directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn run_with(input: &[u8]) -> usize {
         let (server, mut client) = UnixStream::pair().unwrap();
@@ -321,5 +420,69 @@ mod tests {
     fn a_complete_command_is_dispatched_once() {
         assert_eq!(run_with(b"toggle\n"), 1);
         assert_eq!(run_with(b"ping\n"), 0, "ping is answered without dispatch");
+    }
+
+    #[test]
+    fn the_daemon_log_is_created_private() {
+        let dir = TestDir::new("private");
+        let path = log_path_in(&dir.0);
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("mote-hud.log")
+        );
+        let file = open_daemon_log(&path).expect("the daemon log");
+        drop(file);
+        let mode = std::fs::metadata(&path)
+            .expect("the daemon log metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn an_oversized_daemon_log_rotates_to_old_and_restarts_private() {
+        let dir = TestDir::new("rotate");
+        let path = log_path_in(&dir.0);
+        let old = rotated_log_path(&path);
+        // A previous generation must be replaced, not kept alongside the new one.
+        std::fs::write(&old, b"old generation").expect("the previous rotation");
+        {
+            let file = open_daemon_log(&path).expect("the first daemon log");
+            file.set_len(DAEMON_LOG_MAX_BYTES + 1)
+                .expect("an oversized log");
+        }
+        {
+            let _file = open_daemon_log(&path).expect("the rotated daemon log");
+        }
+        assert_eq!(
+            std::fs::metadata(&old).expect("the rotated log").len(),
+            DAEMON_LOG_MAX_BYTES + 1
+        );
+        let new = std::fs::metadata(&path).expect("the new daemon log");
+        assert_eq!(new.len(), 0, "rotation starts a new, empty log");
+        assert_eq!(new.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_daemon_log_under_the_limit_is_appended() {
+        let dir = TestDir::new("append");
+        let path = log_path_in(&dir.0);
+        std::fs::write(&path, b"first\n").expect("the existing log");
+        {
+            let mut file = open_daemon_log(&path).expect("the appended daemon log");
+            file.write_all(b"second\n").expect("the appended line");
+        }
+        assert_eq!(
+            std::fs::read(&path).expect("the daemon log"),
+            b"first\nsecond\n"
+        );
+        assert!(!rotated_log_path(&path).exists());
+        let mode = std::fs::metadata(&path)
+            .expect("the daemon log metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "an existing log is tightened to 0600");
     }
 }

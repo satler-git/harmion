@@ -15,6 +15,7 @@ anti-webui-symbols-outlined.workspace = true
 encoding_rs.workspace = true
 harmion-client.workspace = true
 harmion-local.workspace = true
+harmion-logging.workspace = true
 harmion-settings.workspace = true
 image.workspace = true
 mote.workspace = true
@@ -27,6 +28,7 @@ serde_json.workspace = true
 sha2.workspace = true
 time = { workspace = true, features = ["formatting", "local-offset", "macros", "parsing"] }
 tokio = { workspace = true, features = ["rt", "time", "signal"] }
+tracing.workspace = true
 url.workspace = true
 
 [lints]

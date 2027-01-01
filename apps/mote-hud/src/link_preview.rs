@@ -116,10 +116,18 @@ pub(super) fn request_link_preview(url: &str) {
     let url = url.to_owned();
     std::thread::spawn(move || {
         let _in_flight = InFlightRequest(url.clone());
-        let preview =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_or_fetch(&url)))
-                .ok()
-                .flatten();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_or_fetch(&url)));
+        let preview = match result {
+            Ok(preview) => preview,
+            Err(_) => {
+                tracing::warn!(
+                    url = %url_origin(&url),
+                    stage = "panic",
+                    "the link preview fetch stopped unexpectedly"
+                );
+                None
+            }
+        };
         preview_store().map.update(|map| {
             map.insert(url, preview);
         });
@@ -177,6 +185,18 @@ fn preview_key(url: &str) -> String {
     harmion_client::protocol::hex(&Sha256::digest(url.as_bytes()))
 }
 
+/// The scheme and host only: preview logs must never carry a path, query,
+/// fragment, or userinfo.
+fn url_origin(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(parsed) => match parsed.host_str() {
+            Some(host) => format!("{}://{host}", parsed.scheme()),
+            None => parsed.scheme().to_owned(),
+        },
+        Err(_) => "invalid".to_owned(),
+    }
+}
+
 fn load_or_fetch(url: &str) -> Option<Arc<LinkPreview>> {
     let dir = cache_dir();
     if let Some(dir) = &dir
@@ -184,17 +204,46 @@ fn load_or_fetch(url: &str) -> Option<Arc<LinkPreview>> {
     {
         return Some(Arc::new(cached));
     }
-    let client = http_client()?;
-    let meta = fetch_og_meta(client, url)?;
-    let image_bytes = meta
-        .image_url
-        .as_deref()
-        .and_then(|image_url| fetch_image(client, image_url));
+    let Some(client) = http_client() else {
+        tracing::warn!(
+            url = %url_origin(url),
+            stage = "client",
+            "cannot build the link preview client"
+        );
+        return None;
+    };
+    let Some(meta) = fetch_og_meta(client, url) else {
+        tracing::warn!(
+            url = %url_origin(url),
+            stage = "metadata",
+            "cannot fetch the link preview metadata"
+        );
+        return None;
+    };
+    let image_bytes = match meta.image_url.as_deref() {
+        Some(image_url) => {
+            let fetched = fetch_image(client, image_url);
+            if fetched.is_none() {
+                tracing::warn!(
+                    url = %url_origin(url),
+                    stage = "image",
+                    "cannot fetch the link preview image"
+                );
+            }
+            fetched
+        }
+        None => None,
+    };
     let image = match (&dir, image_bytes) {
         (Some(dir), Some(bytes)) => write_image(dir, url, &bytes),
         _ => None,
     };
     if meta.title.is_none() && meta.description.is_none() && image.is_none() {
+        tracing::warn!(
+            url = %url_origin(url),
+            stage = "empty",
+            "the link preview has no metadata"
+        );
         return None;
     }
     let preview = LinkPreview {
@@ -593,10 +642,17 @@ pub(super) fn open_url(url: &str) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .is_ok()
+            .map(|_| ())
     };
-    if !open("xdg-open", &[url]) {
-        let _ = open("gio", &["open", url]);
+    if let Err(xdg_error) = open("xdg-open", &[url])
+        && let Err(gio_error) = open("gio", &["open", url])
+    {
+        tracing::warn!(
+            url = %url_origin(url),
+            xdg_open = %xdg_error,
+            gio = %gio_error,
+            "cannot open the link"
+        );
     }
 }
 

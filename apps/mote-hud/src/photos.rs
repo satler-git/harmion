@@ -16,6 +16,18 @@ use std::{
 
 use crate::session::Command;
 
+/// A short, log-safe form of a Content ID. Bodies and image bytes are never
+/// logged.
+pub(crate) fn safe_id(id: &str) -> &str {
+    match id.get(..8) {
+        Some(prefix) => prefix,
+        None => id
+            .char_indices()
+            .nth(8)
+            .map_or(id, |(index, _)| &id[..index]),
+    }
+}
+
 #[derive(Clone)]
 pub struct Photo {
     pub pixels: ImageSource,
@@ -319,9 +331,14 @@ impl Gallery {
         if !self.requested.lock().unwrap().insert(id.into()) {
             return None;
         }
-        if tx.send(Command::Photo(id.into())).is_err() {
+        if tx.send(Command::Photo(id.to_owned())).is_err() {
             // The session is gone; release the reservation so a later gallery
             // can ask again instead of leaving it stuck in flight.
+            tracing::warn!(
+                photo = safe_id(id),
+                stage = "request",
+                "cannot request the photo preview: the session is closed"
+            );
             self.requested.lock().unwrap().remove(id);
         }
         None
@@ -361,23 +378,112 @@ impl Gallery {
     }
 
     async fn fetch_original(&self, id: &str) -> Option<Vec<u8>> {
-        let cid = ContentId(unhex(id).ok()?);
-        let view = self.client.get(cid).await.ok()?;
-        let attrs = view.pointer("/content/attributes")?.as_array()?;
-        let hash = attrs
+        let cid = match unhex(id) {
+            Ok(bytes) => ContentId(bytes),
+            Err(_) => {
+                tracing::warn!(
+                    photo = safe_id(id),
+                    stage = "id",
+                    "cannot fetch the original photo: the Content ID is invalid"
+                );
+                return None;
+            }
+        };
+        let view = match self.client.get(cid).await {
+            Ok(view) => view,
+            Err(error) => {
+                tracing::warn!(
+                    photo = safe_id(id),
+                    stage = "metadata",
+                    %error,
+                    "cannot read the photo metadata"
+                );
+                return None;
+            }
+        };
+        let Some(attrs) = view
+            .pointer("/content/attributes")
+            .and_then(|value| value.as_array())
+        else {
+            tracing::warn!(
+                photo = safe_id(id),
+                stage = "metadata",
+                "the photo metadata has no attributes"
+            );
+            return None;
+        };
+        let Some(hash) = attrs
             .iter()
-            .find(|a| a["namespace"] == "attachment" && a["key"] == "hash")?
-            .get("value")?
-            .as_str()?;
-        let bytes = self.client.open_original(cid).await.ok()?;
+            .find(|a| a["namespace"] == "attachment" && a["key"] == "hash")
+            .and_then(|a| a.get("value"))
+            .and_then(|value| value.as_str())
+        else {
+            tracing::warn!(
+                photo = safe_id(id),
+                stage = "metadata",
+                "the photo metadata has no attachment hash"
+            );
+            return None;
+        };
+        let bytes = match self.client.open_original(cid).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(
+                    photo = safe_id(id),
+                    stage = "original",
+                    %error,
+                    "cannot fetch the original photo"
+                );
+                return None;
+            }
+        };
         use sha2::{Digest, Sha256};
-        (harmion_client::protocol::hex(&Sha256::digest(&bytes)) == hash).then_some(bytes)
+        if harmion_client::protocol::hex(&Sha256::digest(&bytes)) != hash {
+            tracing::warn!(
+                photo = safe_id(id),
+                stage = "verify",
+                "the original photo hash does not match"
+            );
+            return None;
+        }
+        Some(bytes)
     }
 
     async fn fetch(&self, id: &str) -> Option<Photo> {
-        let cid = ContentId(unhex(id).ok()?);
-        let view = self.client.get(cid).await.ok()?;
-        let attrs = view.pointer("/content/attributes")?.as_array()?;
+        let cid = match unhex(id) {
+            Ok(bytes) => ContentId(bytes),
+            Err(_) => {
+                tracing::warn!(
+                    photo = safe_id(id),
+                    stage = "id",
+                    "cannot fetch the photo preview: the Content ID is invalid"
+                );
+                return None;
+            }
+        };
+        let view = match self.client.get(cid).await {
+            Ok(view) => view,
+            Err(error) => {
+                tracing::warn!(
+                    photo = safe_id(id),
+                    stage = "metadata",
+                    %error,
+                    "cannot read the photo metadata"
+                );
+                return None;
+            }
+        };
+        let Some(attrs) = view
+            .pointer("/content/attributes")
+            .and_then(|value| value.as_array())
+        else {
+            tracing::warn!(
+                photo = safe_id(id),
+                stage = "metadata",
+                "the photo metadata has no attributes"
+            );
+            return None;
+        };
         let attr = |key| {
             attrs
                 .iter()
@@ -385,8 +491,22 @@ impl Gallery {
                 .get("value")?
                 .as_str()
         };
-        let hash = attr("hash")?;
-        let binding = attr("binding")?;
+        let Some(hash) = attr("hash") else {
+            tracing::warn!(
+                photo = safe_id(id),
+                stage = "metadata",
+                "the photo metadata has no attachment hash"
+            );
+            return None;
+        };
+        let Some(binding) = attr("binding") else {
+            tracing::warn!(
+                photo = safe_id(id),
+                stage = "metadata",
+                "the photo metadata has no attachment binding"
+            );
+            return None;
+        };
         if let Some(hit) = self
             .cache
             .lock()
@@ -396,17 +516,49 @@ impl Gallery {
         {
             return Some(hit.photo.clone());
         }
-        let bytes = self.client.open_original(cid).await.ok()?;
+        let bytes = match self.client.open_original(cid).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(
+                    photo = safe_id(id),
+                    stage = "original",
+                    %error,
+                    "cannot fetch the original photo for the preview"
+                );
+                return None;
+            }
+        };
         // The attachment may have changed between its metadata read and the original read.
         use sha2::{Digest, Sha256};
         if harmion_client::protocol::hex(&Sha256::digest(&bytes)) != hash {
+            tracing::warn!(
+                photo = safe_id(id),
+                stage = "verify",
+                "the original photo hash does not match"
+            );
             return None;
         }
         // Decoding, and for HEIF originals the `magick` child process, must not
         // block the single-threaded session runtime.
         let photo = match tokio::task::spawn_blocking(move || decode(&bytes)).await {
             Ok(Some(photo)) => photo,
-            Ok(None) | Err(_) => return None,
+            Ok(None) => {
+                tracing::warn!(
+                    photo = safe_id(id),
+                    stage = "decode",
+                    "cannot decode the photo preview"
+                );
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    photo = safe_id(id),
+                    stage = "decode",
+                    %error,
+                    "the photo preview decoder stopped"
+                );
+                return None;
+            }
         };
         let mut cache = self.cache.lock().unwrap();
         if cache.len() >= 40 {

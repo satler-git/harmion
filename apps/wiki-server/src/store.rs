@@ -152,7 +152,13 @@ impl State {
     pub fn open_node(dir: PathBuf) -> Result<Self, String> {
         let mut adapter = NodeAdapter::connect(&dir)?;
         let contents = adapter.load_contents()?;
-        let settings = adapter.load_settings().unwrap_or_default();
+        let settings = match adapter.load_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::warn!(%error, "could not load settings; continuing with empty settings");
+                Vec::new()
+            }
+        };
         let node = Arc::new(Mutex::new(Box::new(adapter) as Box<dyn NodeBackend>));
         Ok(Self {
             contents,
@@ -339,6 +345,7 @@ impl State {
     ) -> RpcResult<(Content, ResolvedSettings)> {
         self.ensure_writable("settings_update")?;
         let changes = normalize_settings_changes(changes)?;
+        let keys: Vec<&str> = changes.iter().map(|(key, _)| key.as_str()).collect();
         let mut attempt = 0;
         loop {
             let mut candidates = self.load_settings_contents()?;
@@ -357,10 +364,16 @@ impl State {
                     self.settings.insert(content.id.clone(), content.clone());
                     let current: Vec<Content> = self.settings.values().cloned().collect();
                     let resolved = resolved_settings_from_contents(&current);
+                    tracing::info!(keys = ?keys, "settings updated");
                     return Ok((content, resolved));
                 }
                 Err(error) if error.code == 409 && attempt < SETTINGS_CONFLICT_RETRIES => {
                     attempt += 1;
+                    tracing::warn!(
+                        attempt,
+                        keys = ?keys,
+                        "settings update conflicted; retrying"
+                    );
                 }
                 Err(error) => return Err(error),
             }

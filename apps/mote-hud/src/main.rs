@@ -128,6 +128,7 @@ const DRAFT_FILE: &str = "hud-draft.json";
 const DRAFT_VERSION: u8 = 1;
 
 fn main() {
+    harmion_logging::init("mote_hud=warn");
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(index) = args.iter().position(|arg| arg == "--snapshot") {
         let out = args

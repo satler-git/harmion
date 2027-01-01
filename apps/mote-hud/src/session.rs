@@ -193,8 +193,14 @@ impl Session {
                         }
                         Ok(Command::CopyPhoto(id)) => {
                             let current = worker.get();
-                            if let Some(gallery) = &current.gallery {
-                                gallery.copy_original(&id).await;
+                            if let Some(gallery) = &current.gallery
+                                && !gallery.copy_original(&id).await
+                            {
+                                tracing::warn!(
+                                    photo = crate::photos::safe_id(&id),
+                                    stage = "copy",
+                                    "cannot copy the original photo"
+                                );
                             }
                         }
                         Ok(Command::Archive(id)) => {
@@ -241,52 +247,61 @@ impl Session {
         self.model.clone()
     }
 
+    fn send_command(&self, name: &'static str, command: Command) {
+        if self.commands.send(command).is_err() {
+            tracing::warn!(
+                command = name,
+                "cannot send the session command: the worker has stopped"
+            );
+        }
+    }
+
     pub fn copy_photo(&self, id: &str) {
-        let _ = self.commands.send(Command::CopyPhoto(id.to_owned()));
+        self.send_command("copy_photo", Command::CopyPhoto(id.to_owned()));
     }
 
     pub fn refresh(&self) {
-        let _ = self.commands.send(Command::Refresh);
+        self.send_command("refresh", Command::Refresh);
     }
 
     pub fn archive(&self, id: &str) {
-        let _ = self.commands.send(Command::Archive(id.to_owned()));
+        self.send_command("archive", Command::Archive(id.to_owned()));
     }
 
     pub fn unarchive(&self, id: &str) {
-        let _ = self.commands.send(Command::Unarchive(id.to_owned()));
+        self.send_command("unarchive", Command::Unarchive(id.to_owned()));
     }
 
     pub fn pin(&self, id: &str, pinned: bool) {
-        let _ = self.commands.send(Command::Pin(id.to_owned(), pinned));
+        self.send_command("pin", Command::Pin(id.to_owned(), pinned));
     }
 
     pub fn snooze(&self, id: &str, until: Option<i64>) {
-        let _ = self.commands.send(Command::Snooze(id.to_owned(), until));
+        self.send_command("snooze", Command::Snooze(id.to_owned(), until));
     }
 
     pub fn delete(&self, id: &str) {
-        let _ = self.commands.send(Command::Delete(id.to_owned()));
+        self.send_command("delete", Command::Delete(id.to_owned()));
     }
 
     pub fn retry(&self) {
-        let _ = self.commands.send(Command::Retry);
+        self.send_command("retry", Command::Retry);
     }
 
     pub fn copy_to_wiki(&self, captures: Vec<Capture>, date: time::Date) {
-        let _ = self.commands.send(Command::WikiCopy(captures, date));
+        self.send_command("wiki_copy", Command::WikiCopy(captures, date));
     }
 
     pub fn resume_wiki(&self) {
-        let _ = self.commands.send(Command::ResumeWikiCopy);
+        self.send_command("resume_wiki_copy", Command::ResumeWikiCopy);
     }
 
     pub fn search(&self, query: &str) {
-        let _ = self.commands.send(Command::Search(query.to_owned()));
+        self.send_command("search", Command::Search(query.to_owned()));
     }
 
     pub fn refresh_settings(&self) {
-        let _ = self.commands.send(Command::RefreshSettings);
+        self.send_command("refresh_settings", Command::RefreshSettings);
     }
 }
 
@@ -480,27 +495,71 @@ async fn delete_capture(model: &SharedSignal<Arc<Model>>, node: &Option<String>,
 }
 
 async fn retry_pending(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
-    let Ok(directory) = node_dir(node) else {
-        return;
+    let directory = match node_dir(node) {
+        Ok(directory) => directory,
+        Err(error) => {
+            tracing::warn!(%error, stage = "node", "cannot retry pending captures");
+            return;
+        }
     };
-    let Ok(client) = client_for(&directory).await else {
-        return;
+    let client = match client_for(&directory).await {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(%error, stage = "credentials", "cannot retry pending captures");
+            return;
+        }
     };
-    let Ok(spool) = Spool::open() else {
-        return;
+    let spool = match Spool::open() {
+        Ok(spool) => spool,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                stage = "spool-open",
+                "cannot retry pending captures"
+            );
+            return;
+        }
     };
-    let Ok(_lock) = spool.lock() else {
-        return;
+    let _lock = match spool.lock() {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                stage = "spool-lock",
+                "cannot retry pending captures"
+            );
+            return;
+        }
     };
-    let Ok(records) = spool.list() else {
-        return;
+    let records = match spool.list() {
+        Ok(records) => records,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                stage = "spool-list",
+                "cannot retry pending captures"
+            );
+            return;
+        }
     };
     for record in records {
         match send_pending(&client, &record).await {
             Ok(()) => {
-                let _ = spool.remove(&record);
+                if let Err(error) = spool.remove(&record) {
+                    tracing::warn!(
+                        pending = record.short_id(),
+                        %error,
+                        stage = "remove",
+                        "cannot remove the pending capture after sending it"
+                    );
+                }
             }
-            Err(error) => eprintln!("mote-hud: pending {}: {error}", record.short_id()),
+            Err(error) => tracing::warn!(
+                pending = record.short_id(),
+                stage = "send",
+                %error,
+                "cannot send the pending capture"
+            ),
         }
     }
     refresh(model, node).await;
@@ -809,7 +868,9 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
         search: previous.search.clone(),
     };
     model.set(Arc::new(next));
-    let _ = save_snapshot(&views);
+    if let Err(error) = save_snapshot(&views) {
+        tracing::warn!(%error, stage = "save", "cannot save the snapshot");
+    }
 }
 
 /// Notifications are announced from the session thread, so wake it at the next
@@ -835,9 +896,17 @@ fn announce_due(model: &SharedSignal<Arc<Model>>) {
 }
 
 fn pending_now() -> Vec<PendingCapture> {
-    Spool::open()
-        .and_then(|spool| spool.list())
-        .unwrap_or_default()
+    match Spool::open().and_then(|spool| spool.list()) {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                stage = "spool",
+                "pending captures unavailable; using an empty list"
+            );
+            Vec::new()
+        }
+    }
 }
 
 fn publish_error(model: &SharedSignal<Arc<Model>>, status: Status, error: String) {
@@ -942,7 +1011,7 @@ fn settings_or_fallback(result: Result<ResolvedSettings, String>) -> ResolvedSet
     match result {
         Ok(settings) => settings,
         Err(error) => {
-            eprintln!("mote-hud: settings: {error}; using device defaults");
+            tracing::warn!(%error, stage = "read", "cannot read settings; using device defaults");
             fallback_settings()
         }
     }
@@ -956,11 +1025,19 @@ async fn read_settings(client: &Client) -> ResolvedSettings {
 }
 
 async fn refresh_settings_only(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
-    let Ok(directory) = node_dir(node) else {
-        return;
+    let directory = match node_dir(node) {
+        Ok(directory) => directory,
+        Err(error) => {
+            tracing::warn!(%error, stage = "node", "cannot refresh settings");
+            return;
+        }
     };
-    let Ok((client, _credentials)) = client_and_credentials(&directory).await else {
-        return;
+    let (client, _credentials) = match client_and_credentials(&directory).await {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(%error, stage = "credentials", "cannot refresh settings");
+            return;
+        }
     };
     let settings = read_settings(&client).await;
     let mut next = (*model.get()).clone();
@@ -1008,8 +1085,8 @@ fn load_snapshot() -> Option<(Vec<Value>, i64)> {
     (snapshot.version == SNAPSHOT_VERSION).then_some((snapshot.views, snapshot.saved_at_micros))
 }
 
-fn save_snapshot(views: &[Value]) -> Result<(), ()> {
-    let path = snapshot_path().map_err(|_| ())?;
+fn save_snapshot(views: &[Value]) -> Result<(), String> {
+    let path = snapshot_path()?;
     // Edit tokens are capabilities. The snapshot is read-only until the next
     // successful query, so they never go to disk.
     let views = views
@@ -1027,7 +1104,8 @@ fn save_snapshot(views: &[Value]) -> Result<(), ()> {
         saved_at_micros: mote::now_micros().unwrap_or(0),
         views,
     };
-    let bytes = serde_json::to_vec(&snapshot).map_err(|_| ())?;
+    let bytes = serde_json::to_vec(&snapshot)
+        .map_err(|error| format!("cannot serialize the snapshot: {error}"))?;
     let temporary = path.with_extension("tmp");
     {
         use std::io::Write;
@@ -1045,11 +1123,14 @@ fn save_snapshot(views: &[Value]) -> Result<(), ()> {
             .create(true)
             .truncate(true)
             .open(&temporary)
-            .map_err(|_| ())?;
-        file.write_all(&bytes).map_err(|_| ())?;
-        file.sync_all().map_err(|_| ())?;
+            .map_err(|error| format!("cannot open {}: {error}", temporary.display()))?;
+        file.write_all(&bytes)
+            .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot sync {}: {error}", temporary.display()))?;
     }
-    std::fs::rename(&temporary, &path).map_err(|_| ())
+    std::fs::rename(&temporary, &path)
+        .map_err(|error| format!("cannot replace {}: {error}", path.display()))
 }
 
 #[cfg(test)]

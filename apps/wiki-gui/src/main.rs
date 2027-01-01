@@ -89,6 +89,7 @@ fn mono() -> &'static str {
 }
 
 fn main() {
+    harmion_logging::init("wiki_gui=warn");
     let mut args = std::env::args().skip(1);
     let mut snapshot_path = None;
     let mut page = None;

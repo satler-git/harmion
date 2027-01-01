@@ -13,11 +13,13 @@ path = "src/main.rs"
 base64.workspace = true
 clap.workspace = true
 harmion-client.workspace = true
+harmion-logging.workspace = true
 harmion-wiki-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "net", "signal", "sync"] }
+tracing.workspace = true
 
 [lints]
 workspace = true

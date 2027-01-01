@@ -674,6 +674,13 @@ impl NodeRuntime {
                 self.control.record_manual(node, outcome);
                 self.apply_manual_state(node, outcome);
             }
+            if let Err(error) = &result {
+                tracing::warn!(
+                    peer = %hex(&node.0),
+                    code = scheduler::failure_code(error),
+                    "peer sync failed"
+                );
+            }
             let outcome = match result {
                 Ok(report) => {
                     uploaded = uploaded.saturating_add(report.uploaded);

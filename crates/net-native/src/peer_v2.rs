@@ -142,6 +142,11 @@ pub async fn serve_with_limits<S: Store + ChallengeStore + Send + 'static>(
             accepted = listener.accept() => accepted?,
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
+            tracing::warn!(
+                service = "signed peer HTTPS",
+                limit = CONNECTION_LIMIT,
+                "connection limit reached; dropping connection"
+            );
             continue;
         };
         let (store, signer, config, accepted_host) = (
@@ -175,7 +180,15 @@ pub async fn serve_with_limits<S: Store + ChallengeStore + Send + 'static>(
                         .await
                         {
                             Ok(response) => response,
-                            Err(_) => Ok(generic(StatusCode::GATEWAY_TIMEOUT)),
+                            Err(_) => {
+                                crate::log_peer_rejection(
+                                    "signed peer HTTPS",
+                                    None,
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    "peer exchange timed out",
+                                );
+                                Ok(generic(StatusCode::GATEWAY_TIMEOUT))
+                            }
                         }
                     }
                 });
@@ -210,9 +223,21 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
         || request.headers().contains_key("origin")
         || !crate::peer::single_host(request.headers(), &accepted_host)
     {
+        crate::log_peer_rejection(
+            "signed peer HTTPS",
+            None,
+            StatusCode::BAD_REQUEST,
+            "invalid request",
+        );
         return Ok(generic(StatusCode::BAD_REQUEST));
     }
     let Ok(_request_permit) = request_slots.try_acquire_owned() else {
+        crate::log_peer_rejection(
+            "signed peer HTTPS",
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "peer capacity",
+        );
         return Ok(generic(StatusCode::SERVICE_UNAVAILABLE));
     };
     let limit = if path == CHALLENGE_PATH {
@@ -222,17 +247,47 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
     };
     let body = match Limited::new(request.into_body(), limit).collect().await {
         Ok(body) => body.to_bytes(),
-        Err(_) => return Ok(generic(StatusCode::PAYLOAD_TOO_LARGE)),
+        Err(_) => {
+            crate::log_peer_rejection(
+                "signed peer HTTPS",
+                None,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid body",
+            );
+            return Ok(generic(StatusCode::PAYLOAD_TOO_LARGE));
+        }
     };
     let frame = match Frame::decode(&body) {
         Ok(frame) => frame,
-        Err(_) => return Ok(generic(StatusCode::BAD_REQUEST)),
+        Err(_) => {
+            crate::log_peer_rejection(
+                "signed peer HTTPS",
+                None,
+                StatusCode::BAD_REQUEST,
+                "invalid frame",
+            );
+            return Ok(generic(StatusCode::BAD_REQUEST));
+        }
     };
     let local: Identity = match store.run(|s| s.transaction(|tx| Ok(tx.identity()))).await {
         Ok(local) => local,
-        Err(_) => return Ok(generic(StatusCode::SERVICE_UNAVAILABLE)),
+        Err(_) => {
+            crate::log_peer_rejection(
+                "signed peer HTTPS",
+                None,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "local identity unavailable",
+            );
+            return Ok(generic(StatusCode::SERVICE_UNAVAILABLE));
+        }
     };
     if https_peer::check_common(&frame, local, &config.origin).is_err() {
+        crate::log_peer_rejection(
+            "signed peer HTTPS",
+            None,
+            StatusCode::BAD_REQUEST,
+            "invalid peer common header",
+        );
         return Ok(generic(StatusCode::BAD_REQUEST));
     }
     let requester = frame.common.sender;
@@ -242,12 +297,32 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
         .await
     {
         Ok(pin) => pin,
-        Err(_) => return Ok(generic(StatusCode::SERVICE_UNAVAILABLE)),
+        Err(_) => {
+            crate::log_peer_rejection(
+                "signed peer HTTPS",
+                Some(&requester),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "peer pin lookup failed",
+            );
+            return Ok(generic(StatusCode::SERVICE_UNAVAILABLE));
+        }
     };
     let Some(pin) = pin else {
+        crate::log_peer_rejection(
+            "signed peer HTTPS",
+            Some(&requester),
+            StatusCode::FORBIDDEN,
+            "unknown peer",
+        );
         return Ok(generic(StatusCode::FORBIDDEN));
     };
     if https_peer::verify_frame(&frame, &pin.signing_key).is_err() {
+        crate::log_peer_rejection(
+            "signed peer HTTPS",
+            Some(&requester),
+            StatusCode::FORBIDDEN,
+            "peer signature invalid",
+        );
         return Ok(generic(StatusCode::FORBIDDEN));
     }
     // Preliminary class authorization: data needs both peers currently Active.
@@ -259,7 +334,7 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
             })
             .await;
         if let Err(error) = checked {
-            return Ok(generic(match error {
+            let status = match error {
                 Error::Node(harmion_node::Error::PeerRetired) => StatusCode::FORBIDDEN,
                 Error::Node(
                     harmion_node::Error::Unauthenticated
@@ -267,7 +342,14 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
                     | harmion_node::Error::IdentityMismatch,
                 ) => StatusCode::FORBIDDEN,
                 _ => StatusCode::SERVICE_UNAVAILABLE,
-            }));
+            };
+            crate::log_peer_rejection(
+                "signed peer HTTPS",
+                Some(&requester),
+                status,
+                "peer membership check failed",
+            );
+            return Ok(generic(status));
         }
     }
     let now = crate::SystemHost.now_micros();
@@ -296,7 +378,16 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
             .await
         {
             Ok(outcome) => outcome,
-            Err(error) => return Ok(generic(status_for(&error))),
+            Err(error) => {
+                let status = status_for(&error);
+                crate::log_peer_rejection(
+                    "signed peer HTTPS",
+                    Some(&requester),
+                    status,
+                    "challenge issue failed",
+                );
+                return Ok(generic(status));
+            }
         }
     } else {
         let begin = {
@@ -320,11 +411,26 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
             Ok(ExchangeOutcome::Rejected(rejected)) => {
                 let status = StatusCode::from_u16(rejected.http_status())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                crate::log_peer_rejection(
+                    "signed peer HTTPS",
+                    Some(&requester),
+                    status,
+                    "signed exchange rejected",
+                );
                 let bytes = rejected.encode().unwrap_or_default();
                 return Ok(response(status, Bytes::from(bytes)));
             }
             Ok(ExchangeOutcome::Consumed(consumed)) => consumed,
-            Err(error) => return Ok(generic(status_for(&error))),
+            Err(error) => {
+                let status = status_for(&error);
+                crate::log_peer_rejection(
+                    "signed peer HTTPS",
+                    Some(&requester),
+                    status,
+                    "exchange begin failed",
+                );
+                return Ok(generic(status));
+            }
         };
         let key = PeerKey::SignedHttps(pin.signing_key);
         let request = consumed.request.clone();
@@ -345,15 +451,37 @@ async fn respond<S: Store + ChallengeStore + Send + 'static>(
         }
         match https_peer::complete_exchange(&session, &consumed, handled) {
             Ok(outcome) => outcome,
-            Err(_) => return Ok(generic(StatusCode::INTERNAL_SERVER_ERROR)),
+            Err(_) => {
+                crate::log_peer_rejection(
+                    "signed peer HTTPS",
+                    Some(&requester),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "exchange response failed",
+                );
+                return Ok(generic(StatusCode::INTERNAL_SERVER_ERROR));
+            }
         }
     };
     let status =
         StatusCode::from_u16(outcome.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = match outcome.encode() {
         Ok(bytes) => bytes,
-        Err(_) => return Ok(generic(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => {
+            crate::log_peer_rejection(
+                "signed peer HTTPS",
+                Some(&requester),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "response encode failed",
+            );
+            return Ok(generic(StatusCode::INTERNAL_SERVER_ERROR));
+        }
     };
+    crate::log_peer_rejection(
+        "signed peer HTTPS",
+        Some(&requester),
+        status,
+        "signed exchange rejected",
+    );
     Ok(finish(status, bytes))
 }
 

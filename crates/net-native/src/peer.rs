@@ -121,6 +121,11 @@ pub async fn serve_with_limits<S: Store + Send + 'static>(
             accepted = listener.accept() => accepted?,
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
+            tracing::warn!(
+                service = "peer HTTPS",
+                limit = CONNECTION_LIMIT,
+                "connection limit reached; dropping connection"
+            );
             continue;
         };
         let store = store.clone();
@@ -159,10 +164,18 @@ pub async fn serve_with_limits<S: Store + Send + 'static>(
                         .await
                         {
                             Ok(response) => response,
-                            Err(_) => Ok(response(
-                                StatusCode::GATEWAY_TIMEOUT,
-                                "peer exchange timed out",
-                            )),
+                            Err(_) => {
+                                crate::log_peer_rejection(
+                                    "peer HTTPS",
+                                    None,
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    "peer exchange timed out",
+                                );
+                                Ok(response(
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    "peer exchange timed out",
+                                ))
+                            }
                         }
                     }
                 });
@@ -225,9 +238,21 @@ async fn respond<S: Store + Send + 'static>(
         || !single_host(request.headers(), SERVER_NAME)
         || request.headers().contains_key("origin")
     {
+        crate::log_peer_rejection(
+            "peer HTTPS",
+            None,
+            StatusCode::BAD_REQUEST,
+            "invalid peer request",
+        );
         return Ok(response(StatusCode::BAD_REQUEST, "invalid peer request"));
     }
     let Ok(_request_permit) = request_slots.try_acquire_owned() else {
+        crate::log_peer_rejection(
+            "peer HTTPS",
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "peer capacity",
+        );
         return Ok(response(StatusCode::SERVICE_UNAVAILABLE, "peer capacity"));
     };
     let body = match Limited::new(request.into_body(), MAX_PEER_BYTES)
@@ -235,15 +260,37 @@ async fn respond<S: Store + Send + 'static>(
         .await
     {
         Ok(body) => body.to_bytes(),
-        Err(_) => return Ok(response(StatusCode::PAYLOAD_TOO_LARGE, "invalid body")),
+        Err(_) => {
+            crate::log_peer_rejection(
+                "peer HTTPS",
+                None,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid body",
+            );
+            return Ok(response(StatusCode::PAYLOAD_TOO_LARGE, "invalid body"));
+        }
     };
     let request = match decode_peer_request(&body) {
         Ok(request) => request,
-        Err(_) => return Ok(response(StatusCode::BAD_REQUEST, "invalid peer encoding")),
+        Err(_) => {
+            crate::log_peer_rejection(
+                "peer HTTPS",
+                None,
+                StatusCode::BAD_REQUEST,
+                "invalid peer encoding",
+            );
+            return Ok(response(StatusCode::BAD_REQUEST, "invalid peer encoding"));
+        }
     };
     if let PeerCommand::MembershipAccept(page) = &request.command
         && validate_membership_page(page).is_err()
     {
+        crate::log_peer_rejection(
+            "peer HTTPS",
+            Some(&request.node),
+            StatusCode::BAD_REQUEST,
+            "invalid member binding",
+        );
         return Ok(response(StatusCode::BAD_REQUEST, "invalid member binding"));
     }
     let node = request.node;
@@ -269,21 +316,54 @@ async fn respond<S: Store + Send + 'static>(
     match handled {
         Ok(reply) => match encode_peer_response(&reply) {
             Ok(bytes) => Ok(response(StatusCode::OK, bytes)),
-            Err(_) => Ok(response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "response encoding failed",
-            )),
+            Err(_) => {
+                crate::log_peer_rejection(
+                    "peer HTTPS",
+                    Some(&node),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "response encoding failed",
+                );
+                Ok(response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "response encoding failed",
+                ))
+            }
         },
         Err(Error::Node(
             harmion_node::Error::Unauthenticated
             | harmion_node::Error::PeerRetired
             | harmion_node::Error::MembershipConflict
             | harmion_node::Error::IdentityMismatch,
-        )) => Ok(response(StatusCode::FORBIDDEN, "peer not authorized")),
-        Err(Error::Node(harmion_node::Error::Storage(_) | harmion_node::Error::CorruptLog)) => Ok(
-            response(StatusCode::INTERNAL_SERVER_ERROR, "storage failure"),
-        ),
-        Err(_) => Ok(response(StatusCode::BAD_REQUEST, "peer operation rejected")),
+        )) => {
+            crate::log_peer_rejection(
+                "peer HTTPS",
+                Some(&node),
+                StatusCode::FORBIDDEN,
+                "peer not authorized",
+            );
+            Ok(response(StatusCode::FORBIDDEN, "peer not authorized"))
+        }
+        Err(Error::Node(harmion_node::Error::Storage(_) | harmion_node::Error::CorruptLog)) => {
+            crate::log_peer_rejection(
+                "peer HTTPS",
+                Some(&node),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage failure",
+            );
+            Ok(response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage failure",
+            ))
+        }
+        Err(_) => {
+            crate::log_peer_rejection(
+                "peer HTTPS",
+                Some(&node),
+                StatusCode::BAD_REQUEST,
+                "peer operation rejected",
+            );
+            Ok(response(StatusCode::BAD_REQUEST, "peer operation rejected"))
+        }
     }
 }
 

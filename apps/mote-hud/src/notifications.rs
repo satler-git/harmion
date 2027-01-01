@@ -130,7 +130,7 @@ fn notify(item: &Due) -> bool {
     let exe = std::env::current_exe().ok();
     let id = item.id.clone();
     let preview = item.preview.clone();
-    let Ok(child) = Command::new("notify-send")
+    let child = match Command::new("notify-send")
         .args([
             "--app-name=Mote",
             "--urgency=normal",
@@ -142,8 +142,16 @@ fn notify(item: &Due) -> bool {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return false;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            tracing::warn!(
+                capture = crate::photos::safe_id(&id),
+                %error,
+                "cannot start notify-send"
+            );
+            return false;
+        }
     };
     std::thread::spawn(move || {
         let Ok(output) = child.wait_with_output() else {
@@ -151,8 +159,13 @@ fn notify(item: &Due) -> bool {
         };
         if String::from_utf8_lossy(&output.stdout).trim() == "default"
             && let Some(exe) = exe
+            && let Err(error) = Command::new(exe).arg("open").arg(&id).status()
         {
-            let _ = Command::new(exe).arg("open").arg(id).status();
+            tracing::warn!(
+                capture = crate::photos::safe_id(&id),
+                %error,
+                "cannot open the capture from the notification"
+            );
         }
     });
     true

@@ -77,6 +77,25 @@ fn trace_connection(
     }
 }
 
+/// Record a rejected peer HTTP request without request bodies or credentials.
+pub(crate) fn log_peer_rejection(
+    service: &'static str,
+    peer: Option<&harmion_domain::NodeId>,
+    status: hyper::StatusCode,
+    reason: &'static str,
+) {
+    if !status.is_client_error() && !status.is_server_error() {
+        return;
+    }
+    let peer = peer.map(|node| harmion_protocol::hex(&node.0));
+    let peer = peer.as_deref().unwrap_or("-");
+    let status = status.as_u16();
+    match status {
+        400 | 404 => tracing::debug!(service, peer, status, reason, "peer request rejected"),
+        _ => tracing::warn!(service, peer, status, reason, "peer request rejected"),
+    }
+}
+
 fn transport(error: impl std::fmt::Display) -> Error {
     Error::Transport(error.to_string())
 }

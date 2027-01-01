@@ -52,6 +52,12 @@ impl RpcError {
     }
 }
 
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
 pub type RpcResult<T> = Result<T, RpcError>;
 
 pub fn required_str(params: &Value, key: &str) -> RpcResult<String> {

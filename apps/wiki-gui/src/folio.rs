@@ -6162,7 +6162,11 @@ impl FolioState {
         }
         if activation.kind == LinkKind::Web {
             if let Err(error) = (self.open_url_runner.borrow())(target) {
-                eprintln!("wiki-gui: URL を開けません: {error}");
+                tracing::warn!(
+                    url = %url_log_target(target),
+                    error = %error,
+                    "cannot open web URL"
+                );
             }
             return;
         }
@@ -11760,6 +11764,18 @@ fn open_attachment_externally(name: &str, bytes: &[u8]) -> Result<(), String> {
         .spawn()
         .map_err(|error| format!("外部アプリで開けません: {error}"))?;
     Ok(())
+}
+
+/// The scheme and host of a web URL, the only parts safe to record in a log.
+/// Path, query, fragment and userinfo are never included; an unparsable URL
+/// becomes the fixed value `"<invalid>"`.
+fn url_log_target(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return "<invalid>".to_owned();
+    };
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or("<none>");
+    format!("{scheme}://{host}")
 }
 
 /// Opens an HTTP(S) URL with the desktop opener, falling back to `gio open`.

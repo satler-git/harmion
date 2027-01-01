@@ -1,6 +1,13 @@
 use super::*;
 use std::io::Write as _;
 
+fn info() -> RequestInfo {
+    RequestInfo {
+        method: hyper::Method::POST,
+        operation: "test".to_owned(),
+    }
+}
+
 #[test]
 fn bounded_encoding_preserves_json_and_exact_boundary() {
     let value = json!({"body": "quoted\"\\\n\u{1}日本語", "nested": [null, true, 1]});
@@ -18,6 +25,7 @@ async fn preflight_error_preserves_the_existing_http_error_contract() {
             source: Box::new(harmion_node::Error::BatchConflict),
         }
         .into(),
+        &info(),
     );
     assert_eq!(indexed.status(), StatusCode::CONFLICT);
     let body = indexed.into_body().collect().await.unwrap().to_bytes();
@@ -25,11 +33,15 @@ async fn preflight_error_preserves_the_existing_http_error_contract() {
         serde_json::from_slice::<Json>(&body).unwrap(),
         json!({"error":"batch_conflict","index":1})
     );
-    let rejected = failure(harmion_node::Error::ResponseTooLarge.into());
+    let rejected = failure(harmion_node::Error::ResponseTooLarge.into(), &info());
     assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let bytes = rejected.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes.as_ref(), br#"{"error":"response_too_large"}"#);
-    let oversized = response(StatusCode::OK, json!("a".repeat(MAX_APP_RESPONSE_BYTES)));
+    let oversized = success(
+        &info(),
+        json!("a".repeat(MAX_APP_RESPONSE_BYTES)),
+        MAX_APP_RESPONSE_BYTES,
+    );
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let bytes = oversized.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes.as_ref(), br#"{"error":"response_too_large"}"#);
@@ -64,7 +76,7 @@ async fn search_errors_map_to_their_documented_http_status() {
             "response_too_large",
         ),
     ] {
-        let response = failure(error.into());
+        let response = failure(error.into(), &info());
         assert_eq!(response.status(), status);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let body: Json = serde_json::from_slice(&bytes).unwrap();
@@ -74,9 +86,12 @@ async fn search_errors_map_to_their_documented_http_status() {
 
 #[tokio::test]
 async fn capacity_is_reported_as_a_retryable_peer_error() {
-    let response = failure(Error::Capacity {
-        retry_after_ms: 1_000,
-    });
+    let response = failure(
+        Error::Capacity {
+            retry_after_ms: 1_000,
+        },
+        &info(),
+    );
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes.as_ref(), br#"{"error":"peer_capacity"}"#);
@@ -90,7 +105,7 @@ async fn connect_start_capacity_is_reported_as_a_connection_capacity() {
         Error::ConnectionCapacity,
         harmion_node::Error::ConnectionCapacity.into(),
     ] {
-        let response = failure(error);
+        let response = failure(error, &info());
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(bytes.as_ref(), br#"{"error":"connection_capacity"}"#);

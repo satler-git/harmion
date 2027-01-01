@@ -206,7 +206,7 @@ pub async fn sync_once_within<S: Store + Send + 'static>(
             })
             .await
         {
-            tracing::debug!(%record_error, "could not persist sync failure");
+            tracing::warn!(%record_error, "could not persist sync failure");
         }
     }
     result

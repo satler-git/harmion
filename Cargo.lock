@@ -1920,6 +1920,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmion-logging"
+version = "0.6.1"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "harmion-mcp"
 version = "0.6.1"
 dependencies = [
@@ -1927,6 +1935,7 @@ dependencies = [
  "clap",
  "futures-util",
  "harmion-client",
+ "harmion-logging",
  "harmion-net-native",
  "harmion-node",
  "harmion-protocol",
@@ -2095,11 +2104,13 @@ version = "0.6.1"
 dependencies = [
  "anti-webui",
  "base64 0.23.1",
+ "harmion-logging",
  "harmion-wiki-core",
  "serde",
  "serde_json",
  "sha2",
  "time",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",
@@ -2117,6 +2128,7 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+ "url",
 ]
 
 [[package]]
@@ -2135,11 +2147,13 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "harmion-client",
+ "harmion-logging",
  "harmion-wiki-core",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2173,6 +2187,7 @@ dependencies = [
  "clap",
  "harmion-domain",
  "harmion-local",
+ "harmion-logging",
  "harmion-net-native",
  "harmion-node",
  "harmion-protocol",
@@ -2186,7 +2201,6 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -3309,6 +3323,7 @@ dependencies = [
  "encoding_rs",
  "harmion-client",
  "harmion-local",
+ "harmion-logging",
  "harmion-settings",
  "image",
  "mote",
@@ -3321,6 +3336,7 @@ dependencies = [
  "sha2",
  "time",
  "tokio",
+ "tracing",
  "url",
 ]
 

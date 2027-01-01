@@ -244,6 +244,7 @@ enum Command {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    harmion_logging::init("wiki_server=info");
     match Cli::parse().command {
         Command::Serve { socket, node } => serve(&socket, node),
         Command::Connect {

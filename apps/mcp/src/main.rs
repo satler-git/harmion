@@ -95,6 +95,7 @@ enum Command {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    harmion_logging::init("harmion_mcp=info");
     match Cli::parse().command {
         Command::Connect {
             node,

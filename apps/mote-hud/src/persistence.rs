@@ -29,6 +29,10 @@ pub(super) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let Some(name) = path.file_name() else {
+        tracing::warn!(
+            path = %path.display(),
+            "cannot write the private file: the path has no file name"
+        );
         return false;
     };
     let mut temp_name = std::ffi::OsString::from(".");
@@ -50,20 +54,53 @@ pub(super) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> bool {
         };
         #[cfg(not(unix))]
         let mut options = std::fs::OpenOptions::new();
-        let Ok(mut file) = options.write(true).create_new(true).open(&temporary) else {
-            return false;
+        let mut file = match options.write(true).create_new(true).open(&temporary) {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(
+                    path = %temporary.display(),
+                    %error,
+                    "cannot create the private file"
+                );
+                return false;
+            }
         };
-        if file.write_all(bytes).is_err() {
+        if let Err(error) = file.write_all(bytes) {
             drop(file);
             let _ = std::fs::remove_file(&temporary);
+            tracing::warn!(
+                path = %temporary.display(),
+                %error,
+                "cannot write the private file"
+            );
             return false;
         }
     }
-    if std::fs::rename(&temporary, path).is_err() {
+    if let Err(error) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            "cannot replace the private file"
+        );
         return false;
     }
     true
+}
+
+/// Removes a saved state file. A missing file is the desired end state; any
+/// other failure is reported without the file contents.
+fn remove_state_file(path: &std::path::Path, kind: &'static str) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            kind,
+            "cannot remove the saved state"
+        );
+    }
 }
 
 pub(super) fn load_last_cursor() -> Option<LastCursor> {
@@ -78,19 +115,30 @@ pub(super) fn load_last_cursor() -> Option<LastCursor> {
 }
 
 pub(super) fn save_last_cursor(cursor: Option<&LastCursor>) {
-    let Ok(path) = cursor_state_path() else {
-        return;
+    let path = match cursor_state_path() {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "cannot resolve the cursor state path; the cursor is not saved"
+            );
+            return;
+        }
     };
     let Some(cursor) = cursor.filter(|cursor| is_hex_id(&cursor.id)) else {
-        let _ = std::fs::remove_file(&path);
+        remove_state_file(&path, "cursor");
         return;
     };
-    let Ok(bytes) = serde_json::to_vec(&CursorFile {
+    let bytes = match serde_json::to_vec(&CursorFile {
         version: CURSOR_VERSION,
         id: cursor.id.clone(),
         used_at_micros: cursor.used_at_micros,
-    }) else {
-        return;
+    }) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, "cannot serialize the cursor state");
+            return;
+        }
     };
     let _ = write_private_file(&path, &bytes);
 }
@@ -188,20 +236,31 @@ pub(super) fn load_drafts() -> Drafts {
 }
 
 pub(super) fn save_drafts(drafts: &Drafts) {
-    let Ok(path) = state_path(DRAFT_FILE) else {
-        return;
+    let path = match state_path(DRAFT_FILE) {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "cannot resolve the draft state path; the drafts are not saved"
+            );
+            return;
+        }
     };
     if drafts.is_empty() {
-        let _ = std::fs::remove_file(&path);
+        remove_state_file(&path, "drafts");
         return;
     }
-    let Ok(bytes) = serde_json::to_vec(&DraftFile {
+    let bytes = match serde_json::to_vec(&DraftFile {
         version: DRAFT_VERSION,
         capture: drafts.capture.clone(),
         replies: drafts.replies.clone(),
         resume: drafts.resume.clone(),
-    }) else {
-        return;
+    }) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, "cannot serialize the draft state");
+            return;
+        }
     };
     let _ = write_private_file(&path, &bytes);
 }

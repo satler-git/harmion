@@ -331,6 +331,7 @@ pub(super) fn handle_client(
         match read_bounded_line(&mut reader, MAX_REQUEST_LINE, &mut line)? {
             BoundedLine::Eof => break,
             BoundedLine::TooLong => {
+                tracing::warn!(code = 413, message = "request line exceeds 16 MiB");
                 write_response(
                     &mut stream,
                     &json!({
@@ -343,6 +344,7 @@ pub(super) fn handle_client(
             BoundedLine::Line => {}
         }
         let Ok(line) = std::str::from_utf8(&line) else {
+            tracing::debug!(code = 400, message = "invalid request: invalid UTF-8");
             write_response(
                 &mut stream,
                 &json!({
@@ -360,13 +362,22 @@ pub(super) fn handle_client(
                 let context = format!("{} id={}", request.method, request.id);
                 (dispatch(&state, request, &stop), Some(context))
             }
-            Err(error) => (
-                json!({
-                    "id": null,
-                    "error": { "code": 400, "message": format!("invalid request: {error}") }
-                }),
-                None,
-            ),
+            Err(error) => {
+                tracing::debug!(
+                    code = 400,
+                    message = "invalid request",
+                    reason = ?error.classify(),
+                    line = error.line(),
+                    column = error.column()
+                );
+                (
+                    json!({
+                        "id": null,
+                        "error": { "code": 400, "message": format!("invalid request: {error}") }
+                    }),
+                    None,
+                )
+            }
         };
         // The socket is already shut down during a stop request; writing would
         // only report a broken pipe.
@@ -465,6 +476,10 @@ fn run_node_pump(
                     apply(upserts, removes)?;
                 }
                 crate::backend::NodeSubscriptionEvent::ResetRequired => {
+                    tracing::info!(
+                        kind = ?scope.kind,
+                        "node subscription reset required; stopping pump"
+                    );
                     return Ok(());
                 }
             }
@@ -511,6 +526,66 @@ pub(super) fn dispatch(state: &Arc<Mutex<State>>, request: Request, stop: &Atomi
     }
 }
 
+/// Keeps an untrusted or long RPC diagnostic on one bounded log line.
+fn short_log_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (index, character) in text.chars().enumerate() {
+        if index == max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(match character {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        });
+    }
+    out
+}
+
+/// Records a returned RPC error once. Only the method, id, code, a bounded
+/// message and the structured `type`/`node_status` are logged; request params
+/// and the full error `data` stay out of the log.
+fn log_rpc_error(method: &str, id: u64, error: &RpcError) {
+    let data_type = error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("type"))
+        .and_then(Value::as_str);
+    let node_status = error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("node_status"))
+        .and_then(Value::as_u64);
+    let method = short_log_text(method, 128);
+    let message = short_log_text(&error.message, 200);
+    match error.code {
+        400 | 404 => tracing::debug!(
+            method = %method,
+            id,
+            code = error.code,
+            message = %message,
+            "type" = ?data_type,
+            node_status = ?node_status
+        ),
+        500..=599 => tracing::error!(
+            method = %method,
+            id,
+            code = error.code,
+            message = %message,
+            "type" = ?data_type,
+            node_status = ?node_status
+        ),
+        _ => tracing::warn!(
+            method = %method,
+            id,
+            code = error.code,
+            message = %message,
+            "type" = ?data_type,
+            node_status = ?node_status
+        ),
+    }
+}
+
 /// Local Interpreter RPCs are a bridge to the node App API. The node
 /// connection directory is read under a short store lock and the node call
 /// itself runs without the store mutex so a long `interpreter-call` or
@@ -521,6 +596,18 @@ fn interpreter_node_dir(state: &Arc<Mutex<State>>) -> RpcResult<PathBuf> {
 }
 
 pub(super) fn dispatch_result(
+    state: &Arc<Mutex<State>>,
+    request: &Request,
+    stop: &AtomicBool,
+) -> RpcResult<Value> {
+    let result = dispatch_result_inner(state, request, stop);
+    if let Err(error) = &result {
+        log_rpc_error(&request.method, request.id, error);
+    }
+    result
+}
+
+fn dispatch_result_inner(
     state: &Arc<Mutex<State>>,
     request: &Request,
     stop: &AtomicBool,

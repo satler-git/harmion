@@ -86,7 +86,9 @@ impl CredentialSource for FileCredentialSource {
         credentials
             .save(&self.dir)
             .map_err(|_| ClientError::InvalidResponse)?;
-        let _ = self.clear_reauth_required(expected);
+        if let Err(error) = self.clear_reauth_required(expected) {
+            tracing::warn!(%error, "could not clear the re-authentication marker");
+        }
         Ok(())
     }
 
@@ -258,7 +260,9 @@ impl Credentials {
                     dir.join(CREDENTIALS_FILE).display()
                 )
             })?;
-        let _ = directory.remove(CREDENTIALS_REAUTH_FILE);
+        if let Err(error) = directory.remove(CREDENTIALS_REAUTH_FILE) {
+            tracing::warn!(%error, "could not remove the re-authentication marker");
+        }
         Ok(())
     }
 

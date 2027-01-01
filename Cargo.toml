@@ -13,6 +13,7 @@ license = "MIT"
 harmion-client = { path = "crates/client" }
 harmion-domain = { path = "crates/domain" }
 harmion-local = { path = "crates/local" }
+harmion-logging = { path = "crates/logging" }
 harmion-net-native = { path = "crates/net-native" }
 harmion-node = { path = "crates/node" }
 harmion-protocol = { path = "crates/protocol" }

@@ -71,8 +71,29 @@ impl McpService {
     }
 
     /// Dispatch one tool call. `request_key` identifies the MCP request for
-    /// [`Self::cancel_request`].
+    /// [`Self::cancel_request`]. Failures are logged with the tool name and
+    /// error code only; arguments and result content are never logged.
     pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: &Value,
+        request_key: &str,
+    ) -> ToolCallOutcome {
+        let outcome = self.dispatch_tool(name, arguments, request_key).await;
+        match &outcome {
+            ToolCallOutcome::ProtocolError(error) => {
+                tracing::warn!(tool = %name, code = error.code(), "tool call failed");
+            }
+            ToolCallOutcome::Result(result) if result.is_error => {
+                let code = tool_result_error_code(result);
+                tracing::warn!(tool = %name, code = %code, "tool call failed");
+            }
+            ToolCallOutcome::Result(_) => {}
+        }
+        outcome
+    }
+
+    async fn dispatch_tool(
         &self,
         name: &str,
         arguments: &Value,
@@ -144,6 +165,24 @@ impl McpService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// Extract the tool error code from a `ToolResult`'s JSON text content without
+/// exposing any other field. Falls back to `"unknown"` when no code can be read.
+fn tool_result_error_code(result: &ToolResult) -> String {
+    const UNKNOWN: &str = "unknown";
+    result
+        .content
+        .iter()
+        .find_map(|item| {
+            let text = item.get("text")?.as_str()?;
+            let payload: Value = serde_json::from_str(text).ok()?;
+            payload
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| UNKNOWN.to_owned())
 }
 
 fn normalize_arguments(arguments: &Value) -> Result<Value, ProtocolError> {

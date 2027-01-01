@@ -259,14 +259,7 @@ async fn shutdown_signal() -> io::Result<()> {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "harmiond=info".into()),
-        )
-        .with_writer(io::stderr)
-        .with_ansi(false)
-        .init();
+    harmion_logging::init("harmiond=info,harmion_runtime=info,harmion_net_native=info");
     let result = match cli.command {
         Command::Init { dir, cluster } => initialize_node(&dir, cluster.as_deref()),
         Command::ImportNote {

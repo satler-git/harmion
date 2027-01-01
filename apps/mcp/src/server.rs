@@ -229,9 +229,21 @@ impl ServerContext {
             return http_error(StatusCode::NOT_FOUND, "not found");
         }
         if !origin_allowed(request.headers()) {
+            tracing::warn!(
+                method = %request.method(),
+                path = %request.uri().path(),
+                reason = "origin not allowed",
+                "mcp request rejected"
+            );
             return http_error(StatusCode::FORBIDDEN, "origin not allowed");
         }
         if !self.auth.authorize(request.headers()) {
+            tracing::warn!(
+                method = %request.method(),
+                path = %request.uri().path(),
+                reason = "unauthorized",
+                "mcp request rejected"
+            );
             let mut response = http_error(StatusCode::UNAUTHORIZED, "unauthorized");
             response
                 .headers_mut()

@@ -126,6 +126,7 @@ let
       "harmion-domain" = "harmion-domain";
       "harmion-folio-ffi" = "harmion-folio-ffi";
       "harmion-local" = "harmion-local";
+      "harmion-logging" = "harmion-logging";
       "harmion-mcp" = "harmion-mcp";
       "harmion-net-native" = "harmion-net-native";
       "harmion-node" = "harmion-node";
@@ -7467,6 +7468,30 @@ let
         ];
 
       };
+      "harmion-logging" = rec {
+        crateName = "harmion-logging";
+        version = "0.6.1";
+        edition = "2024";
+        cargoLints = {
+          rust = {
+            unsafe_code = "forbid";
+          };
+        };
+        hasLib = true;
+        examples = [ ];
+        benches = [ ];
+        sourceRoots = [ "src/lib.rs" ];
+        localCrate = "/crates/logging";
+        dependencies = [
+          "tracing"
+          {
+            name = "tracing-subscriber";
+            packageId = "tracing-subscriber";
+            features = [ "env-filter" ];
+          }
+        ];
+
+      };
       "harmion-mcp" = rec {
         crateName = "harmion-mcp";
         version = "0.6.1";
@@ -7523,6 +7548,7 @@ let
             features = [ "std" ];
           }
           "harmion-client"
+          "harmion-logging"
           "http-body-util"
           {
             name = "hyper";
@@ -8482,6 +8508,7 @@ let
             name = "base64";
             packageId = "base64 0.23.1";
           }
+          "harmion-logging"
           "harmion-wiki-core"
           {
             name = "serde";
@@ -8495,6 +8522,7 @@ let
             packageId = "time";
             features = [ "local-offset" ];
           }
+          "tracing"
           "tree-sitter"
           "tree-sitter-bash"
           "tree-sitter-c"
@@ -8512,6 +8540,7 @@ let
           "tree-sitter-toml-ng"
           "tree-sitter-typescript"
           "tree-sitter-yaml"
+          "url"
         ];
 
       };
@@ -8619,6 +8648,7 @@ let
             features = [ "derive" ];
           }
           "harmion-client"
+          "harmion-logging"
           "harmion-wiki-core"
           {
             name = "serde";
@@ -8638,6 +8668,7 @@ let
               "sync"
             ];
           }
+          "tracing"
         ];
 
       };
@@ -8802,6 +8833,7 @@ let
           }
           "harmion-domain"
           "harmion-local"
+          "harmion-logging"
           "harmion-net-native"
           "harmion-node"
           "harmion-protocol"
@@ -8832,11 +8864,6 @@ let
             ];
           }
           "tracing"
-          {
-            name = "tracing-subscriber";
-            packageId = "tracing-subscriber";
-            features = [ "env-filter" ];
-          }
         ];
         devDependencies = [
           "tempfile"
@@ -13321,6 +13348,7 @@ let
           "encoding_rs"
           "harmion-client"
           "harmion-local"
+          "harmion-logging"
           "harmion-settings"
           {
             name = "image";
@@ -13382,6 +13410,7 @@ let
               "signal"
             ];
           }
+          "tracing"
           "url"
         ];
 

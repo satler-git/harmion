@@ -128,9 +128,17 @@ impl ThreadedInterpreterRunner {
             let stop = Arc::clone(&stop);
             let state = Arc::clone(&state);
             let receiver = Arc::clone(&job_receiver);
-            let _ = thread::Builder::new()
-                .name(format!("wiki-gui-interpreter-{index}"))
-                .spawn(move || run_worker(receiver, transport, events, stop, state));
+            let name = format!("wiki-gui-interpreter-{index}");
+            if let Err(error) = thread::Builder::new()
+                .name(name.clone())
+                .spawn(move || run_worker(receiver, transport, events, stop, state))
+            {
+                tracing::warn!(
+                    worker = %name,
+                    error = %error,
+                    "cannot spawn interpreter worker thread"
+                );
+            }
         }
         Self {
             events: Rc::new(RefCell::new(event_receiver)),
@@ -164,15 +172,20 @@ impl Drop for ThreadedInterpreterRunner {
             return;
         }
         let transport = Arc::clone(&self.transport);
-        let _ = thread::Builder::new()
-            .name("wiki-gui-interpreter-cancel".to_owned())
-            .spawn(move || {
-                for invocation_id in active {
-                    if let Err(error) = transport.cancel(&invocation_id) {
-                        eprintln!("wiki-gui: interpreter-cancel failed: {}", error.message);
-                    }
+        let name = "wiki-gui-interpreter-cancel";
+        if let Err(error) = thread::Builder::new().name(name.to_owned()).spawn(move || {
+            for invocation_id in active {
+                if let Err(error) = transport.cancel(&invocation_id) {
+                    eprintln!("wiki-gui: interpreter-cancel failed: {}", error.message);
                 }
-            });
+            }
+        }) {
+            tracing::warn!(
+                worker = %name,
+                error = %error,
+                "cannot spawn interpreter cancel thread"
+            );
+        }
     }
 }
 
@@ -219,13 +232,18 @@ impl InterpreterRunner for ThreadedInterpreterRunner {
         }
         let transport = Arc::clone(&self.transport);
         let invocation_id = invocation_id.to_owned();
-        let _ = thread::Builder::new()
-            .name("wiki-gui-interpreter-cancel".to_owned())
-            .spawn(move || {
-                if let Err(error) = transport.cancel(&invocation_id) {
-                    eprintln!("wiki-gui: interpreter-cancel failed: {}", error.message);
-                }
-            });
+        let name = "wiki-gui-interpreter-cancel";
+        if let Err(error) = thread::Builder::new().name(name.to_owned()).spawn(move || {
+            if let Err(error) = transport.cancel(&invocation_id) {
+                eprintln!("wiki-gui: interpreter-cancel failed: {}", error.message);
+            }
+        }) {
+            tracing::warn!(
+                worker = %name,
+                error = %error,
+                "cannot spawn interpreter cancel thread"
+            );
+        }
     }
 
     fn try_take(&self) -> Option<InterpreterEvent> {

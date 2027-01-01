@@ -1811,7 +1811,15 @@ impl InterpreterTransport for RpcInterpreterTransport {
                 if contract_code == "interpreter_mismatch" {
                     // The pinned registration moved. Refresh the cached
                     // description so the next run uses the new digest.
-                    let _ = self.describe_remote(&request.provider);
+                    if let Err(error) = self.describe_remote(&request.provider) {
+                        tracing::warn!(
+                            provider = %request.provider,
+                            code = ?error.code,
+                            contract_code = %error.contract_code,
+                            message = %error.message,
+                            "interpreter describe refresh after mismatch failed"
+                        );
+                    }
                     return Err(InterpreterCallError::Mismatch {
                         code: failure.code,
                         message: failure.message,
@@ -2224,7 +2232,9 @@ impl LocalSource {
             Ok(summaries) => {
                 eprintln!("wiki-gui: loaded list from {socket}");
                 cached.summaries = summaries;
-                let _ = write_cache(&cached);
+                if let Err(error) = write_cache(&cached) {
+                    tracing::warn!(error = %error, "cache write failed at startup");
+                }
                 Source::Server
             }
             Err(error) => {
@@ -2641,7 +2651,9 @@ impl WikiSource for LocalSource {
             Ok(summaries) => {
                 let mut cache = self.cache.borrow_mut();
                 cache.summaries = summaries.clone();
-                let _ = write_cache(&cache);
+                if let Err(error) = write_cache(&cache) {
+                    tracing::warn!(error = %error, "cache write failed during refresh");
+                }
                 drop(cache);
                 self.status.set(Source::Server);
                 Ok(summaries)
