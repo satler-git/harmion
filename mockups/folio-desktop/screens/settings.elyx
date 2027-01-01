@@ -5,11 +5,11 @@ import "../assets/icons/check.svg" as iconCheck
 import "../assets/icons/close.svg" as iconClose
 import "./editor.elyx" as editorScreen
 
-// 設定画面。folio-settings Content の user.* 属性を編集する。
-// 項目はテンプレート（デイリー・新規ページ）とホーム（既定の並び順）。
+// 設定画面。harmion-settings Content の harmion.* と folio.* 属性を編集する。
+// 項目はテンプレート（デイリー・新規ページ）、日時（タイムゾーン・開始時刻）、ホーム（既定の並び順）。
 // 値は行の右側のコントロールで選び、変更はその場で保存する。
 settings = frame {
-  doc: "Ctrl+K の「設定」から開く設定画面。テンプレートの節にデイリーと新規ページの既定テンプレート、ホームの節に既定の並び順（更新の新しい順・よく開く順・リンクが多い順・孤立ページ）を置く。テンプレートはページの一覧から選び、「なし」もある。変更はその場で folio-settings へ保存し、保存ボタンは持たない。Esc・スクリム・×で閉じる。",
+  doc: "Ctrl+K の「設定」から開く設定画面。テンプレートの節にデイリーと新規ページの既定テンプレート、日時の節にタイムゾーンとデイリーの開始時刻、ホームの節に既定の並び順（更新の新しい順・よく開く順・リンクが多い順・孤立ページ）を置く。テンプレートはページの一覧から選び、「なし」もある。変更はその場で harmion-settings へ保存し、保存ボタンは持たない。Esc・スクリム・×で閉じる。",
   left: 0px,
   top: 0px,
   width: 1440px,
@@ -48,7 +48,14 @@ settings = frame {
     },
     corner-radius: 12px,
     padding: 20px,
-    children: [header, templateSection, sectionDivider, homeSection],
+    children: [
+      header,
+      templateSection,
+      sectionDivider,
+      timeSection,
+      sectionDivider2,
+      homeSection
+    ],
 
     header = frame {
       width: 100%,
@@ -182,6 +189,85 @@ settings = frame {
       width: 100%,
       height: 1px,
       fill: colorTokens.colors.hairline
+    }
+
+    sectionDivider2 = frame {
+      width: 100%,
+      height: 1px,
+      fill: colorTokens.colors.hairline
+    }
+
+    timeSection = frame {
+      doc: "日時の節。タイムゾーンは IANA 名（空欄は端末ローカル）、デイリーの開始時刻は 00:00〜11:59 の HH:MM（空欄は 00:00）。非空の不正値は拒否して画面内にエラーを出す。",
+      width: 100%,
+      layout: {stack: {direction: .column, item-gap: 10px}},
+      children: [timeLabel, rowTimezone, rowDayStart],
+
+      timeLabel = text {
+        fill: colorTokens.colors.text-muted,
+        contents: "日時",
+        font-size: typeScale.typeScale.tab
+      }
+
+      rowTimezone = frame {
+        width: 100%,
+        height: 36px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [timezoneLabel, timezoneInput],
+
+        timezoneLabel = text {
+          fill: colorTokens.colors.text,
+          contents: "タイムゾーン",
+          font-size: typeScale.typeScale.small
+        }
+
+        timezoneInput = frame {
+          width: 260px,
+          height: 32px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.bg,
+          border: colorTokens.colors.control-border,
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: timezoneValue,
+
+          timezoneValue = text {
+            fill: colorTokens.colors.text,
+            contents: "Asia/Tokyo",
+            font-size: typeScale.typeScale.small
+          }
+        }
+      }
+
+      rowDayStart = frame {
+        width: 100%,
+        height: 36px,
+        layout: {stack: {justify-content: .space-between, align-items: .center}},
+        children: [dayStartLabel, dayStartInput],
+
+        dayStartLabel = text {
+          fill: colorTokens.colors.text,
+          contents: "デイリーの開始時刻",
+          font-size: typeScale.typeScale.small
+        }
+
+        dayStartInput = frame {
+          width: 260px,
+          height: 32px,
+          layout: {stack: {align-items: .center}},
+          fill: colorTokens.colors.bg,
+          border: colorTokens.colors.control-border,
+          corner-radius: 6px,
+          padding: [0px, 10px],
+          children: dayStartValue,
+
+          dayStartValue = text {
+            fill: colorTokens.colors.text-muted,
+            contents: "04:30",
+            font-size: typeScale.typeScale.small
+          }
+        }
+      }
     }
 
     homeSection = frame {

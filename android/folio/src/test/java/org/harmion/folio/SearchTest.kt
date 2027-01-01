@@ -39,7 +39,7 @@ class SearchTest {
             "set",
             "Memo",
             "x",
-            kinds = setOf("wiki", "folio-settings"),
+            kinds = setOf("harmion-settings"),
         )
         assertTrue(searchNeedsCreate(listOf(snippet, settings), "Memo"))
     }

@@ -440,6 +440,8 @@ private fun FolioContent(viewModel: FolioViewModel) {
                 state = state,
                 onBack = viewModel::closeSettings,
                 onSelectDaily = viewModel::setDailyTemplate,
+                onSetTimezone = viewModel::setTimezone,
+                onSetDayStart = viewModel::setDayStart,
                 onListContinuation = viewModel::setListContinuation,
                 onSelectTextSize = viewModel::setTextSize,
                 onLinkTrace = viewModel::setLinkTrace,

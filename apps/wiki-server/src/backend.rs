@@ -43,6 +43,7 @@ use crate::auth::{self, Credentials};
 use crate::error::{RpcError, RpcResult};
 use crate::model::{Attribute, Content};
 use crate::write::{SaveOperation, SaveStatus};
+use harmion_wiki_core::harmion_settings::HARMION_SETTINGS_KIND;
 
 /// One accepted node edit. The view is only used to refresh the server's own
 /// snapshot; the RPC receipt carries metadata and never requires it.
@@ -155,6 +156,10 @@ pub(crate) trait NodeBackend: Send {
     ) -> RpcResult<NodeSavedOperation>;
     fn search(&mut self, query: &str) -> RpcResult<Vec<String>>;
     fn fetch_content(&mut self, id: &str) -> RpcResult<Content>;
+    /// Reads every `harmion-settings` Content visible to the app credential.
+    fn load_settings(&mut self) -> RpcResult<Vec<Content>> {
+        Err(self.write_unsupported("settings_get"))
+    }
     /// Store one attachment original and create its Content on the node.
     fn attachment_put(
         &mut self,
@@ -251,7 +256,44 @@ impl NodeAdapter {
             }?;
             for item in &page.items {
                 if let Some(content) = content_from_view(item) {
-                    contents.insert(content.id.clone(), content);
+                    // The node query is scoped to `kind=wiki`; keep the local
+                    // snapshot strictly wiki-only even when a test node
+                    // ignores the condition.
+                    if content.kinds.iter().any(|kind| kind == "wiki") {
+                        contents.insert(content.id.clone(), content);
+                    }
+                }
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(contents)
+    }
+
+    /// Load every `harmion-settings` Content visible to the app credential.
+    /// Settings are kept out of the wiki snapshot and resolved on demand.
+    pub fn load_settings(&mut self) -> RpcResult<Vec<Content>> {
+        let runtime = self.runtime.clone();
+        let kind = HARMION_SETTINGS_KIND.to_owned();
+        let mut contents = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = match cursor {
+                None => self.call(|client| {
+                    runtime.block_on(client.query(Condition::Kind(kind.clone()), 32))
+                })?,
+                Some(cursor) => {
+                    self.call(|client| runtime.block_on(client.query_next(cursor, 32)))?
+                }
+            };
+            for item in &page.items {
+                if let Some(content) = content_from_view(item)
+                    && content.kinds.len() == 1
+                    && content.kinds[0] == HARMION_SETTINGS_KIND
+                {
+                    contents.push(content);
                 }
             }
             match page.next {
@@ -2261,6 +2303,10 @@ impl NodeBackend for NodeAdapter {
 
     fn fetch_content(&mut self, id: &str) -> RpcResult<Content> {
         NodeAdapter::fetch_content(self, id)
+    }
+
+    fn load_settings(&mut self) -> RpcResult<Vec<Content>> {
+        NodeAdapter::load_settings(self)
     }
 
     fn attachment_put(

@@ -37,6 +37,7 @@ import org.harmion.folio.core.CollectionTerm
 import org.harmion.folio.core.collectionMaxItems
 import org.harmion.folio.core.selectCollection
 import org.harmion.sdk.Filter
+import org.harmion.sdk.HARMION_SETTINGS_KIND
 import org.harmion.sdk.Harmion
 import org.harmion.sdk.HarmionException
 import org.harmion.sdk.HarmionSession
@@ -264,7 +265,7 @@ internal fun selectCollectionPages(
 ): CollectionResult {
     val candidates =
         pages
-            .filterNot { it.isSettings }
+            .filterNot { HARMION_SETTINGS_KIND in it.kinds }
             .map { page ->
                 CollectionCandidate(
                     page.id,

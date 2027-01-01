@@ -125,7 +125,6 @@
     <string name="state_parse_failed">本文を解析できません</string>
     <string name="state_table_stale">表を読み直せません</string>
     <string name="label_home">ホーム</string>
-    <string name="label_folio_settings">Folio 設定</string>
     <string name="label_all">すべて</string>
     <string name="label_daily">デイリー</string>
     <string name="label_no_orphans">孤立したページはありません</string>
@@ -150,6 +149,13 @@
     <string name="search_group_pages">ページ</string>
     <string name="search_group_body">本文</string>
     <string name="settings_section_display">表示</string>
+    <string name="settings_section_time">日時</string>
+    <string name="settings_timezone">タイムゾーン</string>
+    <string name="settings_timezone_default">端末</string>
+    <string name="settings_timezone_invalid">IANA タイムゾーン名を入力</string>
+    <string name="settings_day_start">1日の開始</string>
+    <string name="settings_day_start_default">00:00</string>
+    <string name="settings_day_start_invalid">00:00〜11:59 の HH:MM</string>
     <string name="settings_section_editing">編集</string>
     <string name="settings_section_sync">同期</string>
     <string name="settings_section_about">アバウト</string>

@@ -8,7 +8,7 @@ import org.junit.Test
 
 class CompletionTest {
     private fun page(title: String, updated: Long = 0) =
-        Page(id = title, title = title, body = "", kinds = emptySet(), updatedAt = updated)
+        Page(id = title, title = title, body = "", kinds = setOf("wiki"), updatedAt = updated)
 
     @Test
     fun `an open bracket starts a completion`() {
@@ -72,7 +72,7 @@ class CompletionTest {
         val pages = listOf(
             page("Alpha"),
             Page("s", "Alpine", "", setOf("wiki"), 0, contentType = "snippet"),
-            Page("set", "Alphabet", "", setOf("wiki", "folio-settings"), 0),
+            Page("set", "Alphabet", "", setOf("harmion-settings"), 0),
         )
         assertEquals(listOf("Alpha"), linkCandidates(pages, "Al").map { it.title })
     }

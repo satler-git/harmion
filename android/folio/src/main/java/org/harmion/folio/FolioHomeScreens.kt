@@ -68,6 +68,7 @@ internal fun HomeScreen(
     onCreate: () -> Unit,
 ) {
     val visiblePages = state.pages.filter { it.isNormalPage }
+    val zone = state.resolvedSettings.resolveTimezone()
     val recent =
         state.recentIds
             .mapNotNull(state.index::page)
@@ -82,7 +83,7 @@ internal fun HomeScreen(
                 onRetry = onRetry,
             )
             ConnectionLines(state, onRetry)
-            DailyCard(onClick = onDaily, today = dailyToday(state.pages))
+            DailyCard(onClick = onDaily, today = dailyToday(state.resolvedSettings))
             if (visiblePages.isEmpty()) {
                 EmptyCreate(
                     ready = state.status == FolioViewModel.Status.Ready,
@@ -103,7 +104,7 @@ internal fun HomeScreen(
                             onAction = onAllPages,
                         )
                     }
-                    items(recent, key = { it.id }) { page -> PageRow(page, onOpen) }
+                    items(recent, key = { it.id }) { page -> PageRow(page, onOpen, zone = zone) }
                 }
             }
         }
@@ -200,6 +201,7 @@ internal fun AllPagesScreen(
                     sort = sort,
                     index = state.index,
                     onOpen = onOpen,
+                    zone = state.resolvedSettings.resolveTimezone(),
                     modifier = Modifier.weight(1f),
                 )
             }

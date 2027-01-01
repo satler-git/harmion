@@ -22,6 +22,7 @@ use crate::subscribe_worker::{
 };
 
 use crate::write::{WritePlan, WriteReceipt, WriteStatus};
+use harmion_wiki_core::harmion_settings::{ResolvedSettings, parse_day_start};
 use harmion_wiki_core::normalize_body;
 
 /// One Content attribute in the wire shape shared with the node App API.
@@ -61,6 +62,35 @@ pub(crate) fn attribute_string(
         Value::Number(number) => Some(number.to_string()),
         _ => None,
     }
+}
+
+/// Parses one `settings_get` / `settings_update` RPC result into the shared
+/// resolved settings shape.
+pub(crate) fn resolved_settings_from_wire(value: &Value) -> Result<ResolvedSettings, String> {
+    let settings = value
+        .get("settings")
+        .ok_or_else(|| "設定応答に settings がありません".to_owned())?;
+    let string = |key: &str| -> Result<Option<String>, String> {
+        match settings.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(format!("設定 {key} の形式が不正です")),
+        }
+    };
+    let day_start = match string("day_start")? {
+        Some(value) => Some(
+            parse_day_start(&value)
+                .ok_or_else(|| format!("harmion.day-start の形式が不正です: {value}"))?,
+        ),
+        None => None,
+    };
+    Ok(ResolvedSettings {
+        timezone: string("timezone")?,
+        day_start,
+        folio_daily_template: string("daily_template")?,
+        folio_new_page_template: string("new_page_template")?,
+        folio_home_sort: string("home_sort")?,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -1955,6 +1985,18 @@ pub(crate) trait WikiSource {
     ) -> Result<Content, SourceError> {
         Err(SourceError::plain("属性を更新できません"))
     }
+    /// Resolves every `harmion-settings` Content on the server.
+    fn settings(&self) -> Result<ResolvedSettings, String> {
+        Ok(ResolvedSettings::default())
+    }
+    /// Sends only the changed settings keys; the server retries a 409 by
+    /// reloading the latest candidates and reapplying those keys.
+    fn update_settings(
+        &self,
+        _changes: &[(String, Option<String>)],
+    ) -> Result<ResolvedSettings, String> {
+        Err("設定を保存できません".to_owned())
+    }
     /// Deletes the page through the `delete` RPC, checked against `rev`. A
     /// 409 carries the structured conflict so the caller can tell it apart
     /// from a transport failure.
@@ -2979,6 +3021,41 @@ impl WikiSource for LocalSource {
         })?;
         self.remember(&content);
         Ok(content)
+    }
+
+    fn settings(&self) -> Result<ResolvedSettings, String> {
+        let value = match rpc_detailed_at(&self.socket, "settings_get", json!({})) {
+            Ok(value) => value,
+            Err(failure) => return Err(self.note_rpc_failure(&failure, "設定を取得できません")),
+        };
+        self.mark_connected();
+        resolved_settings_from_wire(&value)
+    }
+
+    fn update_settings(
+        &self,
+        changes: &[(String, Option<String>)],
+    ) -> Result<ResolvedSettings, String> {
+        let mut map = serde_json::Map::with_capacity(changes.len());
+        for (key, value) in changes {
+            map.insert(
+                key.clone(),
+                value
+                    .as_ref()
+                    .map(|value| Value::String(value.clone()))
+                    .unwrap_or(Value::Null),
+            );
+        }
+        let value = match rpc_detailed_at(
+            &self.socket,
+            "settings_update",
+            json!({ "changes": Value::Object(map) }),
+        ) {
+            Ok(value) => value,
+            Err(failure) => return Err(self.note_rpc_failure(&failure, "設定を保存できません")),
+        };
+        self.mark_connected();
+        resolved_settings_from_wire(&value)
     }
 
     fn delete(&self, id: &str, rev: u64) -> Result<(), SourceError> {

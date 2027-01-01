@@ -1,10 +1,9 @@
 package org.harmion.folio
 
 import java.time.LocalDate
-import java.time.ZonedDateTime
-import org.harmion.folio.core.dailyDateForTime as coreDailyDateForTime
 import org.harmion.folio.core.dailyPriorityMatch as coreDailyPriorityMatch
-import org.harmion.folio.core.dailyStartHour as coreDailyStartHour
+import org.harmion.sdk.ResolvedSettings
+import org.harmion.sdk.logicalDate
 
 /**
  * Finds the daily page a date title stands for.
@@ -42,30 +41,11 @@ private fun wikiValue(page: Page, key: String): String? =
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
 
-/**
- * The settings Content that carries Folio's user settings. The subscribed page
- * list is newest-write first, matching the Desktop read order.
- */
-private fun dailySettingsPage(pages: List<Page>): Page? =
-    pages.firstOrNull { it.isSettings }
-        ?: pages.firstOrNull { !it.isSettings && it.title == "設定" }
-
-/** `user.daily-day-start-hour`, with the core 0..6 validation. */
-internal fun dailyStartHour(pages: List<Page>): Int {
-    val value =
-        dailySettingsPage(pages)
-            ?.attributes
-            ?.firstOrNull { it.namespace == "user" && it.key == "daily-day-start-hour" }
-            ?.value
-    return coreDailyStartHour(value)
-}
-
-/** The daily date for the current local clock, including the start-hour shift. */
+/** The logical daily date for [nowMicros] under the resolved settings. */
 internal fun dailyToday(
-    pages: List<Page>,
-    now: ZonedDateTime = ZonedDateTime.now(),
-): LocalDate {
-    val local = now.toLocalDate()
-    val shifted = coreDailyDateForTime(local.toString(), now.hour, dailyStartHour(pages))
-    return runCatching { LocalDate.parse(shifted) }.getOrDefault(local)
-}
+    settings: ResolvedSettings,
+    nowMicros: Long = nowMicros(),
+): LocalDate =
+    LocalDate.parse(
+        logicalDate(nowMicros, settings.resolveTimezone(), settings.dayStartOrMidnight())
+    )

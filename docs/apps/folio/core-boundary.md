@@ -11,7 +11,7 @@
 
 2026-12-01 にこの分離を実施した。以前は `client-ffi` が `wiki-core` に依存し、Mote を含む SDK 利用アプリに文書パーサーを配っていた。
 
-2026-12-01 にブロック解析、インライン span、リンク抽出と索引、編集操作、アウトライン、セグメント分割、補完、検索、表、デイリー/テンプレートを core へ移した。`CodeBlock.kt` のフェンス判定も、2026-12-29 時点では `wiki-core` の `isFenceLine` / `codeFenceBody` を呼ぶ。`Completion.kt` は補完の trigger / patch / ranking を FFI 経由に、`SaveRulesDaily.kt` はデイリーの開始時刻・優先順位を FFI 経由にしている。
+2026-12-01 にブロック解析、インライン span、リンク抽出と索引、編集操作、アウトライン、セグメント分割、補完、検索、表、デイリー/テンプレートを core へ移した。`CodeBlock.kt` のフェンス判定も、2026-12-29 時点では `wiki-core` の `isFenceLine` / `codeFenceBody` を呼ぶ。`Completion.kt` は補完の trigger / patch / ranking を FFI 経由に、`SaveRulesDaily.kt` はデイリーの優先順位を FFI 経由にしている。開始時刻・論理日・タイムゾーンは `android/sdk` の `HarmionSettings.kt`（`harmion-settings` の解決規則）を使う。
 
 2026-12-29 の棚卸し第 1 バッチでは D18 / D2 / D5 / D7 / D8 / D9〜D11 / D12 / D13 を解消した。続く第 2 バッチで D3 / D4 / D6 / D1 / D14 / D15 / D16 / D17 を解消し、棚卸しで見つかった未解消ドリフト 8 項目はすべて `wiki-core` 正本へ移した。リンク解決は `wiki-core::LinkGraph` / `LinkResolver` の単一実装になり、server の `LinkView` / `LinkResolver` と core の旧 `LinkIndex` は薄い委譲ラッパーである。Android は `folio-ffi` 経由で別名・bare 64hex Content ID・`content_type`・同名候補順・表の構造編集・タスク切替を使い、Desktop は `is_visible_property` を呼ぶ。詳細は [2026-12-29 の棚卸し記録](../../records/2026-12-29-folio-core-drift-audit.md) の第 2 バッチを参照。
 
@@ -48,7 +48,7 @@ Folio の FFI は [crates/folio-ffi](../../../crates/folio-ffi) の UniFFI（文
 
 | セマンティクス | 実装 | 備考 |
 |---|---|---|
-| リンク索引の保持と表示 | `Page.kt` の `LinkIndex`、`Links.kt`、`PageChrome.kt` | FFI の `LinkGraphHandle` を保持し、解決・曖昧性・同名候補順（作成が古い順、同時刻は Content ID 昇順）・backlink / 2-hop を core から取る。一覧・補完・作成行から `snippet` / `attachment` / `folio-settings` を除く page フィルタだけは UI 側で行う |
+| リンク索引の保持と表示 | `Page.kt` の `LinkIndex`、`Links.kt`、`PageChrome.kt` | FFI の `LinkGraphHandle` を保持し、解決・曖昧性・同名候補順（作成が古い順、同時刻は Content ID 昇順）・backlink / 2-hop を core から取る。一覧・補完・作成行から `snippet` / `attachment` を除く page フィルタだけは UI 側で行う。設定は `harmion-settings` 単独 kind を別経路で読み、ページ一覧に含まれない |
 | タイトル一致判定 | `Page.kt` の `titlesMatch` | exact の完全一致のみ。大文字小文字・全角半角を同一視する NFKC / lowercase は使わない（D14） |
 | 表の構造編集 | `TableEdit.kt` | core の `edit_table` / `insert_table_row` / `delete_table_row` / `insert_table_column` / `delete_table_column` を UniFFI 経由で呼ぶ（D15） |
 | タスク切替 | `Outliner.kt` | core の `task_item_at` / `toggle_task_at` / `toggle_task` の FFI ラッパー。正規表現による独自実装は削除した（D16） |
@@ -59,7 +59,7 @@ Folio の FFI は [crates/folio-ffi](../../../crates/folio-ffi) の UniFFI（文
 - **引用の結合**: core の `document.rs` は連続する `>` 行を 1 つの `Quote` に結合する（テスト `consecutive_quote_lines_merge`）。読み面は 1 本の左バーで描く。エディタは行ごとに編集するため、各行の `>` を隠し、連続する行グループに 1 本の 3dp バーを `EditorTextRun` の `drawBehind` で描く（2026-12-01）。カーソル行は `>` を出す。行グループの判定は描画用の行スキャンで、core の `Quote` は読み面の正本として残る。
 - **`![[...]]`**: core は行全体なら `Embed::Page`、インラインならリンクとして扱う。エディタは再解析まで `[[...]]` の装飾として扱い、タップはページ遷移になる。2026-12-01 に「入力停止後に再解析」で緩和したが、判定は Kotlin。
 - **リンク**: 抽出と、タイトル・id 正規形・同名曖昧性・backlink・2-hop の解決を 2026-12-01 に core へ移した（[link_graph.rs](../../../crates/wiki-core/src/link_graph.rs)）。2026-12-29 第 1 バッチで Android の埋め込み除外（D2）、2-hop の未作成ノード保持（D5）、補完の FFI 接続（D7）、リネーム時のリンク置換（D8）を解消した。第 2 バッチで別名・bare 64hex Content ID（D3）、`content_type` による page / snippet / attachment の区別（D4）、同名候補の作成順（D6）、`LinkIndex` / `LinkGraph` / `LinkView` / `LinkResolver` の正本一本化（D1）を解消した。解決は `id:` → bare 64hex → page の完全一致タイトル → page の完全一致別名の順で、曖昧な名前は解決しない。title / alias 索引は `type=page` のみを対象にし、ID 参照だけは snippet / attachment も開ける。同名候補は `created_at` 昇順、同値・欠落は Content ID 昇順で、Desktop の選択ダイアログと Android の `pagesWithTitle` / `candidates` が同じ順序を返す。
-- **デイリー**: 2026-12-01 に `wiki.period` を種類、`wiki.template` をテンプレートの Content ID とする契約に変えた。`daily.rs` が `period` を優先し、旧 `template=daily` も読む。`template_id` は廃止。2026-12-29 に Android の開始時刻・優先順位・テンプレート frontmatter / now を core / FFI に統一した（D9〜D11）。開始時刻での画面自動更新タイマーは未実装。
+- **デイリー**: 2026-12-01 に `wiki.period` を種類、`wiki.template` をテンプレートの Content ID とする契約に変えた。`daily.rs` が `period` を優先し、旧 `template=daily` も読む。`template_id` は廃止。デイリーの優先順位とテンプレート展開は core / FFI、開始時刻・タイムゾーン・論理日・`{now}` は `android/sdk` の `HarmionSettings.kt` と `crates/settings` で共有する（D9〜D11）。旧 `daily_start_hour`（0〜6 時間）と `daily_date_for_time` は削除した。
 - **タイトル一致**: 2026-12-29 第 2 バッチで Android の NFKC + lowercase 比較を廃止し、タイトルの完全一致は Desktop / `wiki-core` と同じ exact に揃えた（D14）。これは「既存ページと同名か」の判定だけの規則であり、本文・タイトル検索の正規化、部分一致、ランキングは従来どおり `wiki_core::search` が持つ。
 - **表とタスク**: 表の構造編集（D15）とタスク切替（D16）は `folio-ffi` 経由で `wiki-core` の `table_edit` / `list_controls` を使うようになり、Android の行列操作と正規表現によるタスク切替は削除した。UTF-16 オフセット変換は他の FFI と同じ契約に従う。
 - **プロパティ**: `user.*` だけを出す規則は core の `is_visible_property`。Android の `PageAttribute.editable` に加え、Desktop のインスペクタ・設定・属性編集も `is_visible_property` を呼ぶようになり、`namespace == "user"` の直書きは残っていない（D17）。テンプレートだけ frontmatter の `user.*` を新規ページへコピーする（本文の frontmatter は解析しない）。

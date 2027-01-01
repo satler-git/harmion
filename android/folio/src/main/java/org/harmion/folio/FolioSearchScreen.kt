@@ -65,10 +65,11 @@ internal fun SearchScreen(
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     val visiblePages = remember(state.pages) { state.pages.filter { it.isNormalPage } }
+    val zone = state.resolvedSettings.resolveTimezone()
     val results = state.searchResults
     val needsCreate = state.searchNeedsCreate && !state.searchLoading && !state.searchFailed
     val now = remember { System.currentTimeMillis() * 1000L }
-    val today = dailyToday(state.pages).toString()
+    val today = dailyToday(state.resolvedSettings).toString()
     val daily = remember(visiblePages, today) {
         findDailyPage(visiblePages, today)
     }
@@ -99,12 +100,12 @@ internal fun SearchScreen(
             if (query.isBlank()) {
                 item {
                     if (daily != null) {
-                        PageRow(daily, onOpen)
+                        PageRow(daily, onOpen, zone = zone)
                     } else {
                         CreateNamedRow(today) { onDaily() }
                     }
                 }
-                items(suggestions, key = { it.id }) { page -> PageRow(page, onOpen) }
+                items(suggestions, key = { it.id }) { page -> PageRow(page, onOpen, zone = zone) }
             } else {
                 if (state.searchLoading) {
                     item { StatusLine(stringResource(R.string.search_loading)) }

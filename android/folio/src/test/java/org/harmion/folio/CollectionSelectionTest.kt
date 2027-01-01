@@ -8,9 +8,12 @@ class CollectionSelectionTest {
     private fun page(id: String, vararg kinds: String) =
         Page(id, id, "", setOf("wiki") + kinds, 0)
 
+    private fun settingsPage() =
+        Page("settings", "Settings", "", setOf("harmion-settings"), 0)
+
     @Test
     fun `collection excludes settings and caps the rendered pages`() {
-        val settings = page("settings", "folio-settings")
+        val settings = settingsPage()
         val pages = (1..101).map { page(it.toString().padStart(3, '0')) }
 
         val result =
@@ -23,6 +26,29 @@ class CollectionSelectionTest {
         assertEquals(100, result.pages.size)
         assertEquals(1, result.hidden)
         assertEquals("001", result.pages.first().id)
+    }
+
+    @Test
+    fun `collection excludes harmion settings even when a term matches`() {
+        val settings =
+            Page(
+                id = "settings",
+                title = "Settings",
+                body = "",
+                kinds = setOf("harmion-settings"),
+                updatedAt = 0,
+                attributes = listOf(PageAttribute("wiki", "period", "daily")),
+            )
+
+        val result =
+            selectCollectionPages(
+                listOf(CollectionTerm.StringEquals("wiki", "period", "daily")),
+                listOf(settings, page("a")),
+                emptySet(),
+            )
+
+        assertEquals(emptyList<String>(), result.pages.map { it.id })
+        assertEquals(0, result.hidden)
     }
 
     @Test

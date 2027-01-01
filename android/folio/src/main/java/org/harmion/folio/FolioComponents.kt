@@ -61,7 +61,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.harmion.sdk.resolveTimezone
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -267,6 +269,7 @@ internal fun PageLazyList(
     sort: AllPagesSort,
     index: LinkIndex,
     onOpen: (String) -> Unit,
+    zone: ZoneId = resolveTimezone(null),
     modifier: Modifier = Modifier.fillMaxSize(),
 ) {
     val listState = rememberLazyListState()
@@ -278,12 +281,12 @@ internal fun PageLazyList(
         if (sort == AllPagesSort.Updated) {
             var month = ""
             for (page in pages) {
-                val label = monthLabel(page.updatedAt)
+                val label = monthLabel(page.updatedAt, zone)
                 if (label.isNotEmpty() && label != month) {
                     month = label
                     stickyHeader(key = "m-$label") { MonthHeader(label) }
                 }
-                item(key = page.id) { PageRow(page, onOpen) }
+                item(key = page.id) { PageRow(page, onOpen, zone = zone) }
             }
         } else {
             items(pages, key = { it.id }) { page ->
@@ -296,7 +299,7 @@ internal fun PageLazyList(
                     } else {
                         null
                     }
-                PageRow(page, onOpen, trailing = trailing)
+                PageRow(page, onOpen, trailing = trailing, zone = zone)
             }
         }
     }
@@ -350,7 +353,12 @@ internal fun MonthHeader(label: String) {
 }
 
 @Composable
-internal fun PageRow(page: Page, onOpen: (String) -> Unit, trailing: String? = null) {
+internal fun PageRow(
+    page: Page,
+    onOpen: (String) -> Unit,
+    trailing: String? = null,
+    zone: ZoneId = resolveTimezone(null),
+) {
     Column(modifier = Modifier.background(FolioColors.Surface)) {
         Row(
             modifier = Modifier
@@ -368,7 +376,7 @@ internal fun PageRow(page: Page, onOpen: (String) -> Unit, trailing: String? = n
                 modifier = Modifier.weight(1f),
             )
             if (page.isTemplate) Tag(stringResource(R.string.label_template))
-            val detail = trailing ?: shortDateLabel(page.updatedAt)
+            val detail = trailing ?: shortDateLabel(page.updatedAt, zone)
             if (detail.isNotEmpty()) {
                 Text(
                     text = detail,

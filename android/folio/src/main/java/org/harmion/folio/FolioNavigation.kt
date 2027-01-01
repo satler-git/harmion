@@ -1,7 +1,6 @@
 package org.harmion.folio
 
 import android.app.Application
-import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -39,7 +38,6 @@ import org.harmion.sdk.HarmionException
 import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
-import org.harmion.sdk.SaveResult
 import org.json.JSONObject
 import org.harmion.folio.FolioViewModel.Status
 import org.harmion.folio.FolioViewModel.Origin
@@ -353,14 +351,6 @@ internal fun FolioViewModel.scheduleSearch(query: String) {
         }
 }
 
-internal fun FolioViewModel.setDailyTemplate(id: String?) {
-    settingsStore.setDailyTemplate(id)
-    dailyTemplateDirty = true
-    pendingDailyTemplate = id
-    _state.getAndUpdate { it.copy(dailyTemplateId = id) }
-    syncDailyTemplateToCluster(id)
-}
-
 internal fun FolioViewModel.setListContinuation(enabled: Boolean) {
     settingsStore.setListContinuation(enabled)
     _state.getAndUpdate { it.copy(listContinuation = enabled) }
@@ -411,143 +401,19 @@ internal fun FolioViewModel.setAttribute(
     }
 }
 
-/** Stores the daily template on the cluster so every device sees it. */
-internal fun FolioViewModel.syncDailyTemplateToCluster(id: String?) {
-    if (!_state.value.live || session == null) return
-    if (dailyTemplateSyncJob?.isActive == true) return
-    dailyTemplateSyncJob =
-        viewModelScope.launch {
-            val live = session ?: return@launch
-            val requested = id
-            try {
-                writeMutex.withLock {
-                    var settings =
-                        _state.value.pages.firstOrNull { "folio-settings" in it.kinds }
-                    if (settings == null) {
-                        val newId = Requests.randomIdHex()
-                        val result =
-                            withContext(Dispatchers.IO) {
-                                live.createContent(
-                                    body = "",
-                                    attributes =
-                                        mapOf(
-                                            "title" to getApplication<android.app.Application>().getString(R.string.label_folio_settings),
-                                            "type" to "page",
-                                            "schema" to 1,
-                                        ),
-                                    userAttributes = mapOf("daily-template" to id.orEmpty()),
-                                    kinds = listOf(WIKI, "folio-settings"),
-                                    contentId = newId,
-                                    namespace = WIKI,
-                                )
-                            }
-                        if (result.conflicted) {
-                            Log.w("Folio", "daily template sync conflicted")
-                            return@withLock
-                        }
-                        val raw = result.view ?: withContext(Dispatchers.IO) { live.get(newId) }
-                        val page = pageFrom(raw.optJSONObject("view") ?: raw)
-                        if (page != null) {
-                            pageSetMutex.withLock {
-                                pendingCreates[page.id] = PendingCreate(page, nowMicros())
-                                publishLocked(
-                                    _state.value.pages.filterNot { it.id == page.id } + page,
-                                    live = true,
-                                    confirmCreates = false,
-                                )
-                            }
-                        }
-                    } else {
-                        var result: SaveResult? = null
-                        var fresh: Page? = null
-                        repeat(2) { attempt ->
-                            val current =
-                                withContext(Dispatchers.IO) { live.get(settings.id) }
-                                    .let(::pageFrom) ?: return@withLock
-                            fresh = current
-                            val token = current.token
-                            if (token.isEmpty()) return@withLock
-                            result =
-                                try {
-                                    withContext(Dispatchers.IO) {
-                                        if (id == null) {
-                                            live.clearAttribute(
-                                                current.id,
-                                                token,
-                                                "user",
-                                                "daily-template",
-                                            )
-                                        } else {
-                                            live.editContent(
-                                                current.id,
-                                                token,
-                                                attributes = mapOf("daily-template" to id),
-                                                namespace = "user",
-                                            )
-                                        }
-                                    }
-                                } catch (failure: HarmionException) {
-                                    if (attempt == 0 &&
-                                        (failure.code == "http_410" ||
-                                            failure.code == "token_expired")
-                                    ) {
-                                        return@repeat
-                                    }
-                                    throw failure
-                                }
-                        }
-                        if (result?.conflicted == true) {
-                            Log.w("Folio", "daily template sync conflicted")
-                            return@withLock
-                        }
-                        val saved = result?.view?.let(::pageFrom) ?: fresh
-                        if (saved != null) {
-                            val ordered =
-                                (_state.value.pages.filterNot { it.id == saved.id } + saved)
-                                    .sortedWith(
-                                        compareByDescending<Page> { it.updatedAt }
-                                            .thenBy { it.id },
-                                    )
-                            val index =
-                                withContext(Dispatchers.Default) { LinkIndex(ordered) }
-                            val current = _state.value
-                            _state.publishState(
-                                current.copy(
-                                    pages = ordered,
-                                    index = index,
-                                    editToken =
-                                        if (current.open == saved.id) {
-                                            saved.token
-                                        } else {
-                                            current.editToken
-                                        },
-                                ),
-                            )
-                        }
-                    }
-                }
-                if (pendingDailyTemplate == requested) {
-                    dailyTemplateDirty = false
-                    pendingDailyTemplate = null
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                Log.w("Folio", "daily template sync failed", failure)
-            }
-        }
-}
-
 /** Opens today's daily page, creating it from the configured template if needed. */
 internal fun FolioViewModel.openDaily() {
-    val today = dailyToday(_state.value.pages)
+    val state = _state.value
+    val settings = state.resolvedSettings
+    val now = nowMicros()
+    val today = dailyToday(settings, now)
     val title = today.toString()
-    val origin = if (_state.value.search) Origin.Search else null
-    findDailyPage(_state.value.pages, title)?.let {
+    val origin = if (state.search) Origin.Search else null
+    findDailyPage(state.pages, title)?.let {
         openSaving(it.id, origin)
         return
     }
-    val template = _state.value.dailyTemplateId?.let { _state.value.index.page(it) }
+    val template = settings.folioDailyTemplate?.let { state.index.page(it) }
     val parsed = template?.let { coreParseTemplate(it.body) }
     val body =
         parsed?.let {
@@ -555,7 +421,7 @@ internal fun FolioViewModel.openDaily() {
                 it.body,
                 title,
                 today,
-                templateNowString(today, today),
+                templateNowString(today, today, settings, now),
             )
         } ?: ""
     createSaving(
@@ -589,8 +455,9 @@ internal fun FolioViewModel.openDay(days: Long) {
         openSaving(it.id)
         return
     }
-    val template = state.dailyTemplateId?.let(state.index::page)
-    val effectiveToday = dailyToday(state.pages)
+    val settings = state.resolvedSettings
+    val template = settings.folioDailyTemplate?.let(state.index::page)
+    val effectiveToday = dailyToday(settings)
     val parsed = template?.let { coreParseTemplate(it.body) }
     val body =
         parsed?.let {
@@ -598,7 +465,7 @@ internal fun FolioViewModel.openDay(days: Long) {
                 it.body,
                 title,
                 targetDate,
-                templateNowString(targetDate, effectiveToday),
+                templateNowString(targetDate, effectiveToday, settings),
             )
         } ?: ""
     createSaving(

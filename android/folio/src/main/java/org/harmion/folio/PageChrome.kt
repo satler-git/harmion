@@ -41,6 +41,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import org.harmion.sdk.resolveTimezone
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -109,16 +110,20 @@ private fun displayTarget(target: String): String {
     return value.substringBefore('#').trim()
 }
 
-internal fun dayLabel(micros: Long): String =
-    if (micros <= 0) "" else DAY_FORMAT.format(zoned(micros))
+internal fun dayLabel(micros: Long, zone: ZoneId = resolveTimezone(null)): String =
+    if (micros <= 0) "" else DAY_FORMAT.format(zoned(micros, zone))
 
-internal fun shortDateLabel(micros: Long): String =
-    if (micros <= 0) "" else SHORT_FORMAT.format(zoned(micros))
+internal fun shortDateLabel(micros: Long, zone: ZoneId = resolveTimezone(null)): String =
+    if (micros <= 0) "" else SHORT_FORMAT.format(zoned(micros, zone))
 
-internal fun monthLabel(micros: Long): String =
-    if (micros <= 0) "" else MONTH_FORMAT.format(zoned(micros))
+internal fun monthLabel(micros: Long, zone: ZoneId = resolveTimezone(null)): String =
+    if (micros <= 0) "" else MONTH_FORMAT.format(zoned(micros, zone))
 
-private fun zoned(micros: Long) = Instant.ofEpochMilli(micros / 1000).atZone(ZoneId.systemDefault())
+private fun zoned(micros: Long, zone: ZoneId) =
+    Instant.ofEpochSecond(
+        Math.floorDiv(micros, 1_000_000L),
+        Math.floorMod(micros, 1_000_000L) * 1_000L,
+    ).atZone(zone)
 
 @Composable
 internal fun PageHeader(

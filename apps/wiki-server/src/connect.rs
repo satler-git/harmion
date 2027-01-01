@@ -16,7 +16,11 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
     };
 
     let read_kind = if options.read_kind.is_empty() {
-        vec!["wiki".to_owned(), "attachment".to_owned()]
+        vec![
+            "wiki".to_owned(),
+            "attachment".to_owned(),
+            "harmion-settings".to_owned(),
+        ]
     } else {
         options.read_kind
     };
@@ -25,6 +29,7 @@ pub(super) fn connect(options: ConnectOptions) -> Result<(), Box<dyn std::error:
             "wiki".to_owned(),
             "snippet".to_owned(),
             "attachment".to_owned(),
+            "harmion-settings".to_owned(),
         ]
     } else {
         options.write_kind

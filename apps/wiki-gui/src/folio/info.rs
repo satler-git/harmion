@@ -434,14 +434,15 @@ pub(super) fn info_view(state: &FolioState) -> View {
             return div().into_view();
         };
         let info = buffer.info.get();
-        let updated = minute_label(info.updated_at).unwrap_or_else(|| {
+        let settings = meta_state.resolved_settings.get_untracked();
+        let updated = minute_label(info.updated_at, &settings).unwrap_or_else(|| {
             if info.updated.trim().is_empty() {
                 "—".to_owned()
             } else {
                 info.updated.clone()
             }
         });
-        let created = minute_label(info.created_at).unwrap_or_else(|| {
+        let created = minute_label(info.created_at, &settings).unwrap_or_else(|| {
             if info.created.trim().is_empty() {
                 "—".to_owned()
             } else {

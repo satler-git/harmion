@@ -34,6 +34,7 @@ import org.harmion.folio.core.parseTemplate as coreParseTemplate
 import org.harmion.folio.core.CollectionTerm
 import org.harmion.folio.core.collectionMembers
 import org.harmion.sdk.Filter
+import org.harmion.sdk.HARMION_SETTINGS_KIND
 import org.harmion.sdk.Harmion
 import org.harmion.sdk.HarmionException
 import org.harmion.sdk.HarmionSession
@@ -222,7 +223,7 @@ private suspend fun FolioViewModel.authorizeSession(opened: HarmionSession) {
     // must not survive into the new authorization.
     preloadedHandoff.discard()
     _state.value = _state.value.copy(status = Status.AwaitingApproval)
-    val scope = Filter.Kinds(listOf(WIKI))
+    val scope = Filter.Kinds(listOf(WIKI, HARMION_SETTINGS_KIND))
     approvalInFlight = true
     try {
         opened.authorize(
@@ -506,22 +507,6 @@ internal suspend fun FolioViewModel.publishLocked(
     tracePendingSnapshot(_state.value, live, confirmCreates, pages, pendingCreates, retainedCreates)
     recentlyDeleted.entries.removeAll { now - it.value > PENDING_CREATE_TTL_MICROS }
     val effectivePages = retainedPages.filterNot { it.id in recentlyDeleted }
-    val settingsPage = effectivePages.firstOrNull { "folio-settings" in it.kinds }
-    val clusterTemplate =
-        settingsPage
-            ?.attributes
-            ?.firstOrNull { it.namespace == "user" && it.key == "daily-template" }
-            ?.value
-            ?.takeIf { it.isNotBlank() }
-    if (dailyTemplateDirty) {
-        if (clusterTemplate == pendingDailyTemplate) {
-            dailyTemplateDirty = false
-            pendingDailyTemplate = null
-        }
-    } else if (settingsPage != null && clusterTemplate != _state.value.dailyTemplateId) {
-        settingsStore.setDailyTemplate(clusterTemplate)
-        _state.value = _state.value.copy(dailyTemplateId = clusterTemplate)
-    }
     pendingCreates.clear()
     pendingCreates.putAll(retainedCreates)
     fun watchedRemote(st: FolioViewModel.State): Boolean {
@@ -571,8 +556,9 @@ internal suspend fun FolioViewModel.publishLocked(
     }
     val recovered = live && (start.status == Status.Failed || resyncWhenLive)
     if (live) resyncWhenLive = false
-    if (dailyTemplateDirty && _state.value.live) {
-        syncDailyTemplateToCluster(pendingDailyTemplate)
+    if (live) {
+        scheduleSettingsRefresh()
+        syncPendingSettings()
     }
     clearConfirmedUnresolved(previous.pages)
     clearAcknowledgedOpenDraft()
@@ -787,6 +773,10 @@ internal fun FolioViewModel.publishFailure(code: String?) {
 internal suspend fun FolioViewModel.closeSession() {
     searchJob?.cancel()
     searchJob = null
+    settingsRefreshJob?.cancel()
+    settingsRefreshJob = null
+    settingsSyncJob?.cancel()
+    settingsSyncJob = null
     stopCollectionReads(collections.values)
     collections.clear()
     val current = session ?: return

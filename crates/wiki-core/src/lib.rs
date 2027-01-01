@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+pub use harmion_settings;
+
 mod collection;
 mod completion;
 mod daily;

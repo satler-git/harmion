@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 type Normalizer = Box<dyn Fn(&str) -> String>;
 type EditorProbe = (Rc<RefCell<Vec<(String, String)>>>, Rc<Cell<bool>>);
+type SettingsUpdates = Vec<Vec<(String, Option<String>)>>;
 
 /// The 409 shapes the two backends send: the store's `fields[]`, the node
 /// backend's `save_body` singular `field`, and the node `update_meta`
@@ -86,6 +87,8 @@ struct FakeSource {
     /// newer title change arriving before the response is applied.
     during_title_update: RefCell<Option<Box<dyn FnOnce()>>>,
     subscription_checkpoints: RefCell<BTreeMap<String, SubscriptionCheckpoint>>,
+    settings: RefCell<ResolvedSettings>,
+    settings_updates: RefCell<SettingsUpdates>,
 }
 
 fn fake_outline(body: &str) -> Vec<OutlineItem> {
@@ -97,6 +100,25 @@ fn fake_outline(body: &str) -> Vec<OutlineItem> {
             line: item.line,
         })
         .collect()
+}
+
+fn apply_fake_setting(settings: &mut ResolvedSettings, key: &str, value: Option<&str>) {
+    let value = value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    match key {
+        HARMION_TIMEZONE => settings.timezone = value,
+        HARMION_DAY_START => {
+            settings.day_start = value
+                .as_deref()
+                .and_then(harmion_wiki_core::harmion_settings::parse_day_start);
+        }
+        FOLIO_DAILY_TEMPLATE => settings.folio_daily_template = value,
+        FOLIO_NEW_PAGE_TEMPLATE => settings.folio_new_page_template = value,
+        FOLIO_HOME_SORT => settings.folio_home_sort = value,
+        _ => {}
+    }
 }
 
 impl FakeSource {
@@ -277,7 +299,20 @@ impl FakeSource {
             during_save: RefCell::new(None),
             during_title_update: RefCell::new(None),
             subscription_checkpoints: RefCell::new(BTreeMap::new()),
+            settings: RefCell::new(ResolvedSettings::default()),
+            settings_updates: RefCell::new(Vec::new()),
         })
+    }
+
+    fn seed_settings(&self, fields: &[(&str, &str)]) {
+        let mut settings = self.settings.borrow_mut();
+        for (key, value) in fields {
+            apply_fake_setting(&mut settings, key, Some(value));
+        }
+    }
+
+    fn settings_updates(&self) -> SettingsUpdates {
+        self.settings_updates.borrow().clone()
     }
 
     /// Models another client editing a page: the workspace and the summary
@@ -1053,6 +1088,25 @@ impl WikiSource for FakeSource {
             *existing = updated;
         }
         Ok(content)
+    }
+
+    fn settings(&self) -> Result<ResolvedSettings, String> {
+        Ok(self.settings.borrow().clone())
+    }
+
+    fn update_settings(
+        &self,
+        changes: &[(String, Option<String>)],
+    ) -> Result<ResolvedSettings, String> {
+        if self.fail_save.get() {
+            return Err("保存できません".to_owned());
+        }
+        self.settings_updates.borrow_mut().push(changes.to_vec());
+        let mut settings = self.settings.borrow_mut();
+        for (key, value) in changes {
+            apply_fake_setting(&mut settings, key, value.as_deref());
+        }
+        Ok(settings.clone())
     }
 
     fn delete(&self, id: &str, rev: u64) -> Result<(), SourceError> {
@@ -10259,15 +10313,9 @@ fn calendar_keyboard_moves_the_selection_and_opens_it() {
 }
 
 #[test]
-fn daily_start_hour_five_uses_the_previous_day_before_five() {
+fn day_start_five_uses_the_previous_day_before_five() {
     let source = FakeSource::new(&[("p1", "Alpha", "a")]);
-    source.seed_page(
-        "set1",
-        "設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[("user", "daily-day-start-hour", "5")],
-    );
+    source.seed_settings(&[(HARMION_TIMEZONE, "UTC"), (HARMION_DAY_START, "05:00")]);
     let day22 = Date::from_calendar_date(2026, Month::December, 22).expect("date");
     let day21 = Date::from_calendar_date(2026, Month::December, 21).expect("date");
     let before_five = day22.midnight().assume_utc() + time::Duration::minutes(4 * 60 + 59);
@@ -10305,8 +10353,38 @@ fn daily_start_hour_five_uses_the_previous_day_before_five() {
 }
 
 #[test]
-fn settings_daily_start_hour_saves_immediately_and_updates_the_date_button() {
+fn today_uses_harmion_timezone_and_day_start_and_updates_immediately() {
     let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+    source.seed_settings(&[
+        (HARMION_TIMEZONE, "Asia/Tokyo"),
+        (HARMION_DAY_START, "04:30"),
+    ]);
+    let day22 = Date::from_calendar_date(2026, Month::December, 22).expect("date");
+    let day21 = Date::from_calendar_date(2026, Month::December, 21).expect("date");
+    // 2026-12-21 20:00 UTC is 2026-12-22 05:00 in Asia/Tokyo, after 04:30.
+    let instant = day21.midnight().assume_utc() + time::Duration::hours(20);
+    let (state, _) = state_with_local_now(source.clone(), true, instant);
+    assert_eq!(state.today.get_untracked(), day22);
+
+    state
+        .update_setting(HARMION_TIMEZONE, Some("UTC"))
+        .expect("switch to UTC");
+    assert_eq!(
+        state.today.get_untracked(),
+        day21,
+        "changing the time zone re-evaluates today immediately"
+    );
+    assert_eq!(source.settings.borrow().timezone.as_deref(), Some("UTC"));
+    assert_eq!(
+        source.settings_updates().last().cloned(),
+        Some(vec![(HARMION_TIMEZONE.to_owned(), Some("UTC".to_owned()))])
+    );
+}
+
+#[test]
+fn settings_day_start_saves_immediately_and_updates_the_date_button() {
+    let source = FakeSource::new(&[("p1", "Alpha", "a")]);
+    source.seed_settings(&[(HARMION_TIMEZONE, "UTC")]);
     let day22 = Date::from_calendar_date(2026, Month::December, 22).expect("date");
     let day21 = Date::from_calendar_date(2026, Month::December, 21).expect("date");
     let before_five = day22.midnight().assume_utc() + time::Duration::minutes(4 * 60 + 59);
@@ -10318,27 +10396,34 @@ fn settings_daily_start_hour_saves_immediately_and_updates_the_date_button() {
     ui.update();
     let text = visible_text();
     assert!(
-        text.contains("デイリーの開始時刻") && text.contains("0:00"),
-        "the settings modal shows the start hour: {text}"
+        text.contains("タイムゾーン") && text.contains("デイリーの開始時刻"),
+        "the settings modal shows the time fields: {text}"
     );
-    let select = state
+    let input = state
         .settings
-        .day_start_select
+        .day_start_input
         .get()
-        .expect("daily start select");
-    click_node(&mut ui, select);
+        .expect("day start input");
+    click_node(&mut ui, input);
+    type_text(&mut ui, "05:00");
+    press_named(&mut ui, NamedKey::Enter, Modifiers::default());
     ui.update();
-    let overlay = state.settings.overlay.get().expect("settings overlay");
-    click_text_inside(&mut ui, overlay, "5:00");
-    let (_, attrs) = settings_workspace_attributes(&source).expect("settings content");
     assert_eq!(
-        attribute_string(&attrs, "user", "daily-day-start-hour").as_deref(),
-        Some("5")
+        source.settings.borrow().day_start,
+        Some(harmion_wiki_core::harmion_settings::DayStart { hour: 5, minute: 0 })
+    );
+    assert_eq!(
+        source.settings_updates(),
+        vec![vec![(
+            HARMION_DAY_START.to_owned(),
+            Some("05:00".to_owned())
+        )]],
+        "only the changed key is sent"
     );
     assert_eq!(
         state.today.get_untracked(),
         day21,
-        "saving 5:00 immediately re-evaluates the daily date"
+        "saving 05:00 immediately re-evaluates the daily date"
     );
     assert!(state.settings.open.get_untracked(), "the modal stays open");
     press_named(&mut ui, NamedKey::Escape, Modifiers::default());
@@ -10392,13 +10477,7 @@ fn ctrl_d_expands_the_configured_daily_template_and_writes_attributes() {
         &["wiki", "template"],
         &[],
     );
-    source.seed_page(
-        "set1",
-        "設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[("user", "daily-template", "tpl1")],
-    );
+    source.seed_settings(&[(FOLIO_DAILY_TEMPLATE, "tpl1")]);
     let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
     let (state, _) = state_with_today(source.clone(), true, today);
     let mut ui = mount(state.clone());
@@ -10460,13 +10539,7 @@ fn ctrl_d_expands_the_configured_daily_template_and_writes_attributes() {
 #[test]
 fn daily_template_missing_or_invalid_falls_back_to_the_default_body() {
     let source = FakeSource::new(&[("p1", "Alpha", "a")]);
-    source.seed_page(
-        "set1",
-        "設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[("user", "daily-template", "missing")],
-    );
+    source.seed_settings(&[(FOLIO_DAILY_TEMPLATE, "missing")]);
     let today = Date::from_calendar_date(2026, Month::December, 21).expect("date");
     let (state, _) = state_with_today(source.clone(), true, today);
     let mut ui = mount(state.clone());
@@ -10501,13 +10574,7 @@ fn daily_template_missing_or_invalid_falls_back_to_the_default_body() {
         &["wiki", "template"],
         &[],
     );
-    invalid_source.seed_page(
-        "set2",
-        "設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[("user", "daily-template", "tpl-bad")],
-    );
+    invalid_source.seed_settings(&[(FOLIO_DAILY_TEMPLATE, "tpl-bad")]);
     let (state, _) = state_with_today(invalid_source.clone(), true, today);
     let mut ui = mount(state.clone());
     shortcut(&mut ui, "d");
@@ -10703,13 +10770,7 @@ fn daily_template_query_expands_after_generation() {
         &["wiki", "template"],
         &[],
     );
-    source.seed_page(
-        "set1",
-        "設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[("user", "daily-template", "tpl1")],
-    );
+    source.seed_settings(&[(FOLIO_DAILY_TEMPLATE, "tpl1")]);
     source.seed_page(
         "n1",
         "Note A",
@@ -15024,13 +15085,26 @@ fn ctrl_shift_t_creates_a_window_when_the_origin_window_is_gone() {
 
 #[test]
 fn minute_label_formats_microseconds_and_ignores_legacy_zero() {
-    assert_eq!(minute_label(0), None);
-    assert_eq!(minute_label(202611221431), None);
-    let formatted = minute_label(1_766_000_000_000_000).expect("formatted");
+    let utc = ResolvedSettings {
+        timezone: Some("UTC".to_owned()),
+        ..ResolvedSettings::default()
+    };
+    let tokyo = ResolvedSettings {
+        timezone: Some("Asia/Tokyo".to_owned()),
+        ..ResolvedSettings::default()
+    };
+    assert_eq!(minute_label(0, &utc), None);
+    assert_eq!(minute_label(202611221431, &utc), None);
+    let formatted = minute_label(1_766_000_000_000_000, &utc).expect("formatted");
     assert_eq!(formatted.len(), 16, "{formatted}");
     assert_eq!(&formatted[4..5], "-");
     assert_eq!(&formatted[10..11], " ");
     assert_eq!(&formatted[13..14], ":");
+    assert_eq!(
+        minute_label(1_766_000_000_000_000, &tokyo).as_deref(),
+        Some("2025-12-18 04:33"),
+        "the resolved time zone selects the displayed wall clock"
+    );
 }
 
 #[test]
@@ -18949,13 +19023,7 @@ fn link_completion_create_row_uses_new_page_template_and_opens_new_tab() {
         &["wiki", "template"],
         &[],
     );
-    source.seed_page(
-        "cfg",
-        "設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[("user", "new-page-template", "tpl")],
-    );
+    source.seed_settings(&[(FOLIO_NEW_PAGE_TEMPLATE, "tpl")]);
     source.seed_page("p1", "One", "start", &["wiki"], &[]);
     let state = FolioState::new(source.clone(), true);
     let mut ui = mount(state.clone());
@@ -21478,21 +21546,6 @@ fn table_toolbar_button_after_typing_keeps_the_draft_and_undoes_together() {
     assert_eq!(buffer.text.get_untracked(), body);
 }
 
-fn settings_workspace_attributes(source: &FakeSource) -> Option<(String, Vec<Attribute>)> {
-    let workspaces = source.workspaces.borrow();
-    workspaces
-        .values()
-        .find(|workspace| {
-            workspace
-                .page
-                .kinds
-                .iter()
-                .any(|kind| kind == "folio-settings")
-                || workspace.page.title == "設定"
-        })
-        .map(|workspace| (workspace.page.id.clone(), workspace.page.attributes.clone()))
-}
-
 fn click_text_inside(ui: &mut Ui, root: NodeId, label: &str) {
     let candidates = with_doc(|document| {
         let mut out = Vec::new();
@@ -21575,6 +21628,9 @@ fn settings_modal_edits_templates_saves_immediately_and_applies_to_creation() {
         "テンプレート",
         "デイリー",
         "新規ページ",
+        "日時",
+        "タイムゾーン",
+        "デイリーの開始時刻",
         "ホーム",
         "既定の並び順",
         "更新の新しい順",
@@ -21610,9 +21666,8 @@ fn settings_modal_edits_templates_saves_immediately_and_applies_to_creation() {
     let overlay = state.settings.overlay.get().expect("settings overlay");
     click_text_inside(&mut ui, overlay, "Daily Tpl");
     assert!(state.settings.picker.get_untracked().is_none());
-    let (_, attrs) = settings_workspace_attributes(&source).expect("settings content");
     assert_eq!(
-        attribute_string(&attrs, "user", "daily-template").as_deref(),
+        source.settings.borrow().folio_daily_template.as_deref(),
         Some("tpl-daily")
     );
     assert!(state.settings.open.get_untracked());
@@ -21628,20 +21683,15 @@ fn settings_modal_edits_templates_saves_immediately_and_applies_to_creation() {
     ui.update();
     let overlay = state.settings.overlay.get().expect("settings overlay");
     click_text_inside(&mut ui, overlay, "New Tpl");
-    let (settings_id, attrs) = settings_workspace_attributes(&source).expect("settings content");
     assert_eq!(
-        attribute_string(&attrs, "user", "new-page-template").as_deref(),
+        source.settings.borrow().folio_new_page_template.as_deref(),
         Some("tpl-page")
     );
-    assert!(source.summaries.borrow().iter().any(|summary| {
-        summary.id == settings_id && summary.kinds.iter().any(|kind| kind == "folio-settings")
-    }));
 
-    // Choosing a home sort saves user.home-sort and takes effect at once.
+    // Choosing a home sort saves folio.home-sort and takes effect at once.
     click_text_inside(&mut ui, overlay, "孤立ページ");
-    let (_, attrs) = settings_workspace_attributes(&source).expect("settings content");
     assert_eq!(
-        attribute_string(&attrs, "user", "home-sort").as_deref(),
+        source.settings.borrow().folio_home_sort.as_deref(),
         Some("orphan")
     );
     assert_eq!(state.settings.error.get_untracked(), None);
@@ -21693,20 +21743,14 @@ fn settings_modal_edits_templates_saves_immediately_and_applies_to_creation() {
 }
 
 #[test]
-fn settings_none_removes_attributes_preserves_other_namespaces_and_reports_failure() {
+fn settings_none_removes_a_key_preserves_others_and_reports_failure() {
     let source = FakeSource::new(&[]);
     seed_template(&source, "tpl-daily", "Daily Tpl", "{title}", &[]);
-    source.seed_page(
-        "set1",
-        "設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[
-            ("wiki", "keep", "yes"),
-            ("user", "daily-template", "tpl-daily"),
-            ("user", "home-sort", "updated"),
-        ],
-    );
+    source.seed_settings(&[
+        (FOLIO_DAILY_TEMPLATE, "tpl-daily"),
+        (FOLIO_HOME_SORT, "updated"),
+        (FOLIO_NEW_PAGE_TEMPLATE, "keep"),
+    ]);
     source.seed_page("p1", "One", "body", &["wiki"], &[]);
     let state = FolioState::new(source.clone(), true);
     let mut ui = mount(state.clone());
@@ -21714,11 +21758,11 @@ fn settings_none_removes_attributes_preserves_other_namespaces_and_reports_failu
     ui.update();
     assert!(state.settings.open.get_untracked());
     assert_eq!(
-        state.settings_value("daily-template").as_deref(),
+        state.settings_value(FOLIO_DAILY_TEMPLATE).as_deref(),
         Some("tpl-daily")
     );
     assert_eq!(
-        state.settings_value("home-sort").as_deref(),
+        state.settings_value(FOLIO_HOME_SORT).as_deref(),
         Some("updated")
     );
 
@@ -21727,19 +21771,17 @@ fn settings_none_removes_attributes_preserves_other_namespaces_and_reports_failu
     ui.update();
     let overlay = state.settings.overlay.get().expect("overlay");
     click_text_inside(&mut ui, overlay, "なし");
-    let (_, attrs) = settings_workspace_attributes(&source).expect("settings");
-    assert_eq!(attribute_string(&attrs, "user", "daily-template"), None);
+    let settings = source.settings.borrow().clone();
+    assert_eq!(settings.folio_daily_template, None);
+    assert_eq!(settings.folio_home_sort.as_deref(), Some("updated"));
+    assert_eq!(settings.folio_new_page_template.as_deref(), Some("keep"));
     assert_eq!(
-        attribute_string(&attrs, "user", "home-sort").as_deref(),
-        Some("updated")
-    );
-    assert_eq!(
-        attribute_string(&attrs, "wiki", "keep").as_deref(),
-        Some("yes")
+        source.settings_updates().last().cloned(),
+        Some(vec![(FOLIO_DAILY_TEMPLATE.to_owned(), None)])
     );
 
-    // Failure keeps the modal open, leaves the stored attributes untouched,
-    // and shows the error inside the modal.
+    // Failure keeps the modal open, leaves the stored values untouched, and
+    // shows the error inside the modal.
     source.fail_save.set(true);
     click_text_inside(&mut ui, overlay, "リンクが多い順");
     assert_eq!(
@@ -21747,9 +21789,8 @@ fn settings_none_removes_attributes_preserves_other_namespaces_and_reports_failu
         Some("保存できません")
     );
     assert!(visible_text().contains("保存できません"));
-    let (_, attrs) = settings_workspace_attributes(&source).expect("settings");
     assert_eq!(
-        attribute_string(&attrs, "user", "home-sort").as_deref(),
+        source.settings.borrow().folio_home_sort.as_deref(),
         Some("updated")
     );
     assert!(state.settings.open.get_untracked());
@@ -21759,192 +21800,173 @@ fn settings_none_removes_attributes_preserves_other_namespaces_and_reports_failu
 }
 
 #[test]
-fn desktop_created_settings_use_the_android_format_and_updates_keep_it() {
+fn desktop_settings_read_resolved_values_and_send_only_changed_keys() {
     let source = FakeSource::new(&[("p1", "One", "body")]);
     seed_template(&source, "tpl1", "Daily Tpl", "# {today}", &[]);
+    source.seed_settings(&[
+        (HARMION_TIMEZONE, "Asia/Tokyo"),
+        (HARMION_DAY_START, "04:30"),
+        (FOLIO_DAILY_TEMPLATE, "tpl1"),
+        (FOLIO_NEW_PAGE_TEMPLATE, "tpl1"),
+        (FOLIO_HOME_SORT, "linked"),
+    ]);
     let state = FolioState::new(source.clone(), true);
-    state
-        .set_user_setting("daily-template", Some("tpl1"))
-        .expect("create settings");
-
-    let (id, attrs) = settings_workspace_attributes(&source).expect("settings content");
-    let summary = source.summary(&id);
-    assert!(
-        summary.kinds.iter().any(|kind| kind == "wiki")
-            && summary.kinds.iter().any(|kind| kind == "folio-settings")
-    );
-    assert_eq!(summary.title, "Folio 設定");
     assert_eq!(
-        attribute_string(&attrs, "user", "daily-template").as_deref(),
+        state.settings_value(HARMION_TIMEZONE).as_deref(),
+        Some("Asia/Tokyo")
+    );
+    assert_eq!(
+        state.settings_value(HARMION_DAY_START).as_deref(),
+        Some("04:30")
+    );
+    assert_eq!(
+        state.settings_value(FOLIO_DAILY_TEMPLATE).as_deref(),
         Some("tpl1")
     );
     assert_eq!(
-        attribute(&attrs, "wiki", "schema"),
-        Some(&json!(1)),
-        "new settings carry the same wiki.schema marker as Android"
-    );
-
-    state
-        .set_user_setting("home-sort", Some("linked"))
-        .expect("update settings");
-    let (same_id, attrs) = settings_workspace_attributes(&source).expect("settings content");
-    assert_eq!(same_id, id, "the existing settings Content is updated");
-    assert_eq!(attribute(&attrs, "wiki", "schema"), Some(&json!(1)));
-    assert_eq!(
-        attribute_string(&attrs, "user", "daily-template").as_deref(),
+        state.settings_value(FOLIO_NEW_PAGE_TEMPLATE).as_deref(),
         Some("tpl1")
     );
     assert_eq!(
-        attribute_string(&attrs, "user", "home-sort").as_deref(),
+        state.settings_value(FOLIO_HOME_SORT).as_deref(),
         Some("linked")
     );
-}
 
-#[test]
-fn an_android_created_settings_page_is_read_and_updated_in_place() {
-    let source = FakeSource::new(&[("p1", "One", "body")]);
-    seed_template(&source, "tpl1", "Daily Tpl", "", &[]);
-    source.seed_page(
-        "set-android",
-        "Folio 設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[
-            ("wiki", "schema", "1"),
-            ("wiki", "type", "page"),
-            ("user", "daily-template", "tpl1"),
-        ],
-    );
-    let state = FolioState::new(source.clone(), true);
+    state
+        .update_setting(FOLIO_HOME_SORT, Some("orphan"))
+        .expect("update only the home sort");
     assert_eq!(
-        state.settings_value("daily-template").as_deref(),
-        Some("tpl1"),
-        "Android's user.daily-template is read as the daily template"
+        source.settings_updates(),
+        vec![vec![(
+            FOLIO_HOME_SORT.to_owned(),
+            Some("orphan".to_owned())
+        )]]
+    );
+    assert_eq!(
+        source.settings.borrow().timezone.as_deref(),
+        Some("Asia/Tokyo")
+    );
+    assert_eq!(
+        source.settings.borrow().folio_daily_template.as_deref(),
+        Some("tpl1")
+    );
+    assert_eq!(state.home_sort.get_untracked(), HomeSort::Orphan);
+
+    state
+        .update_setting(FOLIO_NEW_PAGE_TEMPLATE, None)
+        .expect("clear one key");
+    assert_eq!(source.settings.borrow().folio_new_page_template, None);
+    assert_eq!(
+        source.settings.borrow().folio_daily_template.as_deref(),
+        Some("tpl1")
+    );
+    assert_eq!(
+        source.settings.borrow().folio_home_sort.as_deref(),
+        Some("orphan")
+    );
+    assert_eq!(
+        source.settings_updates().last().cloned(),
+        Some(vec![(FOLIO_NEW_PAGE_TEMPLATE.to_owned(), None)])
+    );
+
+    // The server schema is validated locally before an RPC is sent.
+    let before = source.settings_updates().len();
+    let error = state
+        .update_setting(HARMION_TIMEZONE, Some("Not/AZone"))
+        .unwrap_err();
+    assert!(error.contains("タイムゾーン"), "{error}");
+    let error = state
+        .update_setting(HARMION_DAY_START, Some("12:00"))
+        .unwrap_err();
+    assert!(error.contains("HH:MM"), "{error}");
+    assert_eq!(source.settings_updates().len(), before);
+
+    state
+        .update_setting(HARMION_DAY_START, Some("11:59"))
+        .expect("valid upper bound");
+    assert_eq!(
+        source.settings.borrow().day_start,
+        Some(harmion_wiki_core::harmion_settings::DayStart {
+            hour: 11,
+            minute: 59
+        })
     );
     state
-        .set_user_setting("new-page-template", Some("tpl1"))
-        .expect("update Android settings");
-
-    let (id, attrs) = settings_workspace_attributes(&source).expect("settings content");
-    assert_eq!(id, "set-android", "the Android settings Content is updated");
-    assert_eq!(
-        attribute_string(&attrs, "user", "daily-template").as_deref(),
-        Some("tpl1")
-    );
-    assert_eq!(
-        attribute_string(&attrs, "user", "new-page-template").as_deref(),
-        Some("tpl1")
-    );
-    assert_eq!(
-        attribute_string(&attrs, "wiki", "type").as_deref(),
-        Some("page")
-    );
-    assert_eq!(
-        attribute(&attrs, "wiki", "schema"),
-        Some(&json!("1")),
-        "Android's existing attributes are preserved"
-    );
+        .update_setting(HARMION_TIMEZONE, None)
+        .expect("empty timezone falls back to the device zone");
+    assert_eq!(source.settings.borrow().timezone, None);
 }
 
 #[test]
-fn duplicate_settings_contents_merge_on_read_and_remove_from_all() {
+fn settings_timezone_and_day_start_inputs_validate_and_save() {
     let source = FakeSource::new(&[("p1", "One", "body")]);
-    seed_template(&source, "tpl1", "Daily Tpl", "{title}", &[]);
-    source.seed_page(
-        "set-old",
-        "設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[("wiki", "schema", "1"), ("user", "daily-template", "tpl1")],
-    );
-    source.seed_page(
-        "set-new",
-        "Folio 設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[("user", "home-sort", "linked")],
-    );
-    for summary in source.summaries.borrow_mut().iter_mut() {
-        summary.updated_at = match summary.id.as_str() {
-            "set-old" => 100,
-            "set-new" => 300,
-            _ => summary.updated_at,
-        };
-    }
-    for (id, updated_at) in [("set-old", 100), ("set-new", 300)] {
-        if let Some(workspace) = source.workspaces.borrow_mut().get_mut(id) {
-            workspace.page.updated_at = updated_at;
-        }
-    }
-    // Put the older duplicate first in the list so the sort, not the
-    // input order, has to pick the primary settings Content.
-    source
-        .summaries
-        .borrow_mut()
-        .sort_by(|a, b| b.id.cmp(&a.id));
+    source.seed_settings(&[(HARMION_TIMEZONE, "UTC"), (HARMION_DAY_START, "04:30")]);
     let state = FolioState::new(source.clone(), true);
     let mut ui = mount(state.clone());
-
     shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
     ui.update();
-    assert_eq!(
-        state.settings_value("daily-template").as_deref(),
-        Some("tpl1"),
-        "a value stored in an older duplicate is still read"
-    );
-    assert_eq!(
-        state.settings_value("home-sort").as_deref(),
-        Some("linked"),
-        "a value stored in the newer duplicate is read"
-    );
-    assert!(
-        visible_text().contains("Daily Tpl"),
-        "the saved template resolves to its title: {}",
-        visible_text()
-    );
+    let text = visible_text();
+    assert!(text.contains("UTC") && text.contains("04:30"), "{text}");
 
-    state
-        .set_user_setting("new-page-template", Some("tpl1"))
-        .expect("write the newer settings Content");
-    {
-        let workspaces = source.workspaces.borrow();
-        let newer = &workspaces.get("set-new").expect("new").page.attributes;
-        let older = &workspaces.get("set-old").expect("old").page.attributes;
-        assert_eq!(
-            attribute_string(newer, "user", "new-page-template").as_deref(),
-            Some("tpl1")
-        );
-        assert_eq!(
-            attribute_string(newer, "user", "home-sort").as_deref(),
-            Some("linked")
-        );
-        assert_eq!(attribute_string(older, "user", "new-page-template"), None);
-        assert_eq!(
-            attribute_string(older, "user", "daily-template").as_deref(),
-            Some("tpl1"),
-            "writing the primary keeps the older duplicate intact"
-        );
-    }
+    // An invalid IANA name is rejected inside the modal and never sent.
+    let timezone_input = state.settings.timezone_input.get().expect("timezone input");
+    click_node(&mut ui, timezone_input);
+    ui.update();
+    shortcut(&mut ui, "a");
+    type_text(&mut ui, "Not/AZone");
+    press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+    ui.update();
+    let error = state.settings.error.get_untracked().unwrap_or_default();
+    assert!(error.contains("タイムゾーン"), "{error}");
+    assert!(visible_text().contains(&error));
+    assert!(source.settings_updates().is_empty());
+    assert_eq!(source.settings.borrow().timezone.as_deref(), Some("UTC"));
 
-    state
-        .set_user_setting("daily-template", None)
-        .expect("remove from every duplicate");
-    {
-        let workspaces = source.workspaces.borrow();
-        for id in ["set-new", "set-old"] {
-            let attributes = &workspaces.get(id).expect(id).page.attributes;
-            assert_eq!(
-                attribute_string(attributes, "user", "daily-template"),
-                None,
-                "{id} must not resurrect the removed setting"
-            );
-        }
-    }
-    assert_eq!(state.settings_value("daily-template"), None);
+    // A valid IANA name saves immediately and only sends that key.
+    click_node(&mut ui, timezone_input);
+    ui.update();
+    shortcut(&mut ui, "a");
+    type_text(&mut ui, "Europe/Paris");
+    press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+    ui.update();
+    assert_eq!(
+        source.settings.borrow().timezone.as_deref(),
+        Some("Europe/Paris")
+    );
+    assert_eq!(
+        source.settings_updates().last().cloned(),
+        Some(vec![(
+            HARMION_TIMEZONE.to_owned(),
+            Some("Europe/Paris".to_owned())
+        )])
+    );
+    assert_eq!(state.settings.error.get_untracked(), None);
+
+    // The day-start field rejects out-of-range or unpadded values.
+    let day_start_input = state
+        .settings
+        .day_start_input
+        .get()
+        .expect("day-start input");
+    click_node(&mut ui, day_start_input);
+    ui.update();
+    shortcut(&mut ui, "a");
+    type_text(&mut ui, "12:00");
+    press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+    ui.update();
+    let error = state.settings.error.get_untracked().unwrap_or_default();
+    assert!(error.contains("HH:MM"), "{error}");
+    assert_eq!(
+        source.settings.borrow().day_start,
+        Some(harmion_wiki_core::harmion_settings::DayStart {
+            hour: 4,
+            minute: 30
+        })
+    );
 }
 
 #[test]
-fn opening_settings_loads_stale_attributes_and_referenced_templates_first() {
+fn opening_settings_loads_referenced_templates_first() {
     let source = FakeSource::new(&[("p1", "One", "body")]);
     source.seed_page(
         "tpl-late",
@@ -21953,44 +21975,30 @@ fn opening_settings_loads_stale_attributes_and_referenced_templates_first() {
         &["wiki", "template"],
         &[],
     );
-    source.seed_page(
-        "set1",
-        "Folio 設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[
-            ("user", "daily-template", "tpl-late"),
-            ("user", "home-sort", "orphan"),
-        ],
-    );
-    // Model a stale startup list: the settings summary has lost its
-    // attributes and the referenced template is not in the list yet.
+    source.seed_settings(&[
+        (FOLIO_DAILY_TEMPLATE, "tpl-late"),
+        (FOLIO_HOME_SORT, "orphan"),
+    ]);
+    // Model a stale startup list: the referenced template is not in the list.
     source
         .summaries
         .borrow_mut()
         .retain(|summary| summary.id != "tpl-late");
-    for summary in source.summaries.borrow_mut().iter_mut() {
-        if summary.id == "set1" {
-            summary.attributes.clear();
-        }
-    }
     let state = FolioState::new(source.clone(), true);
     let mut ui = mount(state.clone());
     assert_eq!(
-        state.settings_value("daily-template"),
-        None,
-        "the stale list has no saved attribute yet"
+        state.settings_value(FOLIO_DAILY_TEMPLATE).as_deref(),
+        Some("tpl-late"),
+        "settings come from the resolved server response"
     );
 
     shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
     ui.update();
 
     assert_eq!(
-        state.settings_value("daily-template").as_deref(),
-        Some("tpl-late"),
-        "opening the modal reloads the latest attributes"
+        state.settings_value(FOLIO_HOME_SORT).as_deref(),
+        Some("orphan")
     );
-    assert_eq!(state.settings_value("home-sort").as_deref(), Some("orphan"));
     assert!(
         state
             .settings_template_options()
@@ -22281,13 +22289,7 @@ fn home_cards_render_scrapbox_bullets_and_resolved_links_from_server_excerpt() {
 #[test]
 fn settings_home_sort_default_is_read_when_home_opens() {
     let source = FakeSource::new(&[("p1", "Alpha", "body"), ("p2", "Beta", "body")]);
-    source.seed_page(
-        "set1",
-        "設定",
-        "",
-        &["wiki", "folio-settings"],
-        &[("user", "home-sort", "linked")],
-    );
+    source.seed_settings(&[(FOLIO_HOME_SORT, "linked")]);
     let state = FolioState::new(source.clone(), true);
     let mut ui = mount(state.clone());
     // Make p1 linked and p2 otherwise, with the default updated order
@@ -22334,9 +22336,8 @@ fn settings_home_sort_default_is_read_when_home_opens() {
     let overlay = state.settings.overlay.get().expect("settings overlay");
     click_text_inside(&mut ui, overlay, "孤立ページ");
     assert_eq!(state.home_sort.get_untracked(), HomeSort::Orphan);
-    let (_, attrs) = settings_workspace_attributes(&source).expect("settings");
     assert_eq!(
-        attribute_string(&attrs, "user", "home-sort").as_deref(),
+        source.settings.borrow().folio_home_sort.as_deref(),
         Some("orphan")
     );
     press_named(&mut ui, NamedKey::Escape, Modifiers::default());

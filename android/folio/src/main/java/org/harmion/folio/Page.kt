@@ -35,14 +35,11 @@ data class Page(
 ) {
     val isTemplate: Boolean get() = "template" in kinds
 
-    /** App-internal content (cluster settings) is not a user page. */
-    val isSettings: Boolean get() = "folio-settings" in kinds
-
     /** An ordinary page, excluding snippets, attachments and other Content types. */
     val isPage: Boolean get() = contentType == "page"
 
     /** Whether this row belongs in normal page lists and title/link candidates. */
-    val isNormalPage: Boolean get() = isPage && !isSettings
+    val isNormalPage: Boolean get() = isPage && WIKI in kinds
 }
 
 /** One content attribute. Only user.* is writable from the app (android-design §16). */
@@ -233,7 +230,7 @@ class LinkIndex private constructor(
     fun resolve(target: String): String? {
         val id = graph.use<String?>({ null }) { it.resolve(target) } ?: return null
         val page = byId[id]
-        if (page?.isSettings == true && explicitContentId(target) == null) return null
+        if (page != null && WIKI !in page.kinds && explicitContentId(target) == null) return null
         return id
     }
 
@@ -290,7 +287,7 @@ class LinkIndex private constructor(
                     old.body != page.body ||
                     old.aliases != page.aliases ||
                     old.contentType != page.contentType ||
-                    old.isSettings != page.isSettings ||
+                    old.isNormalPage != page.isNormalPage ||
                     old.createdAt != page.createdAt
             val updatedAtChanged = old.updatedAt != page.updatedAt
             val linked =
@@ -388,7 +385,7 @@ private fun coreRef(page: Page): CorePageRef =
         title = page.title,
         updatedAt = page.updatedAt,
         aliases = page.aliases,
-        contentType = if (page.isSettings) "folio-settings" else page.contentType,
+        contentType = page.contentType,
         createdAt = page.createdAt,
     )
 
@@ -398,7 +395,7 @@ private fun coreUpdate(page: Page): CorePageUpdate =
         title = page.title,
         updatedAt = page.updatedAt,
         aliases = page.aliases,
-        contentType = if (page.isSettings) "folio-settings" else page.contentType,
+        contentType = page.contentType,
         createdAt = page.createdAt,
         body = page.body,
     )

@@ -1,9 +1,9 @@
 package org.harmion.folio
 
 import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
 import org.harmion.folio.core.renderTemplate as coreRenderTemplate
+import org.harmion.sdk.ResolvedSettings
+import org.harmion.sdk.formatLocalNow
 
 /**
  * Fills a template's variables for a new page (D-37): `{title}` takes the new
@@ -25,10 +25,11 @@ fun renderTemplate(
 internal fun templateNowString(
     date: LocalDate,
     today: LocalDate,
-    now: LocalDateTime = LocalDateTime.now(),
+    settings: ResolvedSettings = ResolvedSettings(),
+    now: Long = nowMicros(),
 ): String =
     if (date == today) {
-        "$date ${now.format(DateTimeFormatter.ofPattern("HH:mm:ss"))}"
+        formatLocalNow(now, settings.resolveTimezone())
     } else {
         "$date 00:00:00"
     }

@@ -12,6 +12,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use harmion_wiki_core::harmion_settings::{
+    FOLIO_DAILY_TEMPLATE, FOLIO_HOME_SORT, FOLIO_NEW_PAGE_TEMPLATE, HARMION_DAY_START,
+    HARMION_SETTINGS_KIND, HARMION_TIMEZONE, ResolvedSettings, SettingsAttribute, SettingsContent,
+    parse_day_start, resolve_settings, validate_timezone,
+};
 use harmion_wiki_core::{EmbeddedBlock, canonical_block, outline, scan_embedded_blocks};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -123,6 +128,9 @@ pub(crate) enum BatchSaveStart {
 
 pub struct State {
     contents: BTreeMap<String, Content>,
+    /// `harmion-settings` Contents are kept out of the wiki snapshot so they
+    /// never appear in `list`, subscriptions, links or transclusion.
+    settings: BTreeMap<String, Content>,
     backend: Backend,
     /// Original bytes keyed by SHA-256 (attachments.md §3).
     cas: Cas,
@@ -144,9 +152,17 @@ impl State {
     pub fn open_node(dir: PathBuf) -> Result<Self, String> {
         let mut adapter = NodeAdapter::connect(&dir)?;
         let contents = adapter.load_contents()?;
+        let settings = adapter.load_settings().unwrap_or_default();
         let node = Arc::new(Mutex::new(Box::new(adapter) as Box<dyn NodeBackend>));
         Ok(Self {
             contents,
+            settings: settings
+                .into_iter()
+                .filter(|content| {
+                    content.kinds.len() == 1 && content.kinds[0] == HARMION_SETTINGS_KIND
+                })
+                .map(|content| (content.id.clone(), content))
+                .collect(),
             backend: Backend::Node(node),
             cas: Cas::memory(),
             watch: Arc::new((Mutex::new(0), Condvar::new())),
@@ -159,11 +175,26 @@ impl State {
 
     #[cfg(test)]
     fn from_contents(mut contents: BTreeMap<String, Content>) -> Self {
+        let setting_ids: Vec<String> = contents
+            .iter()
+            .filter(|(_, content)| {
+                content.kinds.len() == 1 && content.kinds[0] == HARMION_SETTINGS_KIND
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut settings = BTreeMap::new();
+        for id in setting_ids {
+            if let Some(mut content) = contents.remove(&id) {
+                init_local_identity(&mut content, false);
+                settings.insert(id, content);
+            }
+        }
         for content in contents.values_mut() {
             init_local_identity(content, false);
         }
         Self {
             contents,
+            settings,
             backend: Backend::Memory,
             cas: Cas::memory(),
             watch: Arc::new((Mutex::new(0), Condvar::new())),
@@ -262,6 +293,174 @@ impl State {
 
     pub(crate) fn content(&self, id: &str) -> Option<&Content> {
         self.contents.get(id)
+    }
+
+    /// Resolves every visible `harmion-settings` Content with the shared
+    /// deterministic key-wise merge rule.
+    pub fn resolved_settings(&mut self) -> RpcResult<ResolvedSettings> {
+        let contents = self.load_settings_contents()?;
+        Ok(resolved_settings_from_contents(&contents))
+    }
+
+    /// Reads all settings Contents from the active backend. Node reads are a
+    /// fresh query so another device's settings and the latest revisions are
+    /// visible; memory stores answer from their isolated settings map.
+    fn load_settings_contents(&mut self) -> RpcResult<Vec<Content>> {
+        if let Some(node) = self.node_handle() {
+            let loaded = node.lock().expect("node lock").load_settings()?;
+            self.settings = loaded
+                .into_iter()
+                .filter(|content| {
+                    content.kinds.len() == 1 && content.kinds[0] == HARMION_SETTINGS_KIND
+                })
+                .map(|content| (content.id.clone(), content))
+                .collect();
+        }
+        Ok(self.settings.values().cloned().collect())
+    }
+
+    /// Applies only the requested keys to the first settings candidate, creating
+    /// a `harmion-settings` Content when none exists. A 409 reloads the latest
+    /// candidates and reapplies the same keys; the structured conflict is kept
+    /// if every retry loses.
+    pub fn update_settings(
+        &mut self,
+        changes: &[(String, Option<String>)],
+    ) -> RpcResult<(Content, ResolvedSettings)> {
+        self.ensure_writable("settings_update")?;
+        let changes = normalize_settings_changes(changes)?;
+        let mut attempt = 0;
+        loop {
+            let mut candidates = self.load_settings_contents()?;
+            candidates.sort_by(|left, right| {
+                right
+                    .updated_at
+                    .cmp(&left.updated_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            let result = match candidates.first() {
+                Some(head) => self.save_settings_candidate(head, &changes),
+                None => self.create_settings_candidate(&changes),
+            };
+            match result {
+                Ok(content) => {
+                    self.settings.insert(content.id.clone(), content.clone());
+                    let current: Vec<Content> = self.settings.values().cloned().collect();
+                    let resolved = resolved_settings_from_contents(&current);
+                    return Ok((content, resolved));
+                }
+                Err(error) if error.code == 409 && attempt < SETTINGS_CONFLICT_RETRIES => {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn save_settings_candidate(
+        &mut self,
+        head: &Content,
+        changes: &[(String, Option<String>)],
+    ) -> RpcResult<Content> {
+        let mut attributes = head.attributes.clone();
+        if !apply_settings_changes(&mut attributes, changes) {
+            return Ok(head.clone());
+        }
+        match &self.backend {
+            Backend::Node(node) => {
+                let basis = MetaBasis {
+                    title: head.title.clone(),
+                    tags: head.tags.clone(),
+                    aliases: head.aliases.clone(),
+                    attributes: head.attributes.clone(),
+                };
+                let update = MetaUpdate {
+                    title: None,
+                    tags: None,
+                    aliases: None,
+                    attributes: Some(&attributes),
+                };
+                let saved = node
+                    .lock()
+                    .expect("node lock")
+                    .update_meta(&head.id, &head.body, &basis, &update)?;
+                let mut content = match saved.view {
+                    Some(view) => view,
+                    None => {
+                        let mut content = head.clone();
+                        content.attributes = attributes;
+                        content
+                    }
+                };
+                content.rev = head.rev.saturating_add(1);
+                content.updated_at = if saved.updated_at > 0 {
+                    saved.updated_at
+                } else {
+                    now_micros()
+                };
+                content.updated_label = "たった今".to_owned();
+                if !saved.update_id.is_empty() {
+                    content.update_id = saved.update_id;
+                }
+                if !saved.edit_token.is_empty() {
+                    content.edit_token = saved.edit_token;
+                }
+                content.body_update_id = saved.body_update_id;
+                check_size(&content)?;
+                self.settings.insert(content.id.clone(), content.clone());
+                Ok(content)
+            }
+            #[cfg(test)]
+            Backend::Memory => {
+                let mut content = head.clone();
+                content.attributes = attributes;
+                check_size(&content)?;
+                content.rev = head.rev.saturating_add(1);
+                content.updated_at = now_micros();
+                content.updated_label = "たった今".to_owned();
+                rotate_local_identity(&mut content, false);
+                self.settings.insert(content.id.clone(), content.clone());
+                Ok(content)
+            }
+        }
+    }
+
+    fn create_settings_candidate(
+        &mut self,
+        changes: &[(String, Option<String>)],
+    ) -> RpcResult<Content> {
+        let mut attributes = Vec::new();
+        apply_settings_changes(&mut attributes, changes);
+        let mut content = Content {
+            id: self.fresh_id(),
+            content_type: "page".to_owned(),
+            title: "Harmion Settings".to_owned(),
+            body: normalize_body(""),
+            format: None,
+            language: None,
+            kinds: vec![HARMION_SETTINGS_KIND.to_owned()],
+            tags: Vec::new(),
+            aliases: Vec::new(),
+            attributes,
+            extra: BTreeMap::new(),
+            rev: 1,
+            created: today_utc(),
+            created_at: now_micros(),
+            updated_at: now_micros(),
+            updated_label: "たった今".to_owned(),
+            edit_token: String::new(),
+            update_id: String::new(),
+            body_update_id: None,
+        };
+        init_local_identity(&mut content, true);
+        check_size(&content)?;
+        let saved = if let Some(node) = self.node_handle() {
+            node.lock().expect("node lock").create_content(&content)?
+        } else {
+            content
+        };
+        self.settings.insert(saved.id.clone(), saved.clone());
+        Ok(saved)
     }
 
     /// Run the unified `wiki/links` query against one snapshot. `LinkView` is
@@ -682,6 +881,11 @@ impl State {
         let title = checked_title(title)?;
         for kind in &kinds {
             validate_kind(kind)?;
+            if kind.trim() == HARMION_SETTINGS_KIND {
+                return Err(RpcError::bad_request(
+                    "harmion-settings Content must be created through settings_update",
+                ));
+            }
         }
         let attributes = normalized_attributes(attributes)?;
         let mut content = Content {
@@ -735,6 +939,11 @@ impl State {
         let mut requested_kinds = kinds;
         for kind in &requested_kinds {
             validate_kind(kind)?;
+            if kind.trim() == HARMION_SETTINGS_KIND {
+                return Err(RpcError::bad_request(
+                    "harmion-settings Content must be created through settings_update",
+                ));
+            }
         }
         let (default_language, default_kinds) = match format.as_deref() {
             Some("hledger" | "ledger") => (Some("ledger".to_owned()), vec!["ledger".to_owned()]),
@@ -1712,6 +1921,7 @@ impl State {
                         | "update_meta"
                         | "attachment_put"
                         | "attachment_gc"
+                        | "settings_update"
                 ) =>
             {
                 Ok(())
@@ -2033,6 +2243,125 @@ fn derived_snippet_title(block: &EmbeddedBlock) -> String {
             title
         }
     }
+}
+
+/// Bounded retries after a 409 when updating settings. Each retry reloads the
+/// latest candidates and reapplies only the requested keys.
+const SETTINGS_CONFLICT_RETRIES: usize = 3;
+
+fn resolved_settings_from_contents(contents: &[Content]) -> ResolvedSettings {
+    let entries: Vec<Vec<(String, String)>> = contents
+        .iter()
+        .map(|content| {
+            content
+                .attributes
+                .iter()
+                .filter_map(|attribute| {
+                    let value = match &attribute.value {
+                        Value::String(text) => text.clone(),
+                        Value::Number(number) => number.to_string(),
+                        _ => return None,
+                    };
+                    Some((format!("{}.{}", attribute.namespace, attribute.key), value))
+                })
+                .collect()
+        })
+        .collect();
+    let attributes: Vec<Vec<SettingsAttribute<'_>>> = entries
+        .iter()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|(key, value)| SettingsAttribute::new(key, value))
+                .collect()
+        })
+        .collect();
+    let candidates: Vec<SettingsContent<'_>> = contents
+        .iter()
+        .zip(&attributes)
+        .map(|(content, attributes)| {
+            SettingsContent::new(&content.id, content.updated_at, attributes)
+        })
+        .collect();
+    resolve_settings(&candidates)
+}
+
+fn normalize_settings_changes(
+    changes: &[(String, Option<String>)],
+) -> RpcResult<Vec<(String, Option<String>)>> {
+    let mut normalized = Vec::with_capacity(changes.len());
+    for (key, value) in changes {
+        let key = key.trim();
+        let value = value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let canonical = match key {
+            HARMION_TIMEZONE => match value {
+                Some(value) if validate_timezone(value) => Some(value.to_owned()),
+                Some(value) => {
+                    return Err(RpcError::bad_request(format!(
+                        "harmion.timezone must be a valid IANA time-zone identifier, got {value:?}"
+                    )));
+                }
+                None => None,
+            },
+            HARMION_DAY_START => match value {
+                Some(value) => match parse_day_start(value) {
+                    Some(day_start) => Some(day_start.format()),
+                    None => {
+                        return Err(RpcError::bad_request(format!(
+                            "harmion.day-start must be zero-padded HH:MM in 00:00..=11:59, got {value:?}"
+                        )));
+                    }
+                },
+                None => None,
+            },
+            FOLIO_DAILY_TEMPLATE | FOLIO_NEW_PAGE_TEMPLATE | FOLIO_HOME_SORT => {
+                value.map(str::to_owned)
+            }
+            other => {
+                return Err(RpcError::bad_request(format!(
+                    "unknown settings key {other:?}; expected harmion.timezone, harmion.day-start, folio.daily-template, folio.new-page-template or folio.home-sort"
+                )));
+            }
+        };
+        normalized.push((key.to_owned(), canonical));
+    }
+    Ok(normalized)
+}
+
+/// Applies the requested keys only, preserving every other attribute. Returns
+/// whether anything changed.
+fn apply_settings_changes(
+    attributes: &mut Vec<Attribute>,
+    changes: &[(String, Option<String>)],
+) -> bool {
+    let mut modified = false;
+    for (full_key, value) in changes {
+        let Some((namespace, key)) = full_key.split_once('.') else {
+            continue;
+        };
+        let desired = value.as_ref().map(|value| json!(value));
+        let current = attributes
+            .iter()
+            .find(|attribute| attribute.namespace == namespace && attribute.key == key)
+            .map(|attribute| attribute.value.clone());
+        if current == desired {
+            continue;
+        }
+        attributes.retain(|attribute| !(attribute.namespace == namespace && attribute.key == key));
+        if let Some(desired) = desired {
+            attributes.push(Attribute {
+                namespace: namespace.to_owned(),
+                key: key.to_owned(),
+                value: desired,
+                extra: BTreeMap::new(),
+            });
+        }
+        modified = true;
+    }
+    modified
 }
 
 pub(crate) fn now_micros() -> i64 {

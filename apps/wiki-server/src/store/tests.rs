@@ -2890,3 +2890,375 @@ fn convert_fence_surfaces_a_conflicted_page_receipt_as_409() {
     assert_eq!(node.create_calls, 1);
     assert_eq!(node.save_body_calls, 1);
 }
+
+fn settings_attribute(namespace: &str, key: &str, value: &str) -> Attribute {
+    Attribute {
+        namespace: namespace.to_owned(),
+        key: key.to_owned(),
+        value: json!(value),
+        extra: BTreeMap::new(),
+    }
+}
+
+fn settings_content(id: &str, updated_at: i64, attributes: Vec<Attribute>) -> Content {
+    let mut content = Content::fixture(id, "page", "Harmion Settings", "\n".to_owned());
+    content.kinds = vec![HARMION_SETTINGS_KIND.to_owned()];
+    content.updated_at = updated_at;
+    content.attributes = attributes;
+    content
+}
+
+fn attribute_value<'a>(content: &'a Content, namespace: &str, key: &str) -> Option<&'a Value> {
+    content
+        .attributes
+        .iter()
+        .find(|attribute| attribute.namespace == namespace && attribute.key == key)
+        .map(|attribute| &attribute.value)
+}
+
+struct SettingsNode {
+    contents: Vec<Content>,
+    conflicts_left: usize,
+    update_calls: Arc<std::sync::atomic::AtomicUsize>,
+    load_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SettingsNode {
+    fn head_index(&self) -> Option<usize> {
+        self.contents
+            .iter()
+            .enumerate()
+            .min_by(|(_, left), (_, right)| {
+                right
+                    .updated_at
+                    .cmp(&left.updated_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            })
+            .map(|(index, _)| index)
+    }
+}
+
+impl NodeBackend for SettingsNode {
+    fn dir(&self) -> &Path {
+        Path::new("/tmp/settings-node")
+    }
+
+    fn save_body(
+        &mut self,
+        _id: &str,
+        _body: &str,
+        _expected_body: &str,
+    ) -> RpcResult<NodeSavedOperation> {
+        Err(RpcError::unsupported("settings-node"))
+    }
+
+    fn save_edits(
+        &mut self,
+        _request_id: &str,
+        _operations: &[crate::write::SaveOperation],
+    ) -> RpcResult<Vec<NodeSavedOperation>> {
+        Err(RpcError::unsupported("settings-node"))
+    }
+
+    fn create_content(&mut self, content: &Content) -> RpcResult<Content> {
+        let mut created = content.clone();
+        created.edit_token = request_hex(0x91);
+        self.contents.push(created.clone());
+        Ok(created)
+    }
+
+    fn delete_content(&mut self, _id: &str, _expected_body: &str) -> RpcResult<()> {
+        Err(RpcError::unsupported("settings-node"))
+    }
+
+    fn update_meta(
+        &mut self,
+        id: &str,
+        expected_body: &str,
+        _basis: &crate::backend::MetaBasis,
+        update: &crate::backend::MetaUpdate<'_>,
+    ) -> RpcResult<NodeSavedOperation> {
+        self.update_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.conflicts_left > 0 {
+            self.conflicts_left -= 1;
+            // Another device writes between our read and our update. The
+            // retry must reload the new head and keep its unrelated key.
+            if let Some(index) = self.head_index() {
+                let head = &mut self.contents[index];
+                head.updated_at = head.updated_at.saturating_add(250);
+                head.attributes.retain(|attribute| {
+                    !(attribute.namespace == "folio" && attribute.key == "home-sort")
+                });
+                head.attributes
+                    .push(settings_attribute("folio", "home-sort", "orphan"));
+            }
+            return Err(RpcError::conflict("revision conflict")
+                .with_data(json!({"type": "revision_conflict", "id": id})));
+        }
+        let content = self
+            .contents
+            .iter_mut()
+            .find(|content| content.id == id)
+            .ok_or_else(|| RpcError::not_found(format!("content {id:?} not found")))?;
+        if content.body != expected_body {
+            return Err(RpcError::conflict("body changed"));
+        }
+        if let Some(attributes) = update.attributes {
+            content.attributes = attributes.to_vec();
+        }
+        content.rev = content.rev.saturating_add(1);
+        content.updated_at = content.updated_at.saturating_add(1);
+        content.edit_token = request_hex(0x92);
+        content.update_id = request_hex(0x93);
+        let view = content.clone();
+        Ok(NodeSavedOperation {
+            update_id: view.update_id.clone(),
+            edit_token: view.edit_token.clone(),
+            body_update_id: view.body_update_id.clone(),
+            conflicts: Vec::new(),
+            conflicts_omitted: false,
+            deletion_conflict: false,
+            updated_at: view.updated_at,
+            view: Some(view),
+        })
+    }
+
+    fn search(&mut self, _query: &str) -> RpcResult<Vec<String>> {
+        Err(RpcError::unsupported("settings-node"))
+    }
+
+    fn fetch_content(&mut self, id: &str) -> RpcResult<Content> {
+        self.contents
+            .iter()
+            .find(|content| content.id == id)
+            .cloned()
+            .ok_or_else(|| RpcError::not_found(format!("content {id:?} not found")))
+    }
+
+    fn load_settings(&mut self) -> RpcResult<Vec<Content>> {
+        self.load_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.contents.clone())
+    }
+
+    fn write_unsupported(&self, method: &str) -> RpcError {
+        RpcError::unsupported(method)
+    }
+}
+
+#[test]
+fn settings_resolve_key_wise_by_updated_at_desc_then_id_asc() {
+    // `s-a` and `s-b` share the newest timestamp; `s-a` wins by Content ID.
+    let higher_a = settings_content(
+        "s-a",
+        200,
+        vec![
+            settings_attribute("harmion", "timezone", "UTC"),
+            settings_attribute("folio", "daily-template", ""),
+            settings_attribute("folio", "home-sort", "linked"),
+        ],
+    );
+    let higher_b = settings_content(
+        "s-b",
+        200,
+        vec![
+            settings_attribute("harmion", "timezone", "Asia/Tokyo"),
+            settings_attribute("harmion", "day-start", "04:30"),
+            settings_attribute("folio", "daily-template", "daily-tpl"),
+        ],
+    );
+    let older = settings_content(
+        "s-old",
+        100,
+        vec![
+            settings_attribute("harmion", "timezone", "America/Los_Angeles"),
+            settings_attribute("harmion", "day-start", "12:00"),
+            settings_attribute("folio", "new-page-template", "page-tpl"),
+        ],
+    );
+    let mut mixed = Content::fixture("s-mixed", "page", "Legacy", "\n".to_owned());
+    mixed.kinds = vec!["wiki".to_owned(), HARMION_SETTINGS_KIND.to_owned()];
+    mixed.updated_at = 999;
+    mixed.attributes = vec![settings_attribute("harmion", "timezone", "Europe/Paris")];
+    let mut state = State::from_contents(
+        [
+            (higher_a.id.clone(), higher_a),
+            (higher_b.id.clone(), higher_b),
+            (older.id.clone(), older),
+            (mixed.id.clone(), mixed),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let resolved = state.resolved_settings().unwrap();
+    assert_eq!(resolved.timezone.as_deref(), Some("UTC"));
+    assert_eq!(resolved.day_start, parse_day_start("04:30"));
+    assert_eq!(resolved.folio_daily_template.as_deref(), Some("daily-tpl"));
+    assert_eq!(
+        resolved.folio_new_page_template.as_deref(),
+        Some("page-tpl")
+    );
+    assert_eq!(resolved.folio_home_sort.as_deref(), Some("linked"));
+}
+
+#[test]
+fn settings_create_and_update_use_only_harmion_settings_kind_and_changed_keys() {
+    let mut state = sample_state();
+    let (created, resolved) = state
+        .update_settings(&[
+            (HARMION_TIMEZONE.to_owned(), Some("Asia/Tokyo".to_owned())),
+            (HARMION_DAY_START.to_owned(), Some("05:15".to_owned())),
+            (
+                FOLIO_DAILY_TEMPLATE.to_owned(),
+                Some("daily-tpl".to_owned()),
+            ),
+        ])
+        .unwrap();
+    assert_eq!(created.kinds, [HARMION_SETTINGS_KIND]);
+    assert_eq!(resolved.timezone.as_deref(), Some("Asia/Tokyo"));
+    assert_eq!(resolved.day_start, parse_day_start("05:15"));
+    assert_eq!(resolved.folio_daily_template.as_deref(), Some("daily-tpl"));
+    assert!(
+        state.list().iter().all(|summary| summary.id != created.id),
+        "settings Content must not appear in the wiki list"
+    );
+
+    let (updated, resolved) = state
+        .update_settings(&[(HARMION_TIMEZONE.to_owned(), None)])
+        .unwrap();
+    assert_eq!(updated.id, created.id);
+    assert_eq!(resolved.timezone, None);
+    assert_eq!(resolved.day_start, parse_day_start("05:15"));
+    assert_eq!(resolved.folio_daily_template.as_deref(), Some("daily-tpl"));
+    assert_eq!(
+        attribute_value(&updated, "harmion", "timezone"),
+        None,
+        "only the requested key is removed"
+    );
+    assert!(
+        state.list().iter().all(|summary| summary.id != created.id),
+        "an update must not add settings to the list"
+    );
+
+    for (key, value) in [
+        (HARMION_TIMEZONE, "Not/AZone"),
+        (HARMION_DAY_START, "12:00"),
+        ("user.daily-template", "legacy"),
+    ] {
+        let error = state
+            .update_settings(&[(key.to_owned(), Some(value.to_owned()))])
+            .unwrap_err();
+        assert_eq!(error.code, 400, "{key}={value}");
+    }
+}
+
+#[test]
+fn settings_stay_out_of_transclusion_and_link_resolution() {
+    let settings = settings_content(
+        "s-settings",
+        200,
+        vec![settings_attribute("harmion", "timezone", "Asia/Tokyo")],
+    );
+    let mut page = Content::fixture(
+        "p-link",
+        "page",
+        "Linker",
+        "![[Harmion Settings]]\n".to_owned(),
+    );
+    page.updated_at = 100;
+    let state = State::from_contents(
+        [(settings.id.clone(), settings), (page.id.clone(), page)]
+            .into_iter()
+            .collect(),
+    );
+
+    let listed = state.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "p-link");
+    let response = state.transclude("p-link", 1).unwrap();
+    assert!(response.children.iter().all(|child| {
+        child.id.as_deref() != Some("s-settings") && !child.resolved && child.id.is_none()
+    }));
+    assert!(
+        response
+            .body
+            .contains("transclude missing: Harmion Settings")
+    );
+}
+
+#[test]
+fn settings_update_reloads_after_409_and_reapplies_only_requested_keys() {
+    let head = settings_content(
+        "s-head",
+        200,
+        vec![
+            settings_attribute("harmion", "timezone", "UTC"),
+            settings_attribute("folio", "daily-template", "old-daily"),
+        ],
+    );
+    let lower = settings_content(
+        "s-lower",
+        100,
+        vec![
+            settings_attribute("harmion", "day-start", "01:00"),
+            settings_attribute("folio", "home-sort", "linked"),
+        ],
+    );
+    let update_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let load_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let node = SettingsNode {
+        contents: vec![head, lower],
+        conflicts_left: 1,
+        update_calls: Arc::clone(&update_calls),
+        load_calls: Arc::clone(&load_calls),
+    };
+    let mut state = State::with_node_for_test(BTreeMap::new(), Box::new(node));
+
+    let (updated, resolved) = state
+        .update_settings(&[(HARMION_DAY_START.to_owned(), Some("04:30".to_owned()))])
+        .unwrap();
+    assert_eq!(updated.id, "s-head");
+    assert_eq!(update_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(load_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert_eq!(resolved.timezone.as_deref(), Some("UTC"));
+    assert_eq!(resolved.day_start, parse_day_start("04:30"));
+    assert_eq!(resolved.folio_daily_template.as_deref(), Some("old-daily"));
+    assert_eq!(
+        resolved.folio_home_sort.as_deref(),
+        Some("orphan"),
+        "the key written by the concurrent writer survives the retry"
+    );
+    assert_eq!(
+        attribute_value(&updated, "folio", "home-sort"),
+        Some(&json!("orphan"))
+    );
+    assert_eq!(
+        attribute_value(&updated, "folio", "daily-template"),
+        Some(&json!("old-daily"))
+    );
+}
+
+#[test]
+fn settings_update_keeps_the_409_when_retries_are_exhausted() {
+    let head = settings_content("s-head", 200, Vec::new());
+    let node = SettingsNode {
+        contents: vec![head],
+        conflicts_left: 10,
+        update_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        load_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let mut state = State::with_node_for_test(BTreeMap::new(), Box::new(node));
+    let error = state
+        .update_settings(&[(HARMION_TIMEZONE.to_owned(), Some("Asia/Tokyo".to_owned()))])
+        .unwrap_err();
+    assert_eq!(error.code, 409);
+    assert_eq!(
+        error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("type"))
+            .and_then(Value::as_str),
+        Some("revision_conflict")
+    );
+}

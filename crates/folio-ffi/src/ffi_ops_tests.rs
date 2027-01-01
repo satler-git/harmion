@@ -353,9 +353,6 @@ fn completion_rank_uses_core_tie_breaks() {
 
 #[test]
 fn daily_helpers_match_the_core_boundary() {
-    assert_eq!(daily_start_hour(Some(" 6 ".into())), 6);
-    assert_eq!(daily_start_hour(Some("7".into())), 0);
-    assert_eq!(daily_date_for_time("2026-12-22".into(), 4, 5), "2026-12-21");
     assert_eq!(
         daily_priority_match(
             Some("daily".into()),

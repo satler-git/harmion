@@ -108,48 +108,46 @@ fn node_backend_round_trips_imported_and_new_attachments_and_reports_errors() {
 }
 
 #[test]
-fn node_settings_create_and_update_match_the_android_format_under_wiki_write_grant() {
+fn node_settings_use_standalone_kind_and_resolve_key_wise() {
     let root = temp_root("settings");
     let node_dir = root.join("node");
     let fake = FakeNode::start("node-settings");
-    let wiki = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("wiki");
+    let settings_kind = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("harmion-settings");
     write_node_credentials_with_scope(
         &node_dir,
         &fake.socket,
-        &format!("read:all write:kind:{wiki}"),
+        &format!("read:all write:kind:{settings_kind}"),
     );
     let server = start_server(&root, &node_dir);
     let socket = server.socket.clone();
     let template_id = "aa".repeat(32);
 
-    // Android creates the settings Content with `wiki` + `folio-settings`
-    // kinds, `wiki.schema = 1`, and `user.daily-template`. The default node
-    // grant allows only `wiki`, which must still permit the create because the
-    // node Write filter matches any of a Content's kinds.
+    let initial = ok(&socket, "settings_get", json!({}));
+    assert_eq!(initial["settings"]["timezone"], Json::Null);
+    assert_eq!(initial["settings"]["day_start"], Json::Null);
+
+    // Creating settings uses the standalone `harmion-settings` kind and only
+    // the requested keys. The grant allows that kind without `wiki`.
     let created = ok(
         &socket,
-        "create_page",
+        "settings_update",
         json!({
-            "title": "Folio 設定",
-            "body": "",
-            "tags": [],
-            "aliases": [],
-            "kinds": ["wiki", "folio-settings"],
-            "attributes": [
-                {"namespace": "wiki", "key": "schema", "value": 1},
-                {"namespace": "user", "key": "daily-template", "value": template_id},
-            ],
+            "changes": {
+                "harmion.timezone": "Asia/Tokyo",
+                "harmion.day-start": "04:30",
+                "folio.daily-template": template_id,
+            },
         }),
     );
-    assert_eq!(created["title"], "Folio 設定");
-    let kinds = created["kinds"]
+    let content = &created["content"];
+    let kinds = content["kinds"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(Json::as_str)
         .collect::<Vec<_>>();
-    assert!(kinds.contains(&"wiki"), "{created}");
-    assert!(kinds.contains(&"folio-settings"), "{created}");
+    assert_eq!(kinds, ["harmion-settings"], "{content}");
+    assert!(!kinds.contains(&"wiki"), "{content}");
     let setting = |result: &Json, namespace: &str, key: &str| {
         result["attributes"]
             .as_array()
@@ -161,144 +159,126 @@ fn node_settings_create_and_update_match_the_android_format_under_wiki_write_gra
             .map(|entry| entry["value"].clone())
     };
     assert_eq!(
-        setting(&created, "user", "daily-template"),
+        setting(content, "folio", "daily-template"),
         Some(json!(template_id))
     );
-    assert_eq!(setting(&created, "wiki", "schema"), Some(json!(1)));
-    let id = created["id"].as_str().unwrap().to_owned();
-
-    // Desktop saves the complete attribute list through update_meta. The
-    // Android attributes stay and the new settings key is added.
-    let mut desired = created["attributes"].as_array().unwrap().clone();
-    desired.push(json!({
-        "namespace": "user",
-        "key": "new-page-template",
-        "value": template_id,
-    }));
-    let updated = ok(
-        &socket,
-        "update_meta",
+    assert_eq!(
+        setting(content, "harmion", "timezone"),
+        Some(json!("Asia/Tokyo"))
+    );
+    assert_eq!(
+        setting(content, "harmion", "day-start"),
+        Some(json!("04:30"))
+    );
+    assert_eq!(
+        created["settings"],
         json!({
-            "id": id,
-            "rev": created["rev"],
-            "attributes": desired,
-        }),
-    );
-    assert_eq!(
-        setting(&updated, "user", "daily-template"),
-        Some(json!(template_id))
-    );
-    assert_eq!(
-        setting(&updated, "user", "new-page-template"),
-        Some(json!(template_id))
-    );
-    assert_eq!(setting(&updated, "wiki", "schema"), Some(json!(1)));
-    assert_eq!(
-        updated["rev"].as_u64(),
-        created["rev"].as_u64().map(|rev| rev + 1)
+            "timezone": "Asia/Tokyo",
+            "day_start": "04:30",
+            "daily_template": template_id,
+            "new_page_template": null,
+            "home_sort": null,
+        })
     );
 
-    // A second settings save uses the revision the first update returned.
-    let mut desired = updated["attributes"].as_array().unwrap().clone();
-    desired.push(json!({
-        "namespace": "user",
-        "key": "home-sort",
-        "value": "linked",
-    }));
+    // A later save changes only its requested key and keeps the other
+    // attributes from the first settings Content.
     let updated = ok(
         &socket,
-        "update_meta",
-        json!({
-            "id": id,
-            "rev": updated["rev"],
-            "attributes": desired,
-        }),
+        "settings_update",
+        json!({ "changes": { "folio.home-sort": "linked" } }),
+    );
+    let content = &updated["content"];
+    assert_eq!(content["id"], created["content"]["id"]);
+    assert_eq!(
+        setting(content, "folio", "daily-template"),
+        Some(json!(template_id))
     );
     assert_eq!(
-        setting(&updated, "user", "home-sort"),
+        setting(content, "folio", "home-sort"),
         Some(json!("linked"))
     );
     assert_eq!(
-        setting(&updated, "user", "daily-template"),
-        Some(json!(template_id))
+        updated["settings"],
+        json!({
+            "timezone": "Asia/Tokyo",
+            "day_start": "04:30",
+            "daily_template": template_id,
+            "new_page_template": null,
+            "home_sort": "linked",
+        })
     );
 
-    // Consecutive title renames use the revision each earlier write returned.
-    let renamed = ok(
+    // Null/empty removes a key and resolution falls back for that key only.
+    let cleared = ok(
         &socket,
-        "update_meta",
-        json!({
-            "id": id,
-            "rev": updated["rev"],
-            "title": "設定 2",
-        }),
+        "settings_update",
+        json!({ "changes": { "harmion.timezone": null, "harmion.day-start": "" } }),
     );
-    assert_eq!(renamed["title"], "設定 2");
-    let renamed = ok(
-        &socket,
-        "update_meta",
-        json!({
-            "id": id,
-            "rev": renamed["rev"],
-            "title": "設定 3",
-        }),
-    );
-    assert_eq!(renamed["title"], "設定 3");
+    assert_eq!(cleared["settings"]["timezone"], Json::Null);
+    assert_eq!(cleared["settings"]["day_start"], Json::Null);
     assert_eq!(
-        setting(&renamed, "user", "daily-template"),
-        Some(json!(template_id)),
-        "a title rename keeps the settings attributes"
+        cleared["settings"]["daily_template"],
+        json!(template_id),
+        "unrelated keys survive a partial update"
     );
 
-    // A body save_batch followed by a title update uses the revision the
-    // receipt returned, the same sequence the Desktop save worker runs.
-    let body = "# 設定 3\n\nbody";
-    let receipt = ok(
+    // Invalid schema values are rejected before touching the settings Content.
+    let (code, _) = error_code(
         &socket,
-        "save_batch",
-        json!({
-            "request_id": "99".repeat(32),
-            "operations": [{
-                "id": id,
-                "edit_token": renamed["edit_token"],
-                "body": body,
-            }],
-        }),
+        "settings_update",
+        json!({ "changes": { "harmion.timezone": "Not/AZone" } }),
     );
-    let operation = &receipt["operations"][0];
-    assert_eq!(operation["status"], "saved");
-    let titled = ok(
+    assert_eq!(code, 400);
+    let (code, _) = error_code(
         &socket,
-        "update_meta",
-        json!({
-            "id": id,
-            "rev": operation["rev"],
-            "title": "設定 4",
-        }),
+        "settings_update",
+        json!({ "changes": { "harmion.day-start": "12:00" } }),
     );
-    assert_eq!(titled["title"], "設定 4");
-    assert_eq!(titled["body"], body);
-    assert_eq!(
-        setting(&titled, "user", "daily-template"),
-        Some(json!(template_id))
+    assert_eq!(code, 400);
+    let (code, _) = error_code(
+        &socket,
+        "settings_update",
+        json!({ "changes": { "user.daily-template": template_id } }),
     );
+    assert_eq!(code, 400);
 
+    // Settings stay out of the wiki listing and cannot be created through the
+    // wiki-only page path.
     let listed = ok(&socket, "list", json!({}));
-    let item = listed["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == id.as_str())
-        .expect("the settings Content is listed");
-    assert_eq!(item["title"], "設定 4");
     assert!(
-        item["kinds"]
+        !listed["items"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|kind| kind == "folio-settings")
+            .any(|item| item["id"] == created["content"]["id"]),
+        "settings Content must not appear in list: {listed}"
     );
-    assert_eq!(setting(item, "user", "home-sort"), Some(json!("linked")));
+    let (code, _) = error_code(
+        &socket,
+        "create_page",
+        json!({
+            "title": "Settings",
+            "body": "",
+            "tags": [],
+            "aliases": [],
+            "kinds": ["harmion-settings"],
+            "attributes": [],
+        }),
+    );
+    assert_eq!(code, 400);
+
+    let resolved = ok(&socket, "settings_get", json!({}));
+    assert_eq!(
+        resolved["settings"],
+        json!({
+            "timezone": null,
+            "day_start": null,
+            "daily_template": template_id,
+            "new_page_template": null,
+            "home_sort": "linked",
+        })
+    );
 
     drop(server);
     let _ = std::fs::remove_dir_all(root);

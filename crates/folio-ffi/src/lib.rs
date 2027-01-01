@@ -1318,18 +1318,6 @@ pub fn daily_date(
 }
 
 #[uniffi::export]
-pub fn daily_start_hour(value: Option<String>) -> i32 {
-    i32::from(core::daily_start_hour(value.as_deref()))
-}
-
-#[uniffi::export]
-pub fn daily_date_for_time(local_date: String, hour: i32, start_hour: i32) -> String {
-    let hour = hour.clamp(0, 23) as u8;
-    let start_hour = start_hour.clamp(0, i32::from(u8::MAX)) as u8;
-    core::daily_date_for_time(&local_date, hour, start_hour)
-}
-
-#[uniffi::export]
 pub fn daily_priority_match(
     period: Option<String>,
     date: Option<String>,

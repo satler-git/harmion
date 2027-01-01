@@ -8433,6 +8433,7 @@ let
         sourceRoots = [ "src/lib.rs" ];
         localCrate = "/crates/wiki-core";
         dependencies = [
+          "harmion-settings"
           "regex"
           "unicode-normalization"
           "url"

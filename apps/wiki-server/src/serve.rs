@@ -23,6 +23,37 @@ fn optional_attributes(params: &Value, key: &str) -> RpcResult<Vec<crate::model:
     }
 }
 
+fn settings_changes(params: &Value) -> RpcResult<Vec<(String, Option<String>)>> {
+    let changes = params
+        .get("changes")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::bad_request("missing object parameter \"changes\""))?;
+    let mut out = Vec::with_capacity(changes.len());
+    for (key, value) in changes {
+        let value = match value {
+            Value::Null => None,
+            Value::String(text) => Some(text.clone()),
+            _ => {
+                return Err(RpcError::bad_request(format!(
+                    "settings change for {key:?} must be a string or null"
+                )));
+            }
+        };
+        out.push((key.clone(), value));
+    }
+    Ok(out)
+}
+
+fn settings_wire(resolved: &harmion_wiki_core::harmion_settings::ResolvedSettings) -> Value {
+    json!({
+        "timezone": resolved.timezone,
+        "day_start": resolved.day_start.map(|day_start| day_start.format()),
+        "daily_template": resolved.folio_daily_template,
+        "new_page_template": resolved.folio_new_page_template,
+        "home_sort": resolved.folio_home_sort,
+    })
+}
+
 pub(super) fn serve(path: &Path, node: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let provider_dir = node.clone();
     let state =
@@ -562,6 +593,21 @@ pub(super) fn dispatch_result(
         "status" => {
             let state = state.lock().expect("state lock");
             Ok(state.status())
+        }
+        "settings_get" => {
+            let mut state = state.lock().expect("state lock");
+            let resolved = state.resolved_settings()?;
+            Ok(json!({ "settings": settings_wire(&resolved) }))
+        }
+        "settings_update" => {
+            let changes = settings_changes(params)?;
+            with_node_gate(state, |state| {
+                let (content, resolved) = state.update_settings(&changes)?;
+                Ok(json!({
+                    "content": serde_json::to_value(content).expect("content serializes"),
+                    "settings": settings_wire(&resolved),
+                }))
+            })
         }
         "provider_list" => Ok(provider::list()),
         "provider_call" => {

@@ -145,7 +145,7 @@ class LinkIndexTest {
             "settings",
             "Settings",
             "",
-            kinds = setOf("wiki", "folio-settings"),
+            kinds = setOf("harmion-settings"),
         )
         val page = page("p", "Shared", "[[Image]] [[s]] [[id:att]]")
         val index = LinkIndex(listOf(page, snippet, attachment, settings))
@@ -257,7 +257,7 @@ class LinkIndexTest {
         val oldDuplicate = page("dup-old", "Same", "", createdAt = 1)
         val attachment =
             page(attachmentId, "Image", "", contentType = "attachment")
-        val settings = page("settings", "Settings", "", kinds = setOf("wiki", "folio-settings"))
+        val settings = page("settings", "Settings", "", kinds = setOf("harmion-settings"))
         val keep = page("keep", "Keep", "[[Source]]", updated = 3)
         val initial = LinkIndex(listOf(source, target, other, oldDuplicate, attachment, settings, keep))
 
@@ -344,12 +344,12 @@ class LinkIndexTest {
     fun `settings-only metadata change is flushed before a later link delta`() {
         val source = page("source", "Source", "[[Target]]", updated = 1)
         val target = page("target", "Target", "", updated = 1)
-        val settings = page("settings", "Settings", "", kinds = setOf("wiki", "folio-settings"))
+        val settings = page("settings", "Settings", "", kinds = setOf("harmion-settings"))
         val initial = LinkIndex(listOf(source, target, settings))
         val settingsChanged =
             settings.copy(
                 updatedAt = 99,
-                attributes = listOf(PageAttribute("user", "daily-template", "daily")),
+                attributes = listOf(PageAttribute("folio", "daily-template", "daily")),
             )
         val afterSettings = initial.reconcile(listOf(source, target, settingsChanged))
         assertEquals("Settings", afterSettings.page("settings")?.title)

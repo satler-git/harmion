@@ -45,16 +45,21 @@ use crate::write::{
     OperationReceipt, PendingWrite, WriteBasis, WriteLog, WriteOperation, WritePlan, WriteReceipt,
     WriteStatus,
 };
+use harmion_wiki_core::harmion_settings::{
+    FOLIO_DAILY_TEMPLATE, FOLIO_HOME_SORT, FOLIO_NEW_PAGE_TEMPLATE, HARMION_DAY_START,
+    HARMION_TIMEZONE, ResolvedSettings, format_local_now, logical_date,
+    millis_until_next_day_boundary, parse_day_start, validate_timezone,
+};
 use harmion_wiki_core::{
     LinkCompletionCandidate, LinkResolver, PageRef, SearchOptions, compare_same_title_candidates,
-    daily_date_for_time, daily_start_hour, find_matches as find_page_matches, is_visible_property,
-    replace_all as replace_page_all, replacement_for as replace_page_match,
+    find_matches as find_page_matches, is_visible_property, replace_all as replace_page_all,
+    replacement_for as replace_page_match,
 };
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
 use std::time::{SystemTime, UNIX_EPOCH};
-use time::{Date, Month, OffsetDateTime, UtcOffset, Weekday};
+use time::{Date, Month, OffsetDateTime, Weekday};
 
 mod calendar_view;
 mod delete;
@@ -1068,6 +1073,9 @@ pub(crate) struct FolioCore {
     /// Local date for "today", refreshed at use and at local midnight. A signal
     /// so tests can pin it through the injected clock.
     today: Signal<Date>,
+    /// Settings resolved from every `harmion-settings` Content, shared by
+    /// windows. Time-zone and day-start calculations read this signal.
+    resolved_settings: Signal<ResolvedSettings>,
     clock: NowClock,
     /// Closed-tab history shared by every window (`Ctrl+Shift+T`).
     closed_tabs: Signal<Vec<ClosedTab>>,
@@ -1426,6 +1434,8 @@ pub(crate) struct FolioState {
     /// `Ctrl+K` → 「設定」 modal (design.md §4.3). Shared like `find` so state
     /// clones stay small.
     pub(crate) settings: Rc<crate::folio_settings::SettingsUi>,
+    /// The pending next day-start timer for this window.
+    midnight_timeout: Rc<RefCell<Option<Timeout>>>,
     /// The delete confirmation dialog and its target.
     delete_open: Signal<bool>,
     delete_target: Signal<Option<DeleteTarget>>,
@@ -1633,8 +1643,8 @@ impl FolioState {
     ) -> Self {
         let summaries = source.summaries();
         let frecency = source.frecency();
-        let start_hour = daily_start_hour_for_summaries(&summaries);
-        let today = daily_date_from_now(&clock(), start_hour);
+        let resolved_settings = source.settings().unwrap_or_default();
+        let today = daily_date_for_clock(clock(), &resolved_settings);
         let titles = title_set(
             summaries
                 .iter()
@@ -1751,6 +1761,7 @@ impl FolioState {
             titles,
             frecency: signal(frecency),
             today: signal(today),
+            resolved_settings: signal(resolved_settings),
             clock,
             closed_tabs: signal(closed_tabs),
             windows: RefCell::new(Vec::new()),
@@ -1809,6 +1820,7 @@ impl FolioState {
             None => core.next_window_id(),
         };
         let today = core.today.get_untracked();
+        let resolved = core.resolved_settings.get_untracked();
         let tabs = signal(Vec::new());
         let active = signal(0);
         core.register_window(window_id, tabs, active);
@@ -1836,12 +1848,13 @@ impl FolioState {
             property_new_key_input: node_ref(),
             property_new_value_input: node_ref(),
             property_error: signal(None),
-            settings: Rc::new(crate::folio_settings::SettingsUi::new()),
+            settings: Rc::new(crate::folio_settings::SettingsUi::new(resolved.clone())),
+            midnight_timeout: Rc::new(RefCell::new(None)),
             delete_open: signal(false),
             delete_target: signal(None),
             delete_error: signal(None),
             delete_overlay: node_ref(),
-            home_sort: signal(HomeSort::Updated),
+            home_sort: signal(home_sort_from_value(resolved.folio_home_sort.as_deref())),
             palette_open: signal(false),
             palette_query: signal(String::new()),
             palette_headings: signal(false),
@@ -1893,27 +1906,34 @@ impl FolioState {
     /// Recomputes today from the injected clock. Called whenever a date-based
     /// action is used so a long-lived window does not stay on yesterday.
     fn refresh_today(&self) {
-        let start_hour = daily_start_hour_for_summaries(&self.summaries.get_untracked());
-        let today = daily_date_from_now(&(self.clock)(), start_hour);
+        let settings = self.resolved_settings.get_untracked();
+        let today = daily_date_for_clock((self.clock)(), &settings);
         if self.today.get_untracked() != today {
             self.today.set(today);
         }
     }
 
-    /// The configured start hour for a daily day (`0..=6`, default midnight).
-    pub(crate) fn daily_day_start_hour(&self) -> u8 {
-        daily_start_hour(self.settings_value("daily-day-start-hour").as_deref())
+    fn cancel_midnight_refresh(&self) {
+        if let Some(timeout) = self.midnight_timeout.borrow_mut().take() {
+            timeout.cancel();
+        }
     }
 
     fn schedule_midnight_refresh(&self) {
-        let state = self.clone();
-        set_timeout(
-            Duration::from_millis(millis_until_next_daily_start(self.daily_day_start_hour())),
-            move || {
-                state.refresh_today();
-                state.schedule_midnight_refresh();
-            },
+        self.cancel_midnight_refresh();
+        let settings = self.resolved_settings.get_untracked();
+        let millis = millis_until_next_day_boundary(
+            offset_to_micros((self.clock)()),
+            &settings.resolve_timezone(),
+            settings.day_start_or_midnight(),
         );
+        let state = self.clone();
+        let timeout = set_timeout(Duration::from_millis(millis), move || {
+            *state.midnight_timeout.borrow_mut() = None;
+            state.refresh_today();
+            state.schedule_midnight_refresh();
+        });
+        *self.midnight_timeout.borrow_mut() = Some(timeout);
     }
 
     fn restore_initial(&self) {
@@ -6170,11 +6190,7 @@ impl FolioState {
             title: summary.title.clone(),
             updated_at: summary.updated_at,
             aliases: summary.aliases.clone(),
-            content_type: if summary.kinds.iter().any(|kind| kind == "folio-settings") {
-                "folio-settings".to_owned()
-            } else {
-                summary.content_type.clone()
-            },
+            content_type: summary.content_type.clone(),
             created_at: summary.created_at,
         }));
         if let Some(id) = resolver.resolve(target)
@@ -6556,13 +6572,12 @@ impl FolioState {
         }
     }
 
-    /// The configured daily template Content: a `folio-settings` Content (or
-    /// the older 設定 page) carries `user.daily-template`, pointing at a
-    /// template Content. Missing settings, a missing template or a failed read
-    /// falls back to the default daily body.
+    /// The configured daily template Content: `folio.daily-template` points at
+    /// a template Content. Missing settings, a missing template or a failed
+    /// read falls back to the default daily body.
     fn daily_template(&self) -> Option<(String, harmion_wiki_core::TemplateContent)> {
+        let template_id = self.settings_value(FOLIO_DAILY_TEMPLATE)?;
         let summaries = self.summaries.get_untracked();
-        let template_id = settings_attribute_string(&summaries, "daily-template")?;
         if template_id.is_empty() || !summaries.iter().any(|summary| summary.id == template_id) {
             return None;
         }
@@ -6573,14 +6588,14 @@ impl FolioState {
         ))
     }
 
-    /// The configured new-page default template (`user.new-page-template`).
+    /// The configured new-page default template (`folio.new-page-template`).
     /// A missing setting, missing target or failed read yields `None`.
     fn new_page_template(&self) -> Option<harmion_wiki_core::TemplateContent> {
-        let summaries = self.summaries.get_untracked();
-        let template_id = settings_attribute_string(&summaries, "new-page-template")?;
+        let template_id = self.settings_value(FOLIO_NEW_PAGE_TEMPLATE)?;
         if template_id.is_empty() {
             return None;
         }
+        let summaries = self.summaries.get_untracked();
         if !summaries.iter().any(|summary| summary.id == template_id) {
             return None;
         }
@@ -6699,12 +6714,10 @@ impl FolioState {
     fn daily_now_string(&self, date: &str) -> String {
         let today = iso_date(self.today.get_untracked());
         if date == today {
-            let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-            format!(
-                "{date} {:02}:{:02}:{:02}",
-                now.hour(),
-                now.minute(),
-                now.second()
+            let settings = self.resolved_settings.get_untracked();
+            format_local_now(
+                offset_to_micros((self.clock)()),
+                &settings.resolve_timezone(),
             )
         } else {
             format!("{date} 00:00:00")
@@ -6726,17 +6739,28 @@ impl FolioState {
         }
     }
 
-    /// The home's default order from `user.home-sort`; unknown or missing
+    /// The home's default order from `folio.home-sort`; unknown or missing
     /// values fall back to the newest-write order (design §4.3).
     fn default_home_sort(&self) -> HomeSort {
-        home_sort_from_value(self.settings_value("home-sort").as_deref())
+        home_sort_from_value(self.settings_value(FOLIO_HOME_SORT).as_deref())
     }
 
-    /// A trimmed `user.*` string from the settings Content. The legacy
-    /// `wiki.daily-template` remains readable for the daily template.
+    /// The resolved value for one settings attribute key.
+    pub(crate) fn resolved_settings(&self) -> ResolvedSettings {
+        self.resolved_settings.get_untracked()
+    }
+
+    /// The resolved value for one settings attribute key.
     pub(crate) fn settings_value(&self, key: &str) -> Option<String> {
-        let summaries = self.summaries.get();
-        settings_attribute_string(&summaries, key)
+        let resolved = self.resolved_settings.get_untracked();
+        match key {
+            HARMION_TIMEZONE => resolved.timezone,
+            HARMION_DAY_START => resolved.day_start.map(|day_start| day_start.format()),
+            FOLIO_DAILY_TEMPLATE => resolved.folio_daily_template,
+            FOLIO_NEW_PAGE_TEMPLATE => resolved.folio_new_page_template,
+            FOLIO_HOME_SORT => resolved.folio_home_sort,
+            _ => None,
+        }
     }
 
     /// Template pages (`kind=template`) in title order for the settings picker.
@@ -6759,9 +6783,13 @@ impl FolioState {
     }
 
     pub(crate) fn open_settings(&self) {
-        self.refresh_settings_data();
         self.settings.close_picker();
         self.settings.error.set(None);
+        if let Err(message) = self.refresh_settings_data() {
+            self.settings.error.set(Some(message));
+        }
+        self.settings
+            .sync_drafts(&self.resolved_settings.get_untracked());
         self.settings.open.set(true);
     }
 
@@ -6769,25 +6797,20 @@ impl FolioState {
     /// The initial list may be an offline cache, and a template referenced by a
     /// saved value may be missing until its Content is read; resolving the
     /// picker's label before either arrives would show `なし` for a real value.
-    fn refresh_settings_data(&self) {
+    fn refresh_settings_data(&self) -> Result<(), String> {
         if let Ok(summaries) = self.source.refresh() {
             self.summaries.set(summaries);
             self.rebuild_titles();
         } else {
             self.status.set(self.source.status());
         }
-        let candidates: Vec<String> = settings_summaries(&self.summaries.get_untracked())
-            .into_iter()
-            .map(|summary| summary.id.clone())
-            .collect();
-        for id in candidates {
-            if let Ok(workspace) = self.source.workspace(&id) {
-                self.upsert_summary(Summary::from(&workspace.page));
-            }
+        let settings_result = self.source.settings();
+        if let Ok(resolved) = &settings_result {
+            self.apply_resolved_settings(resolved.clone(), false);
         }
-        for key in ["daily-template", "new-page-template"] {
+        for key in [FOLIO_DAILY_TEMPLATE, FOLIO_NEW_PAGE_TEMPLATE] {
             let summaries = self.summaries.get_untracked();
-            let Some(template_id) = settings_attribute_string(&summaries, key) else {
+            let Some(template_id) = self.settings_value(key) else {
                 continue;
             };
             let known = summaries.iter().any(|summary| {
@@ -6801,6 +6824,7 @@ impl FolioState {
         }
         self.rebuild_titles();
         self.status.set(self.source.status());
+        settings_result.map(|_| ())
     }
 
     pub(crate) fn close_settings(&self) {
@@ -6827,80 +6851,50 @@ impl FolioState {
         }
     }
 
-    /// Persist one `user.*` settings key immediately, creating the
-    /// `folio-settings` Content on first use. Non-user attributes are kept.
-    pub(crate) fn set_user_setting(&self, key: &str, value: Option<&str>) -> Result<(), String> {
-        let candidates: Vec<Summary> = settings_summaries(&self.summaries.get_untracked())
-            .into_iter()
-            .cloned()
-            .collect();
-        let existing = candidates.first().cloned();
-        let mut attributes = existing
-            .as_ref()
-            .map(|summary| summary.attributes.clone())
-            .unwrap_or_default();
-        ensure_settings_schema(&mut attributes);
+    /// Persists one settings key immediately through the server's
+    /// `settings_update` RPC. The server creates the standalone settings
+    /// Content when needed and retries a 409 with only the changed keys.
+    pub(crate) fn update_setting(&self, key: &str, value: Option<&str>) -> Result<(), String> {
         let value = value.map(str::trim).filter(|value| !value.is_empty());
-        if let Some(value) = value {
-            if let Some(attribute) = attributes.iter_mut().find(|attribute| {
-                is_visible_property(&attribute.namespace, &attribute.key) && attribute.key == key
-            }) {
-                attribute.value = serde_json::Value::String(value.to_owned());
-            } else {
-                attributes.push(attribute_string_value("user", key, value));
+        let normalized = match key {
+            HARMION_TIMEZONE => match value {
+                Some(value) if validate_timezone(value) => Some(value.to_owned()),
+                Some(_) => return Err("IANA タイムゾーン名を入力してください".to_owned()),
+                None => None,
+            },
+            HARMION_DAY_START => match value {
+                Some(value) => match parse_day_start(value) {
+                    Some(day_start) => Some(day_start.format()),
+                    None => {
+                        return Err("00:00〜11:59 の HH:MM で入力してください".to_owned());
+                    }
+                },
+                None => None,
+            },
+            FOLIO_DAILY_TEMPLATE | FOLIO_NEW_PAGE_TEMPLATE | FOLIO_HOME_SORT => {
+                value.map(str::to_owned)
             }
-        } else {
-            attributes.retain(|attribute| {
-                !(is_visible_property(&attribute.namespace, &attribute.key) && attribute.key == key)
-            });
+            _ => return Err("設定を保存できません".to_owned()),
+        };
+        if self.settings_value(key).as_deref() == normalized.as_deref() {
+            return Ok(());
         }
-        if let Some(summary) = existing {
-            if summary.attributes != attributes {
-                self.save_page_attributes(&summary.id, summary.rev, &attributes)?;
-            }
-        } else {
-            let content = match self.source.create_page_with(
-                "Folio 設定",
-                "",
-                &attributes,
-                &["wiki".to_owned(), "folio-settings".to_owned()],
-            ) {
-                Ok(content) => content,
-                Err(error) => {
-                    eprintln!("wiki-gui: settings create failed: {error}");
-                    self.status.set(self.source.status());
-                    return Err("保存できません".to_owned());
-                }
-            };
-            self.upsert_summary(Summary::from(&content));
-            self.rebuild_titles();
-            self.status.set(self.source.status());
-        }
-        // Removing a setting must remove it from older duplicate settings
-        // Contents too; otherwise the read merge would bring it back.
-        if value.is_none() {
-            for other in candidates.iter().skip(1) {
-                if !other.attributes.iter().any(|attribute| {
-                    is_visible_property(&attribute.namespace, &attribute.key)
-                        && attribute.key == key
-                }) {
-                    continue;
-                }
-                let mut others = other.attributes.clone();
-                others.retain(|attribute| {
-                    !(is_visible_property(&attribute.namespace, &attribute.key)
-                        && attribute.key == key)
-                });
-                self.save_page_attributes(&other.id, other.rev, &others)?;
-            }
-        }
-        if key == "home-sort" {
-            self.home_sort.set(home_sort_from_value(value));
-        }
-        if key == "daily-day-start-hour" {
-            self.refresh_today();
-        }
+        let resolved = self
+            .source
+            .update_settings(&[(key.to_owned(), normalized)])?;
+        self.apply_resolved_settings(resolved.clone(), true);
+        self.settings.sync_drafts(&resolved);
         Ok(())
+    }
+
+    fn apply_resolved_settings(&self, resolved: ResolvedSettings, set_home_sort: bool) {
+        self.resolved_settings.set(resolved.clone());
+        if set_home_sort {
+            self.home_sort
+                .set(home_sort_from_value(resolved.folio_home_sort.as_deref()));
+        }
+        self.refresh_today();
+        self.schedule_midnight_refresh();
     }
 
     /// Writes the complete attribute list through `update_meta` at `rev` and
@@ -9541,11 +9535,21 @@ fn date_at_noon(date: Date) -> OffsetDateTime {
     date.midnight().assume_offset(offset) + time::Duration::hours(12)
 }
 
-/// The effective daily date for a local clock and start hour.
-fn daily_date_from_now(now: &OffsetDateTime, start_hour: u8) -> Date {
-    let local = iso_date(now.date());
-    let daily = daily_date_for_time(&local, now.hour(), start_hour);
-    parse_iso_date(&daily).unwrap_or_else(|| now.date())
+fn offset_to_micros(at: OffsetDateTime) -> i64 {
+    let seconds = i128::from(at.unix_timestamp());
+    let micros = seconds * 1_000_000 + i128::from(at.nanosecond() / 1_000);
+    micros.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// The logical date of one instant in the resolved time zone at the resolved
+/// start of day.
+fn daily_date_for_clock(now: OffsetDateTime, settings: &ResolvedSettings) -> Date {
+    let date = logical_date(
+        offset_to_micros(now),
+        &settings.resolve_timezone(),
+        settings.day_start_or_midnight(),
+    );
+    parse_iso_date(&date).unwrap_or_else(|| now.date())
 }
 
 fn parse_iso_date(value: &str) -> Option<Date> {
@@ -9557,63 +9561,6 @@ fn parse_iso_date(value: &str) -> Option<Date> {
     let month = Month::try_from(value[5..7].parse::<u8>().ok()?).ok()?;
     let day: u8 = value[8..10].parse().ok()?;
     Date::from_calendar_date(year, month, day).ok()
-}
-
-/// `user.daily-day-start-hour` from the settings Content in `summaries`.
-/// Every Content that can carry Folio settings, in read priority order:
-/// `kind=folio-settings` first (newest write first, then Content ID), then the
-/// older title-`設定` pages (newest first). Several of these can exist after a
-/// migration or when both Android and Desktop created one; reads merge them
-/// key by key in this order and writes go to the first one.
-fn settings_summaries(summaries: &[Summary]) -> Vec<&Summary> {
-    let mut tagged: Vec<&Summary> = summaries
-        .iter()
-        .filter(|summary| summary.kinds.iter().any(|kind| kind == "folio-settings"))
-        .collect();
-    tagged.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let mut legacy: Vec<&Summary> = summaries
-        .iter()
-        .filter(|summary| {
-            !summary.kinds.iter().any(|kind| kind == "folio-settings")
-                && summary.is_page()
-                && summary.title == "設定"
-        })
-        .collect();
-    legacy.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    tagged.extend(legacy);
-    tagged
-}
-
-/// One `user.*` setting merged over every settings candidate. The legacy
-/// `wiki.daily-template` is still accepted for the daily template.
-fn settings_attribute_string(summaries: &[Summary], key: &str) -> Option<String> {
-    for summary in settings_summaries(summaries) {
-        let value = attribute_string(&summary.attributes, "user", key).or_else(|| {
-            (key == "daily-template")
-                .then(|| attribute_string(&summary.attributes, "wiki", key))
-                .flatten()
-        });
-        if let Some(value) = value {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(value.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn daily_start_hour_for_summaries(summaries: &[Summary]) -> u8 {
-    let value = settings_attribute_string(summaries, "daily-day-start-hour");
-    daily_start_hour(value.as_deref())
 }
 
 fn clock_label(at: OffsetDateTime) -> String {
@@ -9705,38 +9652,13 @@ fn classify_save_error(raw: &str, source_connected: bool) -> SaveProblemKind {
     }
 }
 
-/// `YYYY-MM-DD HH:MM` in the local zone for a UTC microsecond timestamp.
-fn minute_label(micros: i64) -> Option<String> {
+/// `YYYY-MM-DD HH:MM` in the resolved time zone for a UTC microsecond timestamp.
+fn minute_label(micros: i64, settings: &ResolvedSettings) -> Option<String> {
     if micros < 1_000_000_000_000_000 {
         return None;
     }
-    let utc = OffsetDateTime::from_unix_timestamp(micros.div_euclid(1_000_000)).ok()?;
-    let offset = OffsetDateTime::now_local()
-        .map(|now| now.offset())
-        .unwrap_or(UtcOffset::UTC);
-    let local = utc.to_offset(offset);
-    Some(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        local.year(),
-        u8::from(local.month()),
-        local.day(),
-        local.hour(),
-        local.minute()
-    ))
-}
-
-/// Milliseconds until the next daily date boundary at `start_hour` local time.
-fn millis_until_next_daily_start(start_hour: u8) -> u64 {
-    let now = local_now();
-    let boundary = now.date().midnight().assume_offset(now.offset())
-        + time::Duration::hours(i64::from(start_hour.min(6)));
-    let next = if boundary > now {
-        boundary
-    } else {
-        boundary + time::Duration::days(1)
-    };
-    let millis = (next - now).whole_milliseconds();
-    millis.clamp(1, i64::MAX as i128) as u64
+    let formatted = format_local_now(micros, &settings.resolve_timezone());
+    Some(formatted.chars().take(16).collect())
 }
 
 /// Frequency × recency: a page opened once today beats one opened ten times a
@@ -9784,25 +9706,6 @@ fn attribute_string_value(namespace: &str, key: &str, value: &str) -> Attribute 
         key: key.to_owned(),
         value: serde_json::Value::String(value.to_owned()),
         extra: BTreeMap::new(),
-    }
-}
-
-/// The `folio-settings` Content carries the same `wiki.schema = 1` marker as
-/// the Android app's created pages, so both apps read and write one format.
-fn ensure_settings_schema(attributes: &mut Vec<Attribute>) {
-    if !attributes
-        .iter()
-        .any(|attribute| attribute.namespace == "wiki" && attribute.key == "schema")
-    {
-        attributes.insert(
-            0,
-            Attribute {
-                namespace: "wiki".to_owned(),
-                key: "schema".to_owned(),
-                value: serde_json::json!(1),
-                extra: BTreeMap::new(),
-            },
-        );
     }
 }
 
@@ -12277,7 +12180,7 @@ fn home_sort_button(
 /// the fallback); linked sorts by total link count; orphan keeps only pages
 /// with no backlinks.
 fn is_normal_page(summary: &Summary) -> bool {
-    summary.is_page() && !summary.kinds.iter().any(|kind| kind == "folio-settings")
+    summary.is_page()
 }
 
 fn home_pages(state: &FolioState) -> Vec<Summary> {
@@ -12333,9 +12236,7 @@ fn editor_area(
             .summaries
             .get_untracked()
             .into_iter()
-            .filter(|summary| {
-                summary.is_page() && !summary.kinds.iter().any(|kind| kind == "folio-settings")
-            })
+            .filter(|summary| summary.is_page())
             .map(|summary| {
                 let link_count = summary.link_count();
                 LinkCompletionCandidate {
@@ -12983,10 +12884,7 @@ fn prefetch_one(
                 );
                 continue;
             };
-            let candidates: Vec<&Summary> = summaries
-                .iter()
-                .filter(|summary| !summary.kinds.iter().any(|kind| kind == "folio-settings"))
-                .collect();
+            let candidates: Vec<&Summary> = summaries.iter().collect();
             // Self-reference: a query never expands its own host page. Nested
             // item cycles are filtered by the renderer's seen set.
             let excluded = [owner_id.to_owned()];
@@ -15288,6 +15186,17 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
         return;
     }
     if state.settings.open.get_untracked() {
+        if focused_text_input() {
+            if event.key == Key::Named(NamedKey::Tab) {
+                event.prevent_default();
+                event.stop_propagation();
+            } else if !event.repeat && is_settings_toggle_key(event) {
+                event.prevent_default();
+                event.stop_propagation();
+                state.close_settings();
+            }
+            return;
+        }
         event.prevent_default();
         event.stop_propagation();
         if event.key == Key::Named(NamedKey::Escape)
@@ -15518,7 +15427,7 @@ fn shortcut_digit(key: &Key) -> Option<usize> {
 
 /// Whether the keyboard belongs to a text input or editor right now, so
 /// single-letter shortcuts such as `j`/`k` must leave them to typing.
-fn focused_text_input() -> bool {
+pub(crate) fn focused_text_input() -> bool {
     anti_webui::core::tree::with_doc(|document| {
         document
             .state

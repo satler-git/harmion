@@ -1,12 +1,16 @@
 //! The `Ctrl+K` → 「設定」 modal (design.md §4.3 / settings.elyx).
 //!
-//! Settings live on the single `folio-settings` Content as `user.*` attributes.
-//! The modal keeps only transient UI state; every change is saved immediately
-//! and the modal has no save button.
+//! Settings live on standalone `harmion-settings` Contents and are resolved by
+//! the server. The modal keeps only transient UI state; every change is saved
+//! immediately and the modal has no save button.
 
 use super::*;
-use crate::folio::{FolioState, focused_editor_in_preedit};
+use crate::folio::{FolioState, focused_editor_in_preedit, focused_text_input};
 use crate::folio_theme::*;
+use harmion_wiki_core::harmion_settings::{
+    FOLIO_DAILY_TEMPLATE, FOLIO_HOME_SORT, FOLIO_NEW_PAGE_TEMPLATE, HARMION_DAY_START,
+    HARMION_TIMEZONE, ResolvedSettings,
+};
 
 const PANEL_WIDTH: f32 = 640.0;
 const PANEL_TOP: f32 = 180.0;
@@ -20,15 +24,13 @@ const PICKER_MAX_HEIGHT: f32 = PICKER_ITEM_HEIGHT * 8.0;
 pub(crate) enum TemplateField {
     Daily,
     NewPage,
-    DailyStartHour,
 }
 
 impl TemplateField {
     fn setting_key(self) -> &'static str {
         match self {
-            Self::Daily => "daily-template",
-            Self::NewPage => "new-page-template",
-            Self::DailyStartHour => "daily-day-start-hour",
+            Self::Daily => FOLIO_DAILY_TEMPLATE,
+            Self::NewPage => FOLIO_NEW_PAGE_TEMPLATE,
         }
     }
 
@@ -36,7 +38,6 @@ impl TemplateField {
         match self {
             Self::Daily => "デイリー",
             Self::NewPage => "新規ページ",
-            Self::DailyStartHour => "デイリーの開始時刻",
         }
     }
 
@@ -44,7 +45,6 @@ impl TemplateField {
         match self {
             Self::Daily => "デイリーのテンプレート",
             Self::NewPage => "新規ページのテンプレート",
-            Self::DailyStartHour => "デイリーの開始時刻",
         }
     }
 
@@ -52,19 +52,37 @@ impl TemplateField {
         match self {
             Self::Daily => ui.daily_select,
             Self::NewPage => ui.new_page_select,
-            Self::DailyStartHour => ui.day_start_select,
         }
     }
 }
 
-const DAY_START_OPTIONS: std::ops::RangeInclusive<u8> = 0..=6;
-
-fn day_start_hour_value(state: &FolioState) -> u8 {
-    harmion_wiki_core::daily_start_hour(state.settings_value("daily-day-start-hour").as_deref())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTextField {
+    Timezone,
+    DayStart,
 }
 
-fn day_start_label(hour: u8) -> String {
-    format!("{hour}:00")
+impl SettingsTextField {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Timezone => HARMION_TIMEZONE,
+            Self::DayStart => HARMION_DAY_START,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Timezone => "タイムゾーン",
+            Self::DayStart => "デイリーの開始時刻",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Timezone => "Asia/Tokyo",
+            Self::DayStart => "00:00",
+        }
+    }
 }
 
 /// Transient UI state of the settings modal for one window.
@@ -76,23 +94,42 @@ pub(crate) struct SettingsUi {
     /// Window-logical anchor (left, top) of the open template menu.
     pub(crate) menu_anchor: Signal<Option<(f32, f32)>>,
     pub(crate) error: Signal<Option<String>>,
+    pub(crate) timezone_draft: Signal<String>,
+    pub(crate) day_start_draft: Signal<String>,
+    pub(crate) timezone_input: NodeRef,
+    pub(crate) day_start_input: NodeRef,
     pub(crate) daily_select: NodeRef,
     pub(crate) new_page_select: NodeRef,
-    pub(crate) day_start_select: NodeRef,
 }
 
 impl SettingsUi {
-    pub(crate) fn new() -> Self {
-        Self {
+    pub(crate) fn new(resolved: ResolvedSettings) -> Self {
+        let ui = Self {
             open: signal(false),
             overlay: node_ref(),
             picker: signal(None),
             menu_anchor: signal(None),
             error: signal(None),
+            timezone_draft: signal(String::new()),
+            day_start_draft: signal(String::new()),
+            timezone_input: node_ref(),
+            day_start_input: node_ref(),
             daily_select: node_ref(),
             new_page_select: node_ref(),
-            day_start_select: node_ref(),
-        }
+        };
+        ui.sync_drafts(&resolved);
+        ui
+    }
+
+    pub(crate) fn sync_drafts(&self, resolved: &ResolvedSettings) {
+        self.timezone_draft
+            .set(resolved.timezone.clone().unwrap_or_default());
+        self.day_start_draft.set(
+            resolved
+                .day_start
+                .map(|day_start| day_start.format())
+                .unwrap_or_default(),
+        );
     }
 
     pub(crate) fn close_picker(&self) {
@@ -126,7 +163,7 @@ fn select_template(state: &FolioState, field: TemplateField, value: Option<&str>
     let result = if state.settings_value(key).as_deref() == value {
         Ok(())
     } else {
-        state.set_user_setting(key, value)
+        state.update_setting(key, value)
     };
     state.settings.close_picker();
     match result {
@@ -136,10 +173,6 @@ fn select_template(state: &FolioState, field: TemplateField, value: Option<&str>
 }
 
 fn current_template_label(state: &FolioState, field: TemplateField) -> (Option<String>, String) {
-    if field == TemplateField::DailyStartHour {
-        let hour = day_start_hour_value(state);
-        return (Some(hour.to_string()), day_start_label(hour));
-    }
     let current = state.settings_value(field.setting_key());
     let templates = state.settings_template_options();
     let label = current
@@ -155,6 +188,77 @@ fn current_template_label(state: &FolioState, field: TemplateField) -> (Option<S
         .or_else(|| current.clone())
         .unwrap_or_else(|| "なし".to_owned());
     (current, label)
+}
+
+fn commit_text_setting(state: &FolioState, field: SettingsTextField) {
+    let draft = match field {
+        SettingsTextField::Timezone => state.settings.timezone_draft.get_untracked(),
+        SettingsTextField::DayStart => state.settings.day_start_draft.get_untracked(),
+    };
+    let trimmed = draft.trim();
+    let value = (!trimmed.is_empty()).then_some(trimmed);
+    match state.update_setting(field.key(), value) {
+        Ok(()) => {
+            state.settings.sync_drafts(&state.resolved_settings());
+            state.settings.error.set(None);
+        }
+        Err(message) => state.settings.error.set(Some(message)),
+    }
+}
+
+fn setting_text_input(state: &FolioState, field: SettingsTextField) -> View {
+    let draft = match field {
+        SettingsTextField::Timezone => state.settings.timezone_draft,
+        SettingsTextField::DayStart => state.settings.day_start_draft,
+    };
+    let node = match field {
+        SettingsTextField::Timezone => state.settings.timezone_input,
+        SettingsTextField::DayStart => state.settings.day_start_input,
+    };
+    let input_state = state.clone();
+    let key_state = state.clone();
+    text_input()
+        .value(draft)
+        .node_ref(node)
+        .select_text()
+        .w(SELECT_WIDTH)
+        .h(SELECT_HEIGHT)
+        .px(10.0_f32)
+        .flex_none()
+        .bg(BG)
+        .border(1.0_f32)
+        .border_color(CONTROL_BORDER)
+        .rounded(6.0_f32)
+        .font_family(sans())
+        .text_size(TYPE_SMALL)
+        .text_color(TEXT)
+        .caret_color(CARET)
+        .placeholder(field.placeholder())
+        .on_input(move |text| {
+            match field {
+                SettingsTextField::Timezone => {
+                    input_state.settings.timezone_draft.set(text.to_owned())
+                }
+                SettingsTextField::DayStart => {
+                    input_state.settings.day_start_draft.set(text.to_owned())
+                }
+            };
+        })
+        .on_key_down(move |event| {
+            if focused_editor_in_preedit() {
+                return;
+            }
+            if event.key == Key::Named(NamedKey::Enter) {
+                event.prevent_default();
+                event.stop_propagation();
+                commit_text_setting(&key_state, field);
+            } else if event.key == Key::Named(NamedKey::Escape) {
+                event.prevent_default();
+                event.stop_propagation();
+                key_state.close_settings();
+            }
+        })
+        .into_view()
 }
 
 fn template_select(state: &FolioState, field: TemplateField) -> Div {
@@ -230,9 +334,6 @@ fn template_menu(state: &FolioState, window_width: Signal<f32>) -> View {
     } else {
         anchor_x
     };
-    if field == TemplateField::DailyStartHour {
-        return day_start_menu(state, field, left, anchor_y);
-    }
     let templates = state.settings_template_options();
     let current = state.settings_value(field.setting_key());
     let none_selected = current.is_none();
@@ -346,76 +447,6 @@ fn template_menu(state: &FolioState, window_width: Signal<f32>) -> View {
         .into_view()
 }
 
-fn day_start_menu(state: &FolioState, field: TemplateField, left: f32, anchor_y: f32) -> View {
-    let current = day_start_hour_value(state);
-    let mut items = div().w_full().flex().flex_col();
-    for hour in DAY_START_OPTIONS {
-        let selected = current == hour;
-        let click_state = state.clone();
-        let value = hour.to_string();
-        let label = day_start_label(hour);
-        let mut row = div()
-            .w_full()
-            .h(PICKER_ITEM_HEIGHT)
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(8.0_f32)
-            .px(10.0_f32)
-            .rounded(6.0_f32)
-            .cursor(CursorIcon::Pointer)
-            .access({
-                let label = label.clone();
-                move |access| access.role(Role::Button).label(label.clone())
-            })
-            .hover(|style| style.bg(SURFACE_HOVER))
-            .on_click(move |event| {
-                event.stop_propagation();
-                select_template(&click_state, field, Some(value.as_str()));
-            })
-            .child(
-                text(label)
-                    .font_family(sans())
-                    .text_size(TYPE_SMALL)
-                    .text_color(TEXT)
-                    .whitespace_nowrap(),
-            );
-        if selected {
-            row = row
-                .bg(SURFACE_HOVER)
-                .child(icon(icons::CHECK, 14.0_f32).text_color(ACCENT));
-        }
-        items = items.child(row);
-    }
-    div()
-        .absolute()
-        .left(left)
-        .top(anchor_y)
-        .z_index(80)
-        .w(SELECT_WIDTH)
-        .flex()
-        .flex_col()
-        .bg(ELEVATED)
-        .border(1.0_f32)
-        .border_color(HAIRLINE_STRONG)
-        .rounded(8.0_f32)
-        .shadow(BoxShadow {
-            offset_x: 0.0_f32,
-            offset_y: 12.0_f32,
-            blur: 32.0_f32,
-            spread: 0.0_f32,
-            color: Color::from_rgba(0x000000a0),
-            inset: false,
-        })
-        .overflow_clip()
-        .p(4.0_f32)
-        .on_click(|event| event.stop_propagation())
-        .child(items)
-        .into_view()
-}
-
 fn home_sort_control(state: &FolioState) -> Div {
     let mut segment = div()
         .h(32.0_f32)
@@ -464,12 +495,13 @@ fn home_sort_control(state: &FolioState) -> Div {
             .on_click(move |event| {
                 event.stop_propagation();
                 click_state.settings.close_picker();
-                let result =
-                    if click_state.settings_value("home-sort").as_deref() == Some(click_value) {
-                        Ok(())
-                    } else {
-                        click_state.set_user_setting("home-sort", Some(click_value))
-                    };
+                let result = if click_state.settings_value(FOLIO_HOME_SORT).as_deref()
+                    == Some(click_value)
+                {
+                    Ok(())
+                } else {
+                    click_state.update_setting(FOLIO_HOME_SORT, Some(click_value))
+                };
                 match result {
                     Ok(()) => click_state.settings.error.set(None),
                     Err(message) => click_state.settings.error.set(Some(message)),
@@ -485,12 +517,13 @@ fn home_sort_control(state: &FolioState) -> Div {
                     event.prevent_default();
                     event.stop_propagation();
                     key_state.settings.close_picker();
-                    let result =
-                        if key_state.settings_value("home-sort").as_deref() == Some(key_value) {
-                            Ok(())
-                        } else {
-                            key_state.set_user_setting("home-sort", Some(key_value))
-                        };
+                    let result = if key_state.settings_value(FOLIO_HOME_SORT).as_deref()
+                        == Some(key_value)
+                    {
+                        Ok(())
+                    } else {
+                        key_state.update_setting(FOLIO_HOME_SORT, Some(key_value))
+                    };
                     match result {
                         Ok(()) => key_state.settings.error.set(None),
                         Err(message) => key_state.settings.error.set(Some(message)),
@@ -630,16 +663,21 @@ pub(crate) fn settings_view(
             template_select(state, TemplateField::NewPage),
         ));
 
-    let daily_section = div()
+    let date_section = div()
         .w_full()
         .flex_none()
         .flex()
         .flex_col()
         .gap(10.0_f32)
         .mb(20.0_f32)
+        .child(section_label("日時"))
         .child(setting_row(
-            TemplateField::DailyStartHour.item_label(),
-            template_select(state, TemplateField::DailyStartHour),
+            SettingsTextField::Timezone.label(),
+            setting_text_input(state, SettingsTextField::Timezone),
+        ))
+        .child(setting_row(
+            SettingsTextField::DayStart.label(),
+            setting_text_input(state, SettingsTextField::DayStart),
         ));
 
     let divider = || {
@@ -670,7 +708,7 @@ pub(crate) fn settings_view(
         .child(error)
         .child(template_section)
         .child(divider())
-        .child(daily_section)
+        .child(date_section)
         .child(divider())
         .child(home_section);
 
@@ -716,6 +754,13 @@ pub(crate) fn settings_view(
         })
         .on_key_down(move |event| {
             if focused_editor_in_preedit() {
+                return;
+            }
+            if focused_text_input() {
+                if event.key == Key::Named(NamedKey::Tab) {
+                    event.prevent_default();
+                    event.stop_propagation();
+                }
                 return;
             }
             event.prevent_default();

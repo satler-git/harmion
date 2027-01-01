@@ -22,13 +22,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -43,6 +47,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -51,6 +56,8 @@ import androidx.compose.ui.window.Dialog
 import com.mikepenz.aboutlibraries.ui.compose.android.produceLibraries
 import com.mikepenz.aboutlibraries.ui.compose.m3.LibrariesContainer
 import com.mikepenz.aboutlibraries.ui.compose.variant.LibraryDetailMode
+import org.harmion.sdk.parseDayStart
+import org.harmion.sdk.validateTimezone
 import java.time.format.DateTimeFormatter
 
 @Composable
@@ -213,6 +220,8 @@ internal fun SettingsScreen(
     state: FolioViewModel.State,
     onBack: () -> Unit,
     onSelectDaily: (String?) -> Unit,
+    onSetTimezone: (String?) -> Unit,
+    onSetDayStart: (String?) -> Unit,
     onListContinuation: (Boolean) -> Unit,
     onSelectTextSize: (BodyTextSize) -> Unit,
     onLinkTrace: (Boolean) -> Unit,
@@ -221,6 +230,7 @@ internal fun SettingsScreen(
 ) {
     var picker by remember { mutableStateOf(false) }
     var textSizePicker by remember { mutableStateOf(false) }
+    val settings = state.resolvedSettings
     Column(modifier = Modifier.fillMaxSize().background(FolioColors.Surface).safeDrawingPadding()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
@@ -247,7 +257,7 @@ internal fun SettingsScreen(
                 SettingsRow(
                     title = stringResource(R.string.settings_daily_template),
                     value =
-                        state.dailyTemplateId?.let { state.index.page(it)?.title }
+                        settings.folioDailyTemplate?.let { state.index.page(it)?.title }
                             ?: stringResource(R.string.action_none),
                 ) { picker = true }
                 DropdownMenu(
@@ -296,6 +306,25 @@ internal fun SettingsScreen(
                     }
                 }
             }
+            SettingsSectionLabel(R.string.settings_section_time)
+            SettingsValueRow(
+                title = stringResource(R.string.settings_timezone),
+                value = settings.timezone ?: stringResource(R.string.settings_timezone_default),
+                initial = settings.timezone.orEmpty(),
+                error = stringResource(R.string.settings_timezone_invalid),
+                validate = ::validateTimezone,
+                onSave = onSetTimezone,
+            )
+            SettingsValueRow(
+                title = stringResource(R.string.settings_day_start),
+                value =
+                    settings.dayStart?.format()
+                        ?: stringResource(R.string.settings_day_start_default),
+                initial = settings.dayStart?.format().orEmpty(),
+                error = stringResource(R.string.settings_day_start_invalid),
+                validate = { parseDayStart(it) != null },
+                onSave = onSetDayStart,
+            )
             SettingsSectionLabel(R.string.settings_section_display)
             Box {
                 SettingsRow(
@@ -346,6 +375,61 @@ internal fun SettingsScreen(
             Spacer(Modifier.height(24.dp))
         }
     }}
+
+@Composable
+private fun SettingsValueRow(
+    title: String,
+    value: String,
+    initial: String,
+    error: String,
+    validate: (String) -> Boolean,
+    onSave: (String?) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    SettingsRow(title = title, value = value) { open = true }
+    if (open) {
+        var text by remember { mutableStateOf(initial) }
+        val trimmed = text.trim()
+        val valid = trimmed.isEmpty() || validate(trimmed)
+        AlertDialog(
+            onDismissRequest = { open = false },
+            title = { Text(title) },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        singleLine = true,
+                        isError = !valid,
+                        textStyle = TextStyle(color = FolioColors.OnSurface, fontSize = 15.sp),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    )
+                    if (!valid) {
+                        Text(
+                            text = error,
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onSave(trimmed.takeIf { it.isNotEmpty() })
+                        open = false
+                    },
+                    enabled = valid,
+                ) { Text(stringResource(R.string.action_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { open = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+}
 
 @Composable
 internal fun SettingsSectionLabel(@StringRes label: Int) {

@@ -113,20 +113,13 @@ pub fn missing_node_key(title: &str) -> String {
     core_missing_node_key(title)
 }
 
-/// Settings Content still resolves by ID but its title/alias must not shadow
-/// ordinary page links.
 fn content_page_ref(content: &Content) -> PageRef {
-    let content_type = if content.kinds.iter().any(|kind| kind == "folio-settings") {
-        "folio-settings".to_owned()
-    } else {
-        content.content_type.clone()
-    };
     PageRef {
         id: content.id.clone(),
         title: content.title.clone(),
         updated_at: content.updated_at,
         aliases: content.aliases.clone(),
-        content_type,
+        content_type: content.content_type.clone(),
         created_at: content.created_at,
     }
 }
@@ -578,21 +571,15 @@ mod tests {
         let mut snippet = content("s", "snippet", "Shared", "");
         snippet.aliases = vec!["SnippetAlias".to_owned()];
         let attachment = content("att", "attachment", "Image", "");
-        let mut settings = content("settings", "page", "Folio 設定", "");
-        settings.kinds = vec!["wiki".to_owned(), "folio-settings".to_owned()];
-        settings.aliases = vec!["SettingsAlias".to_owned()];
-        let map = contents(vec![page, snippet, attachment, settings]);
+        let map = contents(vec![page, snippet, attachment]);
         let resolver = LinkResolver::new(&map);
 
         assert_eq!(resolver.resolve("Shared").unwrap().id, "p");
         assert_eq!(resolver.resolve("PageAlias").unwrap().id, "p");
         assert!(resolver.resolve("SnippetAlias").is_none());
         assert!(resolver.resolve("Image").is_none());
-        assert!(resolver.resolve("Folio 設定").is_none());
-        assert!(resolver.resolve("SettingsAlias").is_none());
         assert_eq!(resolver.resolve("s").unwrap().id, "s");
         assert_eq!(resolver.resolve("id:att").unwrap().id, "att");
-        assert_eq!(resolver.resolve("settings").unwrap().id, "settings");
     }
 
     #[test]

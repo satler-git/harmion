@@ -5,6 +5,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Instant
+import java.time.ZoneId
 
 class PageChromeTest {
     private fun page(
@@ -75,5 +77,22 @@ class PageChromeTest {
         val link = outgoingLinks(index, index.page("a")!!).single()
         assertNull(link.page)
         assertFalse(link.creatable)
+    }
+
+    @Test
+    fun `timestamps format in the configured timezone`() {
+        val micros =
+            Instant.parse("2024-01-01T00:00:00Z").let {
+                it.epochSecond * 1_000_000L + it.nano / 1_000L
+            }
+        val tokyo = ZoneId.of("Asia/Tokyo")
+        val losAngeles = ZoneId.of("America/Los_Angeles")
+        assertEquals("1月1日", dayLabel(micros, tokyo))
+        assertEquals("1/1", shortDateLabel(micros, tokyo))
+        assertEquals("2024年1月", monthLabel(micros, tokyo))
+        assertEquals("12月31日", dayLabel(micros, losAngeles))
+        assertEquals("12/31", shortDateLabel(micros, losAngeles))
+        assertEquals("2023年12月", monthLabel(micros, losAngeles))
+        assertEquals("", dayLabel(0, tokyo))
     }
 }

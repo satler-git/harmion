@@ -483,10 +483,18 @@ internal fun FolioViewModel.create(
 internal fun FolioViewModel.createFromTemplate(templateId: String, title: String) {
     val template = _state.value.index.page(templateId) ?: return
     val parsed = coreParseTemplate(template.body)
-    val today = dailyToday(_state.value.pages)
+    val settings = _state.value.resolvedSettings
+    val now = nowMicros()
+    val today = dailyToday(settings, now)
     createSaving(
         title = title,
-        body = renderTemplate(parsed.body, title.trim(), today, templateNowString(today, today)),
+        body =
+            renderTemplate(
+                parsed.body,
+                title.trim(),
+                today,
+                templateNowString(today, today, settings, now),
+            ),
         userAttributes = parsed.attributes.associate { it.key to it.value },
     )
 }

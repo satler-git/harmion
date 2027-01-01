@@ -41,7 +41,9 @@ import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.PreloadedSubscription
 import org.harmion.sdk.Requests
+import org.harmion.sdk.ResolvedSettings
 import org.harmion.sdk.SaveResult
+import org.harmion.sdk.FOLIO_DAILY_TEMPLATE
 import java.time.LocalDate
 import org.json.JSONObject
 
@@ -128,7 +130,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val searchFailed: Boolean = false,
         val searchNeedsCreate: Boolean = false,
         val searchReturn: SearchReturn? = null,
-        val dailyTemplateId: String? = null,
+        val resolvedSettings: ResolvedSettings = ResolvedSettings(),
         val listContinuation: Boolean = true,
         val textSize: BodyTextSize = BodyTextSize.Medium,
         val linkTrace: Boolean = false,
@@ -204,10 +206,12 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
     internal val pendingCreates = mutableMapOf<String, PendingCreate>()
     /** Pages deleted here; a snapshot captured before the delete must not revive them. */
     internal val recentlyDeleted = mutableMapOf<String, Long>()
-    /** A local daily-template choice that the cluster has not confirmed yet. */
-    internal var dailyTemplateDirty = false
-    internal var pendingDailyTemplate: String? = null
-    internal var dailyTemplateSyncJob: Job? = null
+    /** Local settings edits the cluster has not confirmed yet, keyed by `namespace.key`. */
+    internal val pendingSettings = mutableMapOf<String, PendingSetting>()
+    /** Serializes settings reads and writes so a stale read cannot undo a local write. */
+    internal val settingsMutex = Mutex()
+    internal var settingsSyncJob: Job? = null
+    internal var settingsRefreshJob: Job? = null
     /** A body write whose receipt was lost; the next save must resolve it first. */
     internal val unresolvedBodyWrites = mutableMapOf<String, UnresolvedBodyWrite>()
     internal var backgrounded = false
@@ -253,7 +257,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
         val drafts: Map<String, Draft>,
         val recentIds: List<String>,
         val frecency: Map<String, Visit>,
-        val dailyTemplateId: String?,
+        val dailyTemplate: String?,
         val listContinuation: Boolean,
         val textSize: BodyTextSize,
         val linkTrace: Boolean,
@@ -279,7 +283,7 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                     drafts = loadedDrafts,
                     recentIds = recents.load(),
                     frecency = recents.loadVisits(),
-                    dailyTemplateId = settingsStore.dailyTemplate(),
+                    dailyTemplate = settingsStore.dailyTemplate(),
                     listContinuation = settingsStore.listContinuation(),
                     textSize = settingsStore.textSize(),
                     linkTrace = settingsStore.linkTrace(),
@@ -296,7 +300,12 @@ class FolioViewModel(app: Application) : AndroidViewModel(app) {
                 frecency = loaded.frecency,
                 // Fill a setting only while it still holds its default; a change
                 // made during the load must win over the persisted value.
-                dailyTemplateId = if (dailyTemplateDirty) current.dailyTemplateId else loaded.dailyTemplateId,
+                resolvedSettings =
+                    if (FOLIO_DAILY_TEMPLATE in pendingSettings) {
+                        current.resolvedSettings
+                    } else {
+                        current.resolvedSettings.copy(folioDailyTemplate = loaded.dailyTemplate)
+                    },
                 listContinuation = if (current.listContinuation) loaded.listContinuation else current.listContinuation,
                 textSize = if (current.textSize == BodyTextSize.Medium) loaded.textSize else current.textSize,
                 linkTrace = if (!current.linkTrace) loaded.linkTrace else current.linkTrace,
