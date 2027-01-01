@@ -33,15 +33,17 @@ use crate::syntax;
 use crate::ui::icon;
 use anti_webui::prelude::*;
 use harmion_wiki_core::{
-    BlockKind, CodeBlock, ColumnPosition, CompletionPart, CompletionTrigger, Document, Embed,
+    BlockKind, CodeBlock, ColumnPosition, CompletionPart, CompletionTrigger, Document, Edit, Embed,
     GUIDE_DASH_OFF, GUIDE_DASH_ON, InlineKind, KeyInput, LinkCompletionCandidate, LinkTarget,
     ListMarker, RowPosition, TableBlock, TableCell, TableCellPos, completion_patch,
-    completion_trigger_at, context_for, delete_table_column, delete_table_row, embed_removal_range,
-    evaluate as evaluate_edit_rule, hidden_line_indices, indent_guides, inline_elements,
-    inline_spans, insert_table_column, insert_table_row, is_rule_key, line_index_of,
-    parse_document, parse_markdown_table, rank_link_candidates, retain_folds, reveal_folds,
-    table_column_width_ratios, task_item_at, toggle_fold, toggle_task_at, unescape_table_cell,
-    update_table_cell, visible_list_controls,
+    completion_trigger_at, context_for, cycle_task_at, delete_table_column, delete_table_row,
+    embed_removal_range, evaluate as evaluate_edit_rule, fold_range, foldable_outline_starts,
+    hidden_line_indices, indent_guides, indent_selection_with_folds, inline_elements, inline_spans,
+    insert_table_column, insert_table_row, is_rule_key, line_index_of,
+    move_outline_item_with_folds, outline_item_at, outline_parent_at, parse_document,
+    parse_markdown_table, rank_link_candidates, remap_folds_across_edit, retain_folds,
+    reveal_folds, table_column_width_ratios, task_item_at, toggle_fold, toggle_task_at,
+    unescape_table_cell, update_table_cell, visible_list_controls,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -1263,7 +1265,9 @@ pub(crate) fn editor_view(
             };
             if let Some(fold_signal) = edit_folds {
                 let current = fold_signal.get_untracked();
-                let mapped = map_folds_after_edit(&current, edit);
+                let previous = auto_source.get_untracked();
+                let mapped = remap_folds_across_edit(&previous, &text, &current)
+                    .unwrap_or_else(|| map_folds_after_edit(&current, edit));
                 let next = retain_folds(&text, &mapped);
                 if next != current {
                     fold_signal.set(next);
@@ -1274,6 +1278,7 @@ pub(crate) fn editor_view(
         let edit_editor = editor;
         let edit_folds = folded;
         let edit_completion = completion.clone();
+        let auto_source = source;
         editor_widget = editor_widget.on_edit(move |edit| {
             if let Some(binding) = &edit_completion {
                 binding.ui.armed.set(true);
@@ -1283,7 +1288,9 @@ pub(crate) fn editor_view(
             };
             if let Some(fold_signal) = edit_folds {
                 let current = fold_signal.get_untracked();
-                let mapped = map_folds_after_edit(&current, edit);
+                let previous = auto_source.get_untracked();
+                let mapped = remap_folds_across_edit(&previous, &text, &current)
+                    .unwrap_or_else(|| map_folds_after_edit(&current, edit));
                 let next = retain_folds(&text, &mapped);
                 if next != current {
                     fold_signal.set(next);
@@ -1528,10 +1535,22 @@ pub(crate) fn editor_view(
                     return;
                 }
             }
+            if move_outline_key(editor, host, folded, event) {
+                return;
+            }
             if skip_fold_motion(editor, host, folded, event) {
                 return;
             }
+            if fold_shortcut_key(editor, host, folded, event) {
+                return;
+            }
             if toggle_task_key(editor, host, event) {
+                return;
+            }
+            if cycle_task_key(editor, host, folded, event) {
+                return;
+            }
+            if indent_outline_key(editor, host, folded, event) {
                 return;
             }
             if apply_edit_rules(editor, host, event) {
@@ -1574,7 +1593,7 @@ fn skip_fold_motion(
     let Some(folded) = folded else {
         return false;
     };
-    if event.is_default_prevented() || event.modifiers.line() {
+    if event.is_default_prevented() || event.modifiers.line() || event.modifiers.alt {
         return false;
     }
     let down = match event.key {
@@ -2224,7 +2243,11 @@ fn toggle_task_key(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) -> b
     if event.is_default_prevented() {
         return false;
     }
-    if !(event.modifiers.primary() && event.key == Key::Named(NamedKey::Enter)) {
+    if !(event.modifiers.primary()
+        && !event.modifiers.shift
+        && !event.modifiers.alt
+        && event.key == Key::Named(NamedKey::Enter))
+    {
         return false;
     }
     let Some(host_id) = host.get() else {
@@ -2247,6 +2270,360 @@ fn toggle_task_key(editor: EditorRef, host: NodeRef, event: &KeyboardEvent) -> b
     };
     event.prevent_default();
     editor.replace_and_select(range, if checked { "x" } else { " " }, anchor, focus);
+    true
+}
+
+fn host_is_focused(host: NodeRef) -> bool {
+    let Some(host_id) = host.get() else {
+        return false;
+    };
+    anti_webui::core::tree::with_doc(|d| d.state.focused) == Some(host_id)
+}
+
+fn editor_edit_state(editor: EditorRef) -> Option<(String, usize, usize, bool, bool)> {
+    editor.with(|e| {
+        (
+            e.text.to_string(),
+            e.anchor,
+            e.focus,
+            e.preedit.is_some(),
+            e.read_only,
+        )
+    })
+}
+
+fn line_start_offset(text: &str, offset: usize) -> usize {
+    let at = offset.min(text.len());
+    text[..at].rfind('\n').map_or(0, |index| index + 1)
+}
+
+/// Whether any line the selection touches is a list item, including a task or
+/// ordered item.
+fn selection_touches_list(text: &str, anchor: usize, focus: usize) -> bool {
+    let start = anchor.min(focus);
+    let end = anchor.max(focus);
+    let last = if end > start && text.as_bytes().get(end - 1) == Some(&b'\n') {
+        end - 1
+    } else {
+        end
+    };
+    let mut line_start = line_start_offset(text, start);
+    loop {
+        if outline_item_at(text, line_start).is_some() {
+            return true;
+        }
+        let line_end = text[line_start..]
+            .find('\n')
+            .map_or(text.len(), |index| line_start + index);
+        if line_end >= last {
+            return false;
+        }
+        line_start = line_end + 1;
+    }
+}
+
+/// The smallest byte replacement that turns `old` into `new`, kept on UTF-8
+/// character boundaries.
+fn minimal_replacement<'a>(old: &str, new: &'a str) -> Option<(Range<usize>, &'a str)> {
+    if old == new {
+        return None;
+    }
+    let mut prefix = 0;
+    let mut old_chars = old.chars();
+    let mut new_chars = new.chars();
+    loop {
+        match (old_chars.next(), new_chars.next()) {
+            (Some(a), Some(b)) if a == b => prefix += a.len_utf8(),
+            _ => break,
+        }
+    }
+    let mut suffix = 0;
+    let mut old_rev = old[prefix..].chars().rev();
+    let mut new_rev = new[prefix..].chars().rev();
+    loop {
+        match (old_rev.next(), new_rev.next()) {
+            (Some(a), Some(b)) if a == b => suffix += a.len_utf8(),
+            _ => break,
+        }
+    }
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    Some((prefix..old_end, &new[prefix..new_end]))
+}
+
+/// Applies a core edit as one undoable replace. When `folds` is given, the
+/// already-remapped fold starts replace the interim mapping done by `on_edit`.
+fn apply_core_edit(
+    editor: EditorRef,
+    old_text: &str,
+    edit: &Edit,
+    folds: Option<(Signal<Vec<usize>>, Vec<usize>)>,
+) {
+    let Some((range, replacement)) = minimal_replacement(old_text, &edit.text) else {
+        return;
+    };
+    editor.replace_and_select(range, replacement, edit.start, edit.end);
+    if let Some((fold_signal, folds)) = folds
+        && fold_signal.get_untracked() != folds
+    {
+        fold_signal.set(folds);
+        editor.redecorate();
+    }
+}
+
+/// The deepest visible folded item whose subtree contains `offset`.
+fn visible_fold_ancestor_start(
+    text: &str,
+    folds: &[usize],
+    hidden: &BTreeSet<usize>,
+    offset: usize,
+) -> Option<usize> {
+    let mut found = None;
+    for &start in folds {
+        if hidden.contains(&line_index_of(text, start)) {
+            continue;
+        }
+        let Some(item) = outline_item_at(text, start) else {
+            continue;
+        };
+        if item.start != start {
+            continue;
+        }
+        let Some((_, end)) = fold_range(text, &item) else {
+            continue;
+        };
+        if offset > item.end && offset <= end {
+            found = Some(start);
+        }
+    }
+    found
+}
+
+fn apply_fold_state(
+    editor: EditorRef,
+    text: &str,
+    fold_signal: Signal<Vec<usize>>,
+    next: Vec<usize>,
+    anchor: usize,
+    focus: usize,
+    fallback_owner: Option<usize>,
+) {
+    if !next.is_empty() {
+        let hidden: BTreeSet<usize> = hidden_line_indices(text, &next).into_iter().collect();
+        let anchor_hidden = hidden.contains(&line_index_of(text, anchor));
+        let focus_hidden = hidden.contains(&line_index_of(text, focus));
+        if anchor_hidden || focus_hidden {
+            let from = if focus_hidden { focus } else { anchor };
+            let target = visible_fold_ancestor_start(text, &next, &hidden, from).or_else(|| {
+                fallback_owner.filter(|owner| !hidden.contains(&line_index_of(text, *owner)))
+            });
+            if let Some(target) = target {
+                editor.select(target, target);
+            }
+        }
+    }
+    if fold_signal.get_untracked() != next {
+        fold_signal.set(next);
+        editor.redecorate();
+    }
+}
+
+/// `Alt+↑/↓` moves the item on the caret's line, together with its subtree,
+/// one sibling up or down. Handled before `skip_fold_motion` so Alt never
+/// becomes a vertical caret move or a hidden-row skip.
+fn move_outline_key(
+    editor: EditorRef,
+    host: NodeRef,
+    folded: Option<Signal<Vec<usize>>>,
+    event: &KeyboardEvent,
+) -> bool {
+    if event.is_default_prevented() {
+        return false;
+    }
+    let m = event.modifiers;
+    if !m.alt || m.primary() || m.shift || m.logo {
+        return false;
+    }
+    let up = match event.key {
+        Key::Named(NamedKey::ArrowUp) => true,
+        Key::Named(NamedKey::ArrowDown) => false,
+        _ => return false,
+    };
+    let Some(fold_signal) = folded else {
+        return false;
+    };
+    if !host_is_focused(host) {
+        return false;
+    }
+    let Some((text, anchor, focus, preedit, read_only)) = editor_edit_state(editor) else {
+        return false;
+    };
+    if preedit || read_only {
+        return false;
+    }
+    event.prevent_default();
+    let start = anchor.min(focus);
+    let end = anchor.max(focus);
+    let current = fold_signal.get_untracked();
+    if let Some((mut edit, folds)) = move_outline_item_with_folds(&text, start, end, up, &current) {
+        if anchor > focus {
+            std::mem::swap(&mut edit.start, &mut edit.end);
+        }
+        apply_core_edit(editor, &text, &edit, Some((fold_signal, folds)));
+    }
+    true
+}
+
+/// `Ctrl+.` toggles the current or enclosing foldable item; `Ctrl+Shift+.`
+/// folds every foldable item or unfolds all of them.
+fn fold_shortcut_key(
+    editor: EditorRef,
+    host: NodeRef,
+    folded: Option<Signal<Vec<usize>>>,
+    event: &KeyboardEvent,
+) -> bool {
+    if event.is_default_prevented() {
+        return false;
+    }
+    let m = event.modifiers;
+    let toggle = m.primary() && !m.alt && !m.shift && event.key.is_char('.');
+    let all =
+        m.primary() && !m.alt && m.shift && (event.key.is_char('.') || event.key.is_char('>'));
+    if !toggle && !all {
+        return false;
+    }
+    let Some(fold_signal) = folded else {
+        return false;
+    };
+    if !host_is_focused(host) {
+        return false;
+    }
+    let Some((text, anchor, focus, preedit, read_only)) = editor_edit_state(editor) else {
+        return false;
+    };
+    if preedit || read_only {
+        return false;
+    }
+    event.prevent_default();
+    if event.repeat {
+        return true;
+    }
+    let current = fold_signal.get_untracked();
+    if toggle {
+        let Some(owner) = outline_parent_at(&text, focus) else {
+            return true;
+        };
+        let next = toggle_fold(&text, &current, owner);
+        if next != current {
+            apply_fold_state(editor, &text, fold_signal, next, anchor, focus, Some(owner));
+        }
+    } else {
+        let next = if current.is_empty() {
+            foldable_outline_starts(&text)
+        } else {
+            Vec::new()
+        };
+        if next != current {
+            apply_fold_state(editor, &text, fold_signal, next, anchor, focus, None);
+        }
+    }
+    true
+}
+
+/// `Ctrl+Shift+L` cycles the caret line's bullet through plain bullet,
+/// unchecked task and checked task.
+fn cycle_task_key(
+    editor: EditorRef,
+    host: NodeRef,
+    folded: Option<Signal<Vec<usize>>>,
+    event: &KeyboardEvent,
+) -> bool {
+    if event.is_default_prevented() {
+        return false;
+    }
+    let m = event.modifiers;
+    if !(m.primary() && m.shift && !m.alt && event.key.is_char('l')) {
+        return false;
+    }
+    if folded.is_none() || !host_is_focused(host) {
+        return false;
+    }
+    let Some((text, anchor, focus, preedit, read_only)) = editor_edit_state(editor) else {
+        return false;
+    };
+    if preedit || read_only {
+        return false;
+    }
+    event.prevent_default();
+    let Some(mut edit) = cycle_task_at(&text, focus) else {
+        return true;
+    };
+    if anchor != focus {
+        let Some((range, replacement)) = minimal_replacement(&text, &edit.text) else {
+            return true;
+        };
+        let map = |offset: usize| -> usize {
+            if range.start == range.end {
+                if offset >= range.start {
+                    offset + replacement.len()
+                } else {
+                    offset
+                }
+            } else if offset < range.start {
+                offset
+            } else if offset >= range.end {
+                offset - (range.end - range.start) + replacement.len()
+            } else {
+                range.start + (offset - range.start).min(replacement.len())
+            }
+        };
+        edit.start = map(anchor);
+        edit.end = map(focus);
+    }
+    apply_core_edit(editor, &text, &edit, None);
+    true
+}
+
+/// Tab / Shift+Tab on any list line moves the selected line or lines and their
+/// descendants one two-space level, keeping the hierarchy intact.
+fn indent_outline_key(
+    editor: EditorRef,
+    host: NodeRef,
+    folded: Option<Signal<Vec<usize>>>,
+    event: &KeyboardEvent,
+) -> bool {
+    if event.is_default_prevented() {
+        return false;
+    }
+    let m = event.modifiers;
+    if m.primary() || m.alt || m.logo || event.key != Key::Named(NamedKey::Tab) {
+        return false;
+    }
+    let Some(fold_signal) = folded else {
+        return false;
+    };
+    if !host_is_focused(host) {
+        return false;
+    }
+    let Some((text, anchor, focus, preedit, read_only)) = editor_edit_state(editor) else {
+        return false;
+    };
+    if preedit || read_only || !selection_touches_list(&text, anchor, focus) {
+        return false;
+    }
+    event.prevent_default();
+    let start = anchor.min(focus);
+    let end = anchor.max(focus);
+    let current = fold_signal.get_untracked();
+    let (mut edit, folds) =
+        indent_selection_with_folds(&text, start, end, !m.shift, "  ", &current);
+    if edit.text == text {
+        return true;
+    }
+    if anchor > focus {
+        std::mem::swap(&mut edit.start, &mut edit.end);
+    }
+    apply_core_edit(editor, &text, &edit, Some((fold_signal, folds)));
     true
 }
 

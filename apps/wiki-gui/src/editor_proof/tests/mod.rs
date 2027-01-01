@@ -8599,3 +8599,248 @@ fn checked_checkbox_checkmark_is_stroked_and_centred_in_its_box() {
         );
     });
 }
+
+#[test]
+fn tab_on_a_parent_moves_its_subtree_and_undoes_once() {
+    let proof = Proof::new();
+    let source = "- parent\n  - child\n    - grand\n- sibling\n";
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    let caret = source.find("- parent").unwrap() + 2;
+    proof.editor.select(caret, caret);
+    ui.update();
+
+    named(&mut ui, NamedKey::Tab, Modifiers::default());
+    assert_eq!(
+        proof.source.get_untracked(),
+        "  - parent\n    - child\n      - grand\n- sibling\n"
+    );
+    assert_eq!((caret + 2, caret + 2), selection(&proof));
+    assert_eq!(with_doc(|d| d.state.focused), proof.host.get());
+    press_undo(&mut ui);
+    assert_eq!(proof.source.get_untracked(), source);
+    assert_eq!(selection(&proof), (caret, caret));
+}
+
+#[test]
+fn shift_tab_on_an_indented_parent_outdents_its_subtree_and_root_is_a_consumed_no_op() {
+    let proof = Proof::new();
+    let source = "  - parent\n    - child\n- sibling\n";
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    let caret = source.find("- parent").unwrap() + 2;
+    proof.editor.select(caret, caret);
+    ui.update();
+
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    named(&mut ui, NamedKey::Tab, shift);
+    assert_eq!(
+        proof.source.get_untracked(),
+        "- parent\n  - child\n- sibling\n"
+    );
+
+    proof.source.set("- root".to_owned());
+    proof.editor.select(2, 2);
+    ui.update();
+    named(&mut ui, NamedKey::Tab, shift);
+    assert_eq!(proof.source.get_untracked(), "- root");
+    assert_eq!(selection(&proof), (2, 2));
+    assert_eq!(with_doc(|d| d.state.focused), proof.host.get());
+}
+
+#[test]
+fn multi_line_tab_indents_selected_lines_and_descendants_and_undoes_once() {
+    let proof = Proof::new();
+    let source = "- a\n- b\n  - b1\n- c\n";
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    let end = source.find("- c").unwrap();
+    proof.editor.select(0, end);
+    ui.update();
+
+    named(&mut ui, NamedKey::Tab, Modifiers::default());
+    assert_eq!(
+        proof.source.get_untracked(),
+        "  - a\n  - b\n    - b1\n- c\n"
+    );
+    press_undo(&mut ui);
+    assert_eq!(proof.source.get_untracked(), source);
+    assert_eq!(selection(&proof), (0, end));
+}
+
+#[test]
+fn alt_arrows_move_the_subtree_with_folds_and_undoes_once() {
+    let proof = Proof::new();
+    let source = "- a\n  - a1\n    - a2\n- b\n- c";
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    let a = source.find("- a").unwrap();
+    let a1 = source.find("  - a1").unwrap();
+    proof.folded.set(vec![a, a1]);
+    proof.editor.select(2, 2);
+    ui.update();
+
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    key(&mut ui, Key::Named(NamedKey::ArrowDown), None, alt);
+    let moved = "- b\n- a\n  - a1\n    - a2\n- c";
+    assert_eq!(proof.source.get_untracked(), moved);
+    let new_a = moved.find("- a").unwrap();
+    let new_a1 = moved.find("  - a1").unwrap();
+    assert_eq!(proof.folded.get_untracked(), vec![new_a, new_a1]);
+    assert_eq!(selection(&proof), (6, 6));
+    assert_eq!(displayed_rows(&proof)[2], "<block>");
+
+    press_undo(&mut ui);
+    assert_eq!(proof.source.get_untracked(), source);
+    assert_eq!(selection(&proof), (2, 2));
+    assert_eq!(proof.folded.get_untracked(), vec![a, a1]);
+
+    // The opposite direction moves a subtree above its previous sibling.
+    let upward = "- a\n- b\n  - b1\n- c\n";
+    proof.source.set(upward.to_owned());
+    let b_content = upward.find("- b").unwrap() + 2;
+    proof.editor.select(b_content, b_content);
+    proof.folded.set(Vec::new());
+    ui.update();
+    key(&mut ui, Key::Named(NamedKey::ArrowUp), None, alt);
+    assert_eq!(proof.source.get_untracked(), "- b\n  - b1\n- a\n- c\n");
+    assert_eq!(selection(&proof), (2, 2));
+}
+
+#[test]
+fn ctrl_period_toggles_the_current_or_parent_fold_and_moves_a_hidden_caret() {
+    let proof = Proof::new();
+    let source = "- parent\n  - child\n- other\n";
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    let parent = source.find("- parent").unwrap();
+    let child = source.find("  - child").unwrap();
+    proof.editor.select(child + 2, child + 2);
+    ui.update();
+
+    let period = Key::Character(".".into());
+    key(&mut ui, period.clone(), None, Modifiers::PRIMARY);
+    assert_eq!(proof.folded.get_untracked(), vec![parent]);
+    assert_eq!(selection(&proof), (parent, parent));
+    assert_eq!(displayed_rows(&proof)[1], "<block>");
+
+    key(&mut ui, period.clone(), None, Modifiers::PRIMARY);
+    assert!(proof.folded.get_untracked().is_empty());
+    key(&mut ui, period.clone(), None, Modifiers::PRIMARY);
+    assert_eq!(proof.folded.get_untracked(), vec![parent]);
+
+    // Key repeat must not flip the fold while the key is held.
+    ui.handle_event(WindowEvent::Key(KeyEvent {
+        key: period,
+        text: None,
+        modifiers: Modifiers::PRIMARY,
+        pressed: true,
+        repeat: true,
+    }));
+    ui.update();
+    assert_eq!(proof.folded.get_untracked(), vec![parent]);
+}
+
+#[test]
+fn ctrl_shift_period_folds_all_and_unfolds_all_with_dot_or_gt() {
+    let proof = Proof::new();
+    let source = "- a\n  - a1\n    - a2\n- b\n  - b1\n- c\n";
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    let b = source.find("- b").unwrap();
+    let b1 = source.find("  - b1").unwrap();
+    proof.editor.select(b1 + 2, b1 + 2);
+    ui.update();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::PRIMARY
+    };
+
+    key(&mut ui, Key::Character(".".into()), None, shift);
+    assert_eq!(
+        proof.folded.get_untracked(),
+        foldable_outline_starts(source)
+    );
+    assert_eq!(selection(&proof), (b, b));
+
+    key(&mut ui, Key::Character(">".into()), None, shift);
+    assert!(proof.folded.get_untracked().is_empty());
+    key(&mut ui, Key::Character(">".into()), None, shift);
+    assert_eq!(
+        proof.folded.get_untracked(),
+        foldable_outline_starts(source)
+    );
+    key(&mut ui, Key::Character(".".into()), None, shift);
+    assert!(proof.folded.get_untracked().is_empty());
+}
+
+#[test]
+fn ctrl_shift_l_cycles_bullet_task_states_and_undoes_once() {
+    let proof = Proof::new();
+    proof.source.set("- item\n".to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(4, 4);
+    ui.update();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::PRIMARY
+    };
+    let l = Key::Character("l".into());
+
+    key(&mut ui, l.clone(), None, shift);
+    assert_eq!(proof.source.get_untracked(), "- [ ] item\n");
+    assert_eq!(selection(&proof), (8, 8));
+    key(&mut ui, l.clone(), None, shift);
+    assert_eq!(proof.source.get_untracked(), "- [x] item\n");
+    assert_eq!(selection(&proof), (8, 8));
+    key(&mut ui, l.clone(), None, shift);
+    assert_eq!(proof.source.get_untracked(), "- item\n");
+    assert_eq!(selection(&proof), (4, 4));
+    press_undo(&mut ui);
+    assert_eq!(proof.source.get_untracked(), "- [x] item\n");
+    assert_eq!(selection(&proof), (8, 8));
+}
+
+#[test]
+fn ctrl_shift_enter_does_not_toggle_the_task() {
+    let proof = Proof::new();
+    let source = "intro\n- [ ] todo\n";
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    let at = source.find("todo").unwrap();
+    proof.editor.select(at, at);
+    ui.update();
+
+    named(
+        &mut ui,
+        NamedKey::Enter,
+        Modifiers {
+            shift: true,
+            ..Modifiers::PRIMARY
+        },
+    );
+    assert_eq!(proof.source.get_untracked(), source);
+    named(
+        &mut ui,
+        NamedKey::Enter,
+        Modifiers {
+            alt: true,
+            ..Modifiers::PRIMARY
+        },
+    );
+    assert_eq!(proof.source.get_untracked(), source);
+}

@@ -7,8 +7,8 @@
 use crate::Edit;
 use crate::document::indent_columns;
 use crate::outline_edit::{
-    OutlineEditItem, fold_range_with, hidden_line_indices_with, line_end_at, line_index_of,
-    line_start_at, outline_item_at, protected_block_lines,
+    OutlineEditItem, boundary, fold_range_with, hidden_line_indices_with, line_end_at,
+    line_index_of, line_start_at, outline_item_at, protected_block_lines,
 };
 use std::collections::BTreeSet;
 
@@ -127,6 +127,71 @@ pub fn toggle_task(text: &str, offset: usize) -> Option<Edit> {
         text: text_after,
         start: caret,
         end: caret,
+    })
+}
+
+/// Cycles the bullet or task on the line containing `offset` through three
+/// states: ordinary bullet, unchecked task, checked task, then back to an
+/// ordinary bullet. Indentation and the original `-` / `*` / `+` marker are
+/// preserved, and the caret keeps its position relative to the content.
+/// Ordered list lines and protected block lines return `None`.
+pub fn cycle_task_at(text: &str, offset: usize) -> Option<Edit> {
+    let start = line_start_at(text, offset);
+    let end = line_end_at(text, start);
+    let protected = protected_block_lines(text);
+    if protected.contains(&line_index_of(text, start)) {
+        return None;
+    }
+    let caret = boundary(text, offset).clamp(start, end);
+    if let Some(task) = parse_task_line(text, start, end) {
+        if task.checked {
+            // `- [x] ` becomes `- `: remove the checkbox and its trailing
+            // whitespace while keeping the bullet and the spacing before it.
+            let remove_start = task.checkbox_start.checked_sub(1)?;
+            let remove_end = task.marker_end;
+            let mut text_after = String::with_capacity(text.len());
+            text_after.push_str(&text[..remove_start]);
+            text_after.push_str(&text[remove_end..]);
+            let new_caret = if caret < remove_start {
+                caret
+            } else if caret >= remove_end {
+                caret - (remove_end - remove_start)
+            } else {
+                remove_start
+            };
+            return Some(Edit {
+                text: text_after,
+                start: new_caret,
+                end: new_caret,
+            });
+        }
+        // `- [ ] ` becomes `- [x] ` without changing the line length.
+        let mut text_after = String::with_capacity(text.len());
+        text_after.push_str(&text[..task.checkbox_start]);
+        text_after.push('x');
+        text_after.push_str(&text[task.checkbox_start + 1..]);
+        return Some(Edit {
+            text: text_after,
+            start: caret,
+            end: caret,
+        });
+    }
+    let item = outline_item_at(text, start)?;
+    if item.start != start || item.ordered {
+        return None;
+    }
+    // `- ` becomes `- [ ] ` at the content start, preserving the marker,
+    // indentation and any spaces between the marker and the content.
+    let insert_at = item.content_start;
+    let mut text_after = String::with_capacity(text.len() + 4);
+    text_after.push_str(&text[..insert_at]);
+    text_after.push_str("[ ] ");
+    text_after.push_str(&text[insert_at..]);
+    let new_caret = if caret >= insert_at { caret + 4 } else { caret };
+    Some(Edit {
+        text: text_after,
+        start: new_caret,
+        end: new_caret,
     })
 }
 
@@ -447,6 +512,59 @@ mod tests {
         let toggle = toggle_task_at(text, 0).unwrap();
         assert_eq!((toggle.start, toggle.end, toggle.checked), (3, 4, true));
         assert!(toggle_task(text, text.find("next").unwrap()).is_none());
+    }
+
+    #[test]
+    fn cycles_bullets_and_tasks_through_three_states_and_preserves_markers() {
+        for marker in ['-', '*', '+'] {
+            let text = format!("  {marker} item");
+            let caret = text.len();
+            let open = cycle_task_at(&text, caret).unwrap();
+            assert_eq!(open.text, format!("  {marker} [ ] item"));
+            assert_eq!((open.start, open.end), (text.len() + 4, text.len() + 4));
+            let checked = cycle_task_at(&open.text, open.start).unwrap();
+            assert_eq!(checked.text, format!("  {marker} [x] item"));
+            assert_eq!((checked.start, checked.end), (open.start, open.end));
+            let plain = cycle_task_at(&checked.text, checked.start).unwrap();
+            assert_eq!(plain.text, text);
+            assert_eq!((plain.start, plain.end), (caret, caret));
+        }
+    }
+
+    #[test]
+    fn task_cycle_preserves_the_caret_relative_to_content() {
+        let edit = cycle_task_at("- foo", 3).unwrap();
+        assert_eq!(edit.text, "- [ ] foo");
+        assert_eq!((edit.start, edit.end), (7, 7));
+        let checked = cycle_task_at(&edit.text, edit.start).unwrap();
+        assert_eq!(checked.text, "- [x] foo");
+        let back = cycle_task_at(&checked.text, checked.start).unwrap();
+        assert_eq!(back.text, "- foo");
+        assert_eq!((back.start, back.end), (3, 3));
+        // A caret inside the checkbox clamps to the content start when the
+        // task returns to a plain bullet.
+        let inside = cycle_task_at("- [x] foo", 4).unwrap();
+        assert_eq!(inside.text, "- foo");
+        assert_eq!((inside.start, inside.end), (2, 2));
+    }
+
+    #[test]
+    fn task_cycle_supports_empty_items_and_rejects_other_lines() {
+        let empty = "  - ";
+        let open = cycle_task_at(empty, empty.len()).unwrap();
+        assert_eq!(open.text, "  - [ ] ");
+        assert_eq!((open.start, open.end), (open.text.len(), open.text.len()));
+        let checked = cycle_task_at(&open.text, open.start).unwrap();
+        assert_eq!(checked.text, "  - [x] ");
+        let plain = cycle_task_at(&checked.text, checked.start).unwrap();
+        assert_eq!(plain.text, empty);
+        assert_eq!((plain.start, plain.end), (empty.len(), empty.len()));
+
+        assert!(cycle_task_at("1. item", 3).is_none());
+        assert!(cycle_task_at("plain", 2).is_none());
+        let code = "- real\n```\n- [ ] fake\n```\n";
+        let fake = code.find("- [ ] fake").unwrap();
+        assert!(cycle_task_at(code, fake).is_none());
     }
 
     #[test]

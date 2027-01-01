@@ -4,6 +4,8 @@
 //! These functions own the list/quote/indent rules; the UI only rebuilds a
 //! `TextFieldValue` from the returned text and selection.
 
+use crate::outline_edit::{line_index_of, protected_block_lines};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
     pub text: String,
@@ -331,6 +333,20 @@ pub fn indent_selection(text: &str, start: usize, end: usize, indent: bool, unit
         }
         line = line_end + 1;
     }
+    // Never indent or outdent lines inside a protected code, table or embed
+    // block. A subtree that contains one is left untouched as a whole so the
+    // operation cannot leave the block half-indented or split from its parent.
+    let protected = protected_block_lines(text);
+    if affected
+        .iter()
+        .any(|line| protected.contains(&line_index_of(text, *line)))
+    {
+        return Edit {
+            text: text.to_owned(),
+            start,
+            end,
+        };
+    }
     let mut new_start = start;
     let mut new_end = end;
     let mut out = String::with_capacity(text.len());
@@ -510,6 +526,27 @@ mod tests {
         let edit = indent_selection("  - a\n    - b\n- c", 4, 4, true, "  ");
         assert_eq!(edit.text, "    - a\n      - b\n- c");
         assert_eq!(edit.start, 6);
+    }
+
+    #[test]
+    fn indent_never_touches_protected_blocks() {
+        let text = "- parent\n  ```\n  let x = 1;\n  ```\n- next";
+        let edit = indent_selection(text, 2, 2, true, "  ");
+        assert_eq!(edit.text, text);
+        assert_eq!((edit.start, edit.end), (2, 2));
+
+        let fenced = "```\n- fake\n```\n- real";
+        let fake = fenced.find("- fake").unwrap() + 2;
+        assert_eq!(
+            indent_selection(fenced, fake, fake, true, "  ").text,
+            fenced
+        );
+
+        // The block is a sibling, not a descendant, so the list above it
+        // still indents normally.
+        let sibling = "- a\n  - b\n```\n- fake\n```\n- c";
+        let edit = indent_selection(sibling, 2, 2, true, "  ");
+        assert_eq!(edit.text, "  - a\n    - b\n```\n- fake\n```\n- c");
     }
 
     #[test]
