@@ -1,7 +1,8 @@
+use crate::attr::{attribute_from_json, attribute_json};
 use crate::tui::state::{Row, RowAction, Screen};
 use harmion_client::protocol::{
     self, ConflictView, ReadView,
-    domain::{AttributeKey, AttributeValue, Field, Number, Value},
+    domain::{AttributeKey, Field, Value},
     hex,
     search::SearchField,
 };
@@ -194,58 +195,6 @@ pub(crate) fn parse_editor_command(input: &str) -> std::result::Result<Vec<Strin
         args.push(current);
     }
     Ok(args)
-}
-
-fn attribute_json(value: &AttributeValue) -> std::result::Result<Json, String> {
-    Ok(match value {
-        AttributeValue::Null => Json::Null,
-        AttributeValue::Bool(value) => Json::Bool(*value),
-        AttributeValue::Number(number) => Json::Number(
-            number
-                .to_string()
-                .parse()
-                .map_err(|_| "属性の数値を表現できません".to_owned())?,
-        ),
-        AttributeValue::String(text) => Json::String(text.clone()),
-        AttributeValue::Array(values) => Json::Array(
-            values
-                .iter()
-                .map(attribute_json)
-                .collect::<std::result::Result<_, _>>()?,
-        ),
-        AttributeValue::Object(entries) => Json::Object(
-            entries
-                .iter()
-                .map(|(key, value)| Ok((key.clone(), attribute_json(value)?)))
-                .collect::<std::result::Result<_, String>>()?,
-        ),
-    })
-}
-
-fn attribute_from_json(value: &Json) -> std::result::Result<AttributeValue, String> {
-    Ok(match value {
-        Json::Null => AttributeValue::Null,
-        Json::Bool(value) => AttributeValue::Bool(*value),
-        Json::Number(number) => AttributeValue::Number(
-            number
-                .to_string()
-                .parse::<Number>()
-                .map_err(|_| "属性の数値が不正です".to_owned())?,
-        ),
-        Json::String(text) => AttributeValue::String(text.clone()),
-        Json::Array(values) => AttributeValue::Array(
-            values
-                .iter()
-                .map(attribute_from_json)
-                .collect::<std::result::Result<_, _>>()?,
-        ),
-        Json::Object(entries) => AttributeValue::Object(
-            entries
-                .iter()
-                .map(|(key, value)| Ok((key.clone(), attribute_from_json(value)?)))
-                .collect::<std::result::Result<_, String>>()?,
-        ),
-    })
 }
 
 pub(crate) fn attribute_document(view: &ReadView) -> std::result::Result<String, String> {
@@ -489,7 +438,7 @@ mod tests {
     use super::*;
     use harmion_client::protocol::{
         EditToken,
-        domain::{Content, ContentId},
+        domain::{AttributeValue, Content, ContentId},
         search::SearchItem,
     };
 

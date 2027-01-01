@@ -842,3 +842,12 @@ App API に追加された同期フロンティアと、クライアントのエ
 - 保存・メタデータ: 競合 receipt で下書きの base revision を保持し、表題・タグ・別名・形式・言語・extra を含む保存済みメタデータを更新する。結果不明の再送は同じ `request_id` を使い、既存他端末のメタデータ上書きを防ぐ。スナップショットカーソルと購読の不具合も修正した。
 - 構成: `editor_proof.rs` から `editor_proof/embed/{attachment,body,page,widgets}.rs` と `editor_proof/table.rs` を分離した。
 - 検証根拠: [apps/wiki-gui/src/folio/tests/mod.rs](../../apps/wiki-gui/src/folio/tests/mod.rs)、[apps/wiki-gui/src/source/tests.rs](../../apps/wiki-gui/src/source/tests.rs)、[apps/wiki-server/src/store/tests.rs](../../apps/wiki-server/src/store/tests.rs)。文書は [folio/status.md](../apps/folio/status.md) を更新した。
+
+### R84 — harmion CLI の Content 属性編集
+
+確認日: 2026-12-31。管理 CLI から Content の属性を非対話で編集できるようにした。
+
+- `harmion content attr set/unset/list <ID>` を追加した。set/unset は現在の Content を `get` で取得して編集トークンと revision を取り、対象属性だけの `Command::Edit` 差分を保存するため、本文・kinds・他の属性は省略されて保持される。値は既定で文字列、`--json` で null・真偽値・数値・配列・オブジェクトを TUI と同じ JSON 変換で解釈する。現在値と同じ set と存在しない属性への unset は保存せず `changed: false` を返す。
+- 属性キーは `NAMESPACE.KEY` 形式とし、key を `[A-Za-z][A-Za-z0-9_.-]{0,63}`、namespace を空白・制御文字なしに検証する。`content create` に `--attr NAMESPACE.KEY=VALUE` と `--attr-json NAMESPACE.KEY=JSON` を追加した。属性の JSON 変換とキー検証は [apps/cli/src/attr.rs](../../apps/cli/src/attr.rs) に集約し、TUI の属性編集と同じ実装を使う。
+- 保存要求は送信前に 0600 で永続化する。要求ファイルを省略した場合は runtime directory に保存し、出力の `request_file` で再送に使うパスを返す。
+- 検証根拠: [apps/cli/tests/content_attr.rs](../../apps/cli/tests/content_attr.rs) の結合テストで、実ノード管理サーバーに対する set / unset / list、本文・kinds・他属性の保持、`--json` の型、省略時の要求ファイル、不正キーと不正 JSON の拒否を確認した。`cargo nextest run -p harmion`（94 passed）、`cargo clippy -p harmion --all-targets -- -D warnings`、`cargo fmt --all -- --check` が成功した。文書は [docs/ops/native-quickstart.md](../ops/native-quickstart.md) と [docs/core/node-management.md](../core/node-management.md) を更新し、`Cargo.nix` を crate2nix で再生成した。

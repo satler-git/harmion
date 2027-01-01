@@ -2,7 +2,7 @@
 
 状態: 実装済み（Android SDK データプレーンのみ暫定例外）
 対象: ノード管理（管理プレーン、所有者認証、アプリ認可、トランスポート、CLI/TUI、Android、遠隔ノード）
-最終更新: 2026-12-30
+最終更新: 2026-12-31
 正となる実装: [apps/cli](../../apps/cli)、[crates/node](../../crates/node)、[crates/protocol/src/management.rs](../../crates/protocol/src/management.rs)、[crates/net-native/src/management.rs](../../crates/net-native/src/management.rs)、[apps/daemon](../../apps/daemon)
 
 実装状況: 管理プレーン/UDS/SSHブリッジ、CLI/TUI、アプリ認可の新tokenフロー、管理プロトコルの購読・進捗通知・キャンセル、TUIの検索・属性/kind編集・merge/delete/keep/restore・監査表示、Androidのin-process管理、admin.secretの廃止と旧ノード移行を実装済み。Android SDKデータプレーンだけは別UID制約のため暫定pinned loopback HTTPSを残す。
@@ -136,6 +136,7 @@ Cloudflare ── 別系統 ─────────────────�
 - 本文は 0600 の一時ファイルに書き出し、`$EDITOR` を起動する。戻ったら差分を確認して保存する。
 - 保存には既存の edit token と basis を使う。競合したら保存せず、競合 UI に戻す。`$EDITOR` が失敗した、または変更がない場合も保存しない。
 - 属性と kind は TUI の簡易フォームか、JSON/YAML を `$EDITOR` で編集する。現行 TUI は選択 Content の kind と属性を JSON 文書（`kinds` と `attributes`）として 0600 の一時ファイルで編集し、差分だけを `Command::Edit` で保存する。
+- 管理 CLI の `harmion content attr set/unset/list` も現在の Content を取得して編集トークンを得て、対象属性だけの差分を `Command::Edit` で保存する。本文・kinds・他の属性は送らない。値は既定で文字列、`--json` で JSON 型として解釈し、`NAMESPACE.KEY` の key は `[A-Za-z][A-Za-z0-9_.-]{0,63}` に従う。要求ファイルは省略時に runtime directory の 0600 ファイルへ保存する。`content create` には初期属性用の `--attr` / `--attr-json` を追加する。
 - 競合解決は候補選択とし、必要なら各候補を `$EDITOR` で開く。merge、delete、restore も既存の API を呼ぶ。現行 TUI はこれらを確認画面付きで提供する（merge は本文候補が2群のとき。3群以上は `c` の競合解決へ誘導。複数の共通祖先がある場合は最初の候補を使う）。
 - Content 画面は `/` または `s` の検索（本文検索と次ページ）、`n` 次ページ、`e` 本文編集、`a` 属性/kind JSON 編集、`c` 競合解決、`m` マージ、`d` 削除、`h` 保持、`u` 復元、`i` 任意の Content ID を指定した復元を提供する。削除済み Content は通常の query/search に出ないため、再読み込み後の復元には `i` を使う。復元は削除スナップショットの全 head field（現在 Absent の属性・false の kind を含む）を送る。監査は所有者画面の行と詳細表示で確認できる。
 - 一時ファイルは runtime dir に作り、終了時に削除する。本文は秘密になり得るので権限と残留に注意する。`$EDITOR` は引用符付き引数に対応し、シェルを介さずに実行する。

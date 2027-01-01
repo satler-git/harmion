@@ -3872,7 +3872,7 @@ let
           }
           {
             name = "syn";
-            packageId = "syn 2.0.119";
+            packageId = "syn 3.0.10";
             usesDefaultFeatures = false;
             features = [
               "parsing"
@@ -7119,9 +7119,20 @@ let
           }
         ];
         hasLib = false;
+        integrationTestNames = [ "content_attr" ];
+        testTargets = [
+          {
+            name = "content_attr";
+            path = "tests/content_attr.rs";
+            requiredFeatures = [ ];
+          }
+        ];
         examples = [ ];
         benches = [ ];
-        sourceRoots = [ "src/main.rs" ];
+        sourceRoots = [
+          "src/main.rs"
+          "tests/content_attr.rs"
+        ];
         localCrate = "/apps/cli";
         dependencies = [
           {
@@ -7156,6 +7167,22 @@ let
             features = [
               "rt-multi-thread"
               "macros"
+            ];
+          }
+        ];
+        devDependencies = [
+          "harmion-net-native"
+          "harmion-node"
+          "harmion-store-sqlite"
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "rt-multi-thread"
+              "macros"
+              "net"
+              "sync"
+              "time"
             ];
           }
         ];

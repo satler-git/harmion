@@ -301,6 +301,12 @@ pub(crate) enum ContentCommand {
         source: String,
         request_file: String,
         kinds: Vec<String>,
+        /// Set initial string attributes as NAMESPACE.KEY=VALUE. Repeatable.
+        #[arg(long = "attr", value_name = "NAMESPACE.KEY=VALUE")]
+        attrs: Vec<String>,
+        /// Set initial typed JSON attributes as NAMESPACE.KEY=JSON. Repeatable.
+        #[arg(long = "attr-json", value_name = "NAMESPACE.KEY=JSON")]
+        json_attrs: Vec<String>,
     },
     /// Edit content from a body file.
     Edit {
@@ -346,6 +352,11 @@ pub(crate) enum ContentCommand {
         selections: String,
         request_file: String,
     },
+    /// Set, unset, or list attributes using the current content revision.
+    Attr {
+        #[command(subcommand)]
+        command: AttrCommand,
+    },
     /// Read content conflicts.
     Conflicts { id: String },
     /// Inspect content history.
@@ -357,6 +368,33 @@ pub(crate) enum ContentCommand {
         #[command(subcommand)]
         command: MergeCommand,
     },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AttrCommand {
+    /// Set one attribute from the current content revision.
+    Set {
+        id: String,
+        /// Attribute key as NAMESPACE.KEY.
+        key: String,
+        /// Attribute value; stored as a string unless --json is given.
+        value: String,
+        /// Parse VALUE as JSON (null, boolean, number, array, or object).
+        #[arg(long)]
+        json: bool,
+        /// Persist the save request at this path; defaults to a 0600 file under the runtime directory.
+        request_file: Option<String>,
+    },
+    /// Remove one attribute from the current content revision.
+    Unset {
+        id: String,
+        /// Attribute key as NAMESPACE.KEY.
+        key: String,
+        /// Persist the save request at this path; defaults to a 0600 file under the runtime directory.
+        request_file: Option<String>,
+    },
+    /// List the current attributes as JSON.
+    List { id: String },
 }
 
 #[derive(Subcommand)]
@@ -511,6 +549,11 @@ impl ContentCommand {
             Self::Keep { .. } => "keep",
             Self::Resolve { .. } => "resolve",
             Self::Select { .. } => "select",
+            Self::Attr { command } => match command {
+                AttrCommand::Set { .. } => "attr-set",
+                AttrCommand::Unset { .. } => "attr-unset",
+                AttrCommand::List { .. } => "attr-list",
+            },
             Self::Conflicts { .. } => "conflicts",
             Self::Inspect { .. } => "inspect",
             Self::Export { .. } => "export",
@@ -869,8 +912,36 @@ mod tests {
                     ref source,
                     ref request_file,
                     ref kinds,
+                    ref attrs,
+                    ref json_attrs,
                 }
-            } if source == "body" && request_file == "request" && kinds == &["note".to_owned()]
+            } if source == "body"
+                && request_file == "request"
+                && kinds == &["note".to_owned()]
+                && attrs.is_empty()
+                && json_attrs.is_empty()
+        ));
+        assert!(matches!(
+            parse(&[
+                "content",
+                "create",
+                "body",
+                "request",
+                "--attr",
+                "wiki.title=Page",
+                "--attr-json",
+                "user.count=2",
+            ])
+            .unwrap()
+            .command,
+            Command::Content {
+                command: ContentCommand::Create {
+                    ref attrs,
+                    ref json_attrs,
+                    ..
+                }
+            } if attrs == &["wiki.title=Page".to_owned()]
+                && json_attrs == &["user.count=2".to_owned()]
         ));
         assert!(matches!(
             parse(&["content", "save", "request"]).unwrap().command,
@@ -924,6 +995,93 @@ mod tests {
         ));
         assert!(parse(&["get", "id"]).is_err());
         assert!(parse(&["merge-base", "id"]).is_err());
+    }
+
+    #[test]
+    fn content_attr_subcommands_parse_keys_values_and_request_files() {
+        let cli = parse(&[
+            "content",
+            "attr",
+            "set",
+            "id",
+            "wiki.daily-ext-date",
+            "2026-12-03",
+            "request",
+        ])
+        .unwrap();
+        assert_eq!(cli.command.operation(), "attr-set");
+        assert!(matches!(
+            cli.command,
+            Command::Content {
+                command: ContentCommand::Attr {
+                    command: AttrCommand::Set {
+                        ref id,
+                        ref key,
+                        ref value,
+                        json: false,
+                        ref request_file,
+                    }
+                }
+            } if id == "id"
+                && key == "wiki.daily-ext-date"
+                && value == "2026-12-03"
+                && request_file.as_deref() == Some("request")
+        ));
+
+        let cli = parse(&["content", "attr", "set", "--json", "id", "user.count", "2"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Content {
+                command: ContentCommand::Attr {
+                    command: AttrCommand::Set {
+                        json: true,
+                        ref request_file,
+                        ..
+                    }
+                }
+            } if request_file.is_none()
+        ));
+
+        let cli = parse(&[
+            "content",
+            "attr",
+            "unset",
+            "id",
+            "wiki.daily-ext-date",
+            "request",
+        ])
+        .unwrap();
+        assert_eq!(cli.command.operation(), "attr-unset");
+        assert!(matches!(
+            cli.command,
+            Command::Content {
+                command: ContentCommand::Attr {
+                    command: AttrCommand::Unset {
+                        ref id,
+                        ref key,
+                        ref request_file,
+                    }
+                }
+            } if id == "id"
+                && key == "wiki.daily-ext-date"
+                && request_file.as_deref() == Some("request")
+        ));
+
+        let cli = parse(&["content", "attr", "list", "id"]).unwrap();
+        assert_eq!(cli.command.operation(), "attr-list");
+        assert!(matches!(
+            cli.command,
+            Command::Content {
+                command: ContentCommand::Attr {
+                    command: AttrCommand::List { ref id }
+                }
+            } if id == "id"
+        ));
+
+        assert!(parse(&["content", "attr", "set", "id", "wiki.key"]).is_err());
+        assert!(parse(&["content", "attr", "unset", "id"]).is_err());
+        assert!(parse(&["content", "attr", "list"]).is_err());
+        assert!(parse(&["content", "attr"]).is_err());
     }
 
     #[test]

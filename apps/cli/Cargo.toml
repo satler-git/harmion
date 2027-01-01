@@ -17,5 +17,11 @@ ratatui.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
+[dev-dependencies]
+harmion-net-native.workspace = true
+harmion-node.workspace = true
+harmion-store-sqlite.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+
 [lints]
 workspace = true

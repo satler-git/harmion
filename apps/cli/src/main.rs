@@ -1,3 +1,4 @@
+mod attr;
 mod cli;
 mod display;
 mod tui;
@@ -5,8 +6,8 @@ mod wiki;
 
 use clap::Parser;
 use cli::{
-    AppCommand, Cli, Command as CliCommand, ConnectCommand, ContentCommand, InterpreterCommand,
-    MergeCommand, NodeCommand, OwnerCommand, PeerCommand, SyncCommand,
+    AppCommand, AttrCommand, Cli, Command as CliCommand, ConnectCommand, ContentCommand,
+    InterpreterCommand, MergeCommand, NodeCommand, OwnerCommand, PeerCommand, SyncCommand,
 };
 use domain::{Change, ContentId, Field, UpdateId, Value};
 use harmion_client::{
@@ -238,7 +239,7 @@ async fn save(
     client: &ManagementClient,
     content_id: ContentId,
     command: Command,
-    path: &str,
+    path: Option<&str>,
 ) -> Result<serde_json::Value> {
     let request = SaveRequest {
         request_id: RequestId(random_id()?),
@@ -246,12 +247,28 @@ async fn save(
         command,
     };
     let bytes = encode_save_request(&request)?;
+    let request_file = match path {
+        Some(path) => path.to_owned(),
+        None => {
+            let directory = harmion_local::runtime_dir()?;
+            let directory = ProtectedDir::open(&directory)?;
+            directory
+                .path()
+                .join(format!("save-{}.bin", hex(&request.request_id.0)))
+                .to_str()
+                .ok_or("request file path is not valid UTF-8")?
+                .to_owned()
+        }
+    };
     // Persist before sending. A timeout is ambiguous: retry this file, never mint another request.
-    write_protected(path, &bytes)?;
+    write_protected(&request_file, &bytes)?;
     let result = client.call("save", &bytes).await?;
-    Ok(
-        serde_json::json!({"content_id":hex(&content_id.0),"request_id":hex(&request.request_id.0),"request_file":path,"result":result}),
-    )
+    Ok(serde_json::json!({
+        "content_id":hex(&content_id.0),
+        "request_id":hex(&request.request_id.0),
+        "request_file":request_file,
+        "result":result
+    }))
 }
 struct OwnerCli {
     configured_key: Option<PathBuf>,
@@ -466,6 +483,27 @@ fn insert_result_field(result: &mut serde_json::Value, key: &str, value: serde_j
     if let Some(object) = result.as_object_mut() {
         object.insert(key.to_owned(), value);
     }
+}
+
+async fn fetch_content_view(client: &ManagementClient, content: ContentId) -> Result<ReadView> {
+    let value = client.get(content).await?;
+    decode_read_view(&value).map_err(|_| "content get の応答が不正です".into())
+}
+
+fn insert_attribute_assignment(
+    fields: &mut BTreeMap<Field, Value>,
+    assignment: &str,
+    json: bool,
+) -> Result<()> {
+    let (key, value) = attr::parse_attribute_assignment(assignment, json)?;
+    let field = Field::Attribute {
+        namespace: key.namespace,
+        key: key.key,
+    };
+    if fields.insert(field, Value::Attribute(value)).is_some() {
+        return Err(format!("属性 `{assignment}` が重複しています").into());
+    }
+    Ok(())
 }
 
 fn interpreter_approve_body(
@@ -935,16 +973,24 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                 source,
                 request_file,
                 kinds,
+                attrs,
+                json_attrs,
             } => {
                 let mut fields = body(source)?;
                 for kind in kinds {
                     fields.insert(Field::Kind(kind.clone()), Value::Kind(true));
                 }
+                for assignment in attrs {
+                    insert_attribute_assignment(&mut fields, assignment, false)?;
+                }
+                for assignment in json_attrs {
+                    insert_attribute_assignment(&mut fields, assignment, true)?;
+                }
                 save(
                     &management,
                     ContentId(random_id()?),
                     Command::Create { fields },
-                    request_file,
+                    Some(request_file),
                 )
                 .await
             }
@@ -967,7 +1013,13 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                 } else {
                     Command::Restore { token, fields }
                 };
-                save(&management, ContentId(unhex(id)?), command, request_file).await
+                save(
+                    &management,
+                    ContentId(unhex(id)?),
+                    command,
+                    Some(request_file),
+                )
+                .await
             }
             ContentCommand::Delete {
                 id,
@@ -985,7 +1037,13 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                 } else {
                     Command::Keep { token }
                 };
-                save(&management, ContentId(unhex(id)?), command, request_file).await
+                save(
+                    &management,
+                    ContentId(unhex(id)?),
+                    command,
+                    Some(request_file),
+                )
+                .await
             }
             ContentCommand::Resolve {
                 id,
@@ -1003,7 +1061,13 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                     token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
                     changes: [(Field::Body, Change { value, replaces })].into(),
                 };
-                save(&management, ContentId(unhex(id)?), command, request_file).await
+                save(
+                    &management,
+                    ContentId(unhex(id)?),
+                    command,
+                    Some(request_file),
+                )
+                .await
             }
             ContentCommand::Select {
                 id,
@@ -1019,8 +1083,113 @@ async fn execute(cli: &Cli, directory: Option<&Path>) -> Result<serde_json::Valu
                     token: EditToken(unhex_bytes(token, MAX_EDIT_TOKEN_BYTES)?),
                     selections,
                 };
-                save(&management, ContentId(unhex(id)?), command, request_file).await
+                save(
+                    &management,
+                    ContentId(unhex(id)?),
+                    command,
+                    Some(request_file),
+                )
+                .await
             }
+            ContentCommand::Attr { command } => match command {
+                AttrCommand::List { id } => {
+                    let content = ContentId(unhex(id)?);
+                    let view = fetch_content_view(&management, content).await?;
+                    let attributes = view
+                        .content
+                        .attributes
+                        .iter()
+                        .map(|(key, value)| {
+                            Ok(serde_json::json!({
+                                "namespace": key.namespace,
+                                "key": key.key,
+                                "value": attr::attribute_json(value)?,
+                            }))
+                        })
+                        .collect::<std::result::Result<Vec<_>, String>>()
+                        .map_err(|error| format!("属性の値を表現できません: {error}"))?;
+                    Ok(serde_json::json!({
+                        "content_id": hex(&content.0),
+                        "attributes": attributes,
+                    }))
+                }
+                AttrCommand::Set {
+                    id,
+                    key,
+                    value,
+                    json,
+                    request_file,
+                } => {
+                    let content = ContentId(unhex(id)?);
+                    let key = attr::parse_attribute_key(key)?;
+                    let value = attr::parse_attribute_value(value, *json)?;
+                    let view = fetch_content_view(&management, content).await?;
+                    if view.content.attributes.get(&key) == Some(&value) {
+                        return Ok(serde_json::json!({
+                            "content_id": hex(&content.0),
+                            "changed": false,
+                            "attribute": {
+                                "namespace": key.namespace,
+                                "key": key.key,
+                                "value": attr::attribute_json(&value)?,
+                            },
+                        }));
+                    }
+                    let field = Field::Attribute {
+                        namespace: key.namespace,
+                        key: key.key,
+                    };
+                    let fields = BTreeMap::from([(field, Value::Attribute(value))]);
+                    let mut result = save(
+                        &management,
+                        content,
+                        Command::Edit {
+                            token: view.edit_token,
+                            fields,
+                        },
+                        request_file.as_deref(),
+                    )
+                    .await?;
+                    insert_result_field(&mut result, "changed", serde_json::json!(true));
+                    Ok(result)
+                }
+                AttrCommand::Unset {
+                    id,
+                    key,
+                    request_file,
+                } => {
+                    let content = ContentId(unhex(id)?);
+                    let key = attr::parse_attribute_key(key)?;
+                    let view = fetch_content_view(&management, content).await?;
+                    if !view.content.attributes.contains_key(&key) {
+                        return Ok(serde_json::json!({
+                            "content_id": hex(&content.0),
+                            "changed": false,
+                            "attribute": {
+                                "namespace": key.namespace,
+                                "key": key.key,
+                            },
+                        }));
+                    }
+                    let field = Field::Attribute {
+                        namespace: key.namespace,
+                        key: key.key,
+                    };
+                    let fields = BTreeMap::from([(field, Value::Absent)]);
+                    let mut result = save(
+                        &management,
+                        content,
+                        Command::Edit {
+                            token: view.edit_token,
+                            fields,
+                        },
+                        request_file.as_deref(),
+                    )
+                    .await?;
+                    insert_result_field(&mut result, "changed", serde_json::json!(true));
+                    Ok(result)
+                }
+            },
             ContentCommand::Merge { command } => {
                 let (id, token, left, right, base) = match command {
                     MergeCommand::Base {

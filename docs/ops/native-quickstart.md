@@ -128,6 +128,21 @@ target/debug/harmion --node ./node-a content save ./node-a/edit-1.bin
 
 再送結果は元の保存時点の結果であり、現在値の取得とは異なる。credential失効・現在の権限も再検査する。
 
+### 属性の非対話編集
+
+`content attr` は現在の Content を読み直して編集トークンと revision を取得し、対象属性だけの差分を `Command::Edit` として保存する。本文・kinds・他の属性は送らないため変更されない。
+
+```sh
+target/debug/harmion --node ./node-a content attr list CONTENT_ID
+target/debug/harmion --node ./node-a content attr set CONTENT_ID wiki.daily-ext-date 2026-12-03 ./node-a/attr-1.bin
+target/debug/harmion --node ./node-a content attr set --json CONTENT_ID user.count 3 ./node-a/attr-2.bin
+target/debug/harmion --node ./node-a content attr unset CONTENT_ID wiki.title ./node-a/attr-3.bin
+```
+
+値は既定で文字列、`--json` で null・真偽値・数値・配列・オブジェクトを JSON として解釈する。キーは `NAMESPACE.KEY` 形式で、key は `[A-Za-z][A-Za-z0-9_.-]{0,63}` に一致しなければ拒否される。`content create` でも `--attr NAMESPACE.KEY=VALUE`（文字列）と `--attr-json NAMESPACE.KEY=JSON` で初期属性を設定できる。現在の値と同じ set や存在しない属性への unset は保存せず `changed: false` を返す。
+
+保存要求ファイルは送信前に0600で作成する。属性コマンドで要求ファイルを省略した場合は runtime directory の0600ファイルに保存し、出力の `request_file` にそのパスを返す。成功不明時は同じファイルを `content save` で再送する。
+
 ## 保存更新の受領確認
 
 保存成功はこの端末への永続化を意味する。別端末への受領確認は、保存結果の `update_id` で別途取得する。
