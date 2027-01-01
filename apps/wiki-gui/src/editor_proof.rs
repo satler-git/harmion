@@ -54,7 +54,7 @@ mod link;
 #[cfg(test)]
 use link::link_at;
 pub(crate) use link::{
-    LinkActivation, LinkClick, LinkGesture, LinkOpener, TitleSet, link_gesture, title_set,
+    LinkActivation, LinkClick, LinkGesture, LinkKind, LinkOpener, TitleSet, link_gesture, title_set,
 };
 use link::{PendingLinkClick, link_hit_at, link_is_missing};
 
@@ -1465,7 +1465,9 @@ pub(crate) fn editor_view(
                     return;
                 };
                 event.stop_propagation();
-                open_context(activation, event.position);
+                if activation.kind == LinkKind::Wiki {
+                    open_context(activation, event.position);
+                }
             });
         }
     } else if let Some(language) = code_language {
@@ -1667,9 +1669,10 @@ fn link_at_pointer(
     let click = link_hit_at(&text, at, editor)?;
     Some(LinkActivation {
         source_id: source_id.to_owned(),
-        target: click.target.clone(),
+        target: click.target,
+        kind: click.kind,
         gesture: link_gesture(event.modifiers),
-        click: Some(click),
+        click: click.click,
     })
 }
 

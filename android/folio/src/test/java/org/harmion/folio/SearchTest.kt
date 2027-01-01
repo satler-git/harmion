@@ -118,6 +118,33 @@ class SearchTest {
     }
 
     @Test
+    fun `body excerpts are rendered without raw wiki or markdown syntax`() {
+        val item =
+            JSONObject()
+                .put("id", "a")
+                .put(
+                    "fields",
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("field", JSONObject().put("type", "body"))
+                                .put("matched", true)
+                                .put(
+                                    "excerpt",
+                                    "[[id:${"a".repeat(64)}|紅葉]] [表示](https://example.net) **強調**",
+                                ),
+                        ),
+                )
+        val hit = searchHits(listOf(item), LinkIndex(emptyList())).single()
+        assertEquals("紅葉 表示 強調", hit.excerpt)
+        assertFalse(hit.excerpt.contains("[["))
+        assertFalse(hit.excerpt.contains("id:"))
+        assertFalse(hit.excerpt.contains("]("))
+        assertFalse(hit.excerpt.contains("**"))
+        assertEquals(listOf(0 until 2), searchHighlight(hit.excerpt, "紅葉"))
+    }
+
+    @Test
     fun `highlight ranges are case-insensitive`() {
         assertEquals(listOf(5 until 10), searchHighlight("Page Alpha", "alpha"))
         assertEquals(listOf(0 until 2, 5 until 7), searchHighlight("ab x ab", "AB"))

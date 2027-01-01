@@ -340,7 +340,7 @@ private fun FolioContent(viewModel: FolioViewModel) {
                                 } else {
                                     stringResource(R.string.action_new_tab)
                                 }
-                        val excerpt = page?.body?.lineSequence()?.firstOrNull { it.isNotBlank() }
+                        val excerpt = page?.bodyExcerpt()
                         val selected = tab.key == state.activeTab
                         Row(
                             modifier = Modifier.fillMaxWidth()

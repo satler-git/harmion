@@ -44,14 +44,16 @@ pub(super) fn chooser_view(state: &FolioState) -> View {
     let (sans_family, mono_family) = super::super::fonts();
     let selected = state.chooser_selected.get();
     let always = state.chooser_always.get();
+    let titles = state.current_display_titles();
     let mut rows = div().flex().flex_col().w_full().gap(8.0_f32);
     for (index, summary) in chooser.candidates.iter().enumerate() {
         let open_state = state.clone();
         let is_selected = index == selected;
-        let excerpt = if summary.excerpt.trim().is_empty() {
+        let excerpt = chooser_excerpt(&summary.excerpt, &titles, 3);
+        let excerpt = if excerpt.trim().is_empty() {
             "（空のページ）".to_owned()
         } else {
-            summary.excerpt.clone()
+            excerpt
         };
         // Snippet/code candidates use the mono face with tight line boxes;
         // prose pages use the body face with the mockup's taller line boxes.

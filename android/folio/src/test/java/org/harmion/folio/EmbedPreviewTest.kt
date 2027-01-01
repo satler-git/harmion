@@ -20,6 +20,18 @@ class EmbedPreviewTest {
     fun `long text is clipped at the limit`() {
         assertEquals("x".repeat(120) + "…", embedPreview("x".repeat(200)))
     }
+
+    @Test
+    fun `wiki aliases and markdown are rendered before the preview`() {
+        val body =
+            "[[id:${"a".repeat(64)}|短い表示名]] [表示](https://example.net) **強調**\n次の行"
+        val preview = embedPreview(body)
+        assertEquals("短い表示名 表示 強調 次の行", preview)
+        assertFalse(preview.contains("[["))
+        assertFalse(preview.contains("id:"))
+        assertFalse(preview.contains("]("))
+        assertFalse(preview.contains("**"))
+    }
 }
 
 class EmbeddedEditTest {

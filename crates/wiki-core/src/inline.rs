@@ -103,6 +103,13 @@ fn marker_expected_close(marker: &str) -> Option<&str> {
     }
 }
 
+/// Whether `value` is an absolute HTTP(S) URL with a host.
+pub fn is_web_url(value: &str) -> bool {
+    url::Url::parse(value)
+        .map(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .unwrap_or(false)
+}
+
 /// The outermost inline constructs of [text], in source order.
 pub fn inline_elements(text: &str) -> Vec<InlineElement> {
     let spans = inline_spans(text);
@@ -665,7 +672,9 @@ fn web_link(
         }
     }
     let target = slice(line, chars, start, pos);
-    url::Url::parse(&target).ok()?.host_str()?;
+    if !is_web_url(&target) {
+        return None;
+    }
     Some(if markdown {
         (i + 1, label_end, pos + 1, target)
     } else {
@@ -994,5 +1003,14 @@ mod web_link_tests {
                 )
             ]
         );
+    }
+
+    #[test]
+    fn web_urls_require_http_scheme_and_host() {
+        assert!(is_web_url("https://example.org"));
+        assert!(is_web_url("http://example.org/path"));
+        assert!(!is_web_url("https://"));
+        assert!(!is_web_url("file:///tmp/x"));
+        assert!(!is_web_url("javascript:alert(1)"));
     }
 }

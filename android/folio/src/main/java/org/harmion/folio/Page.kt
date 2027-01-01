@@ -527,6 +527,15 @@ private fun JSONArray.toFieldNames(): Set<String> {
 internal fun Page.bodyExcerpt(maxChars: Int = 160): String? =
     plainExcerpt(body).takeIf { it.isNotBlank() }?.takeExcerptPrefix(maxChars)
 
+/** Returns the first [maxLines] non-empty lines with inline syntax rendered. */
+internal fun plainLinePreview(body: String, maxLines: Int): String =
+    body
+        .lineSequence()
+        .map { plainExcerpt(it) }
+        .filter { it.isNotBlank() }
+        .take(maxLines)
+        .joinToString(" ")
+
 /** Limit a preview without splitting a displayed character at the boundary. */
 internal fun String.takeExcerptPrefix(maxChars: Int = 160): String {
     if (length <= maxChars) return this

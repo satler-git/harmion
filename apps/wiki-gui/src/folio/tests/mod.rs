@@ -5046,6 +5046,127 @@ fn a_link_drag_that_returns_to_the_press_point_does_not_navigate() {
 }
 
 #[test]
+fn url_clicks_open_the_browser_without_creating_a_page_or_chooser() {
+    let source = FakeSource::new(&[(
+        "p1",
+        "One",
+        "[仕様](https://example.net/a) と https://example.org/x",
+    )]);
+    let state = FolioState::new(source.clone(), true);
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let record = opened.clone();
+    *state.open_url_runner.borrow_mut() = Box::new(move |url| {
+        record.borrow_mut().push(url.to_owned());
+        Ok(())
+    });
+    let mut ui = mount(state.clone());
+    let buffer = buffer_of(&state, "p1");
+    let before = buffer.editor.with(|editor| (editor.anchor, editor.focus));
+
+    click_editor_text(&mut ui, &state, "p1", 0, "仕様", Modifiers::default());
+    assert_eq!(
+        *opened.borrow(),
+        vec!["https://example.net/a".to_owned()],
+        "the Markdown link opens its destination"
+    );
+    assert_eq!(
+        state.active_id_untracked().as_deref(),
+        Some("p1"),
+        "a URL click stays in the current page"
+    );
+    assert_eq!(
+        buffer.editor.with(|editor| (editor.anchor, editor.focus)),
+        before,
+        "claiming the URL click keeps the editor caret in place"
+    );
+    assert!(state.chooser.get_untracked().is_none());
+    assert_eq!(
+        source.summaries.borrow().len(),
+        1,
+        "a URL is not treated as a creatable wiki title"
+    );
+
+    click_editor_text(
+        &mut ui,
+        &state,
+        "p1",
+        0,
+        "https://example.org/x",
+        Modifiers::default(),
+    );
+    assert_eq!(
+        *opened.borrow(),
+        vec![
+            "https://example.net/a".to_owned(),
+            "https://example.org/x".to_owned()
+        ],
+        "a bare URL also opens its destination"
+    );
+    assert_eq!(state.active_id_untracked().as_deref(), Some("p1"));
+    assert!(state.chooser.get_untracked().is_none());
+}
+
+#[test]
+fn right_clicking_a_url_does_not_show_the_wiki_link_menu() {
+    let source = FakeSource::new(&[("p1", "One", "[仕様](https://example.net/a)")]);
+    let state = FolioState::new(source, true);
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let record = opened.clone();
+    *state.open_url_runner.borrow_mut() = Box::new(move |url| {
+        record.borrow_mut().push(url.to_owned());
+        Ok(())
+    });
+    let mut ui = mount(state.clone());
+    let point = editor_text_point(&state, "p1", 0, "仕様");
+
+    click_other_button(&mut ui, point, PointerButton::Secondary);
+    assert!(state.link_menu.get_untracked().is_none());
+    assert!(!visible_text().contains("新しいウィンドウで開く"));
+    assert!(
+        opened.borrow().is_empty(),
+        "the right click neither opens the browser nor the wiki link menu"
+    );
+}
+
+#[test]
+fn open_url_prefers_xdg_open_and_falls_back_to_gio() {
+    let calls: RefCell<Vec<(String, Vec<String>)>> = RefCell::new(Vec::new());
+    let run = |program: &str, args: &[&str]| {
+        calls.borrow_mut().push((
+            program.to_owned(),
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+        ));
+        program == "gio"
+    };
+    assert_eq!(open_url_with("https://example.org/x", &run), Ok(()));
+    assert_eq!(
+        *calls.borrow(),
+        vec![
+            (
+                "xdg-open".to_owned(),
+                vec!["https://example.org/x".to_owned()]
+            ),
+            (
+                "gio".to_owned(),
+                vec!["open".to_owned(), "https://example.org/x".to_owned()]
+            )
+        ]
+    );
+
+    calls.borrow_mut().clear();
+    assert!(open_url_with("file:///tmp/x", &run).is_err());
+    assert!(
+        calls.borrow().is_empty(),
+        "non-HTTP URLs never reach the opener"
+    );
+
+    assert!(
+        open_url_with("https://example.org/x", &|_, _| false).is_err(),
+        "a missing browser is reported, not silently ignored"
+    );
+}
+
+#[test]
 fn a_same_title_link_shows_the_chooser_and_the_row_opens_its_page() {
     let source = FakeSource::new(&[
         ("p1", "One", "[[Dup]]"),
@@ -5080,6 +5201,40 @@ fn a_same_title_link_shows_the_chooser_and_the_row_opens_its_page() {
 
     assert_eq!(state.active_id().as_deref(), Some("a"));
     assert!(state.chooser.get_untracked().is_none());
+}
+
+#[test]
+fn the_same_title_chooser_renders_aliases_and_markdown_as_plain_previews() {
+    let target_id = "a".repeat(64);
+    let candidate_body =
+        format!("[[id:{target_id}|短い表示名]] [表示](https://example.net/a) **強調**");
+    let label_less_body = format!("[[id:{target_id}]] の抜粋");
+    let source = FakeSource::new(&[
+        ("p1", "One", "[[Dup]]"),
+        ("a", "Dup", candidate_body.as_str()),
+        ("b", "Dup", label_less_body.as_str()),
+        (target_id.as_str(), "解決先", "target body"),
+    ]);
+    let state = FolioState::new(source, true);
+    let mut ui = mount(state.clone());
+
+    click_editor_text(&mut ui, &state, "p1", 0, "Dup", Modifiers::default());
+    assert!(state.chooser.get_untracked().is_some());
+    let text = visible_text();
+    assert!(
+        text.contains("短い表示名 表示 強調"),
+        "the chooser renders the alias label and strips Markdown: {text}"
+    );
+    assert!(
+        text.contains("解決先 の抜粋"),
+        "the chooser resolves a label-less id to the current title: {text}"
+    );
+    assert!(!text.contains("id:"), "the raw id must not leak: {text}");
+    assert!(
+        !text.contains("]("),
+        "raw Markdown links must not leak: {text}"
+    );
+    assert!(!text.contains("**"), "raw emphasis must not leak: {text}");
 }
 
 #[test]
@@ -7117,7 +7272,7 @@ fn chooser_previews_use_the_body_face_for_prose_and_mono_for_code() {
 
     let (sans, mono) = crate::fonts();
     let prose = find_text_node("alpha body").expect("the prose preview is drawn");
-    let code = find_text_node("2026-11-16 * 買い物").expect("the code preview is drawn");
+    let code = find_text_node("2026-11-16 買い物").expect("the code preview is drawn");
     with_doc(|document| {
         assert_eq!(
             document.nodes[prose].computed.font_family.0.to_string(),
@@ -8236,6 +8391,76 @@ fn home_palette_and_link_cards_show_formatted_excerpts() {
     assert!(
         text.contains("解決先 表示 強調 箇条書き"),
         "the palette excerpt is formatted: {text}"
+    );
+    assert!(!text.contains("id:"), "the palette hides raw ids: {text}");
+    assert!(
+        !text.contains("[["),
+        "the palette hides raw brackets: {text}"
+    );
+}
+
+#[test]
+fn long_alias_ids_do_not_leak_in_home_link_and_palette_excerpts() {
+    let target_id = "a1".repeat(32);
+    let raw_body = format!(
+        "[[id:{target_id}|短い表示名]] と [[id:{target_id}|別名]] と [[id:{target_id}|三つ目]]"
+    );
+    assert!(
+        raw_body.chars().count() > 200,
+        "the raw body exceeds the old 160-char cutoff"
+    );
+    let link_body = format!("[[id:{target_id}|別名]] の抜粋");
+    let source = FakeSource::new(&[
+        ("p1", "One", raw_body.as_str()),
+        (target_id.as_str(), "解決先", "target body"),
+        ("p2", "Two", link_body.as_str()),
+    ]);
+    let now = unix_now();
+    *source.frecency.borrow_mut() = vec![
+        FrecencyEntry {
+            id: "p1".to_owned(),
+            count: 5,
+            last_open: now,
+        },
+        FrecencyEntry {
+            id: "p2".to_owned(),
+            count: 4,
+            last_open: now,
+        },
+    ];
+    let two = source.summary("p2");
+    source.set_links(
+        "p1",
+        Links {
+            outgoing: vec![two],
+            ..Links::default()
+        },
+    );
+    let state = FolioState::new(source, true);
+    let mut ui = mount(state.clone());
+    shortcut(&mut ui, "t");
+    state.close_tab_by_id("p1");
+    ui.update();
+    let text = visible_text();
+    assert!(
+        text.contains("短い表示名 と 別名 と 三つ目"),
+        "the home card keeps the rendered text: {text}"
+    );
+    assert!(
+        text.contains("別名 の抜粋"),
+        "the link card keeps the rendered text: {text}"
+    );
+    assert!(!text.contains("id:"), "the home cards hide raw ids: {text}");
+    assert!(
+        !text.contains("[["),
+        "the home cards hide raw brackets: {text}"
+    );
+
+    shortcut(&mut ui, "k");
+    let text = visible_text();
+    assert!(
+        text.contains("短い表示名 と 別名 と 三つ目"),
+        "the palette keeps the rendered text: {text}"
     );
     assert!(!text.contains("id:"), "the palette hides raw ids: {text}");
     assert!(

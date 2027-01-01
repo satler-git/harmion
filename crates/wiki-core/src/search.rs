@@ -3,6 +3,17 @@
 
 use unicode_normalization::UnicodeNormalization;
 
+/// How many displayed characters a label-less `[[id:...]]` contributes to a
+/// rendered excerpt when the caller has no title resolver. The real title is
+/// usually short, but a label-less Content reference must still budget enough
+/// raw text for the client to resolve it without leaking the `id:` syntax.
+const UNRESOLVED_ID_DISPLAY_CHARS: usize = 20;
+
+/// Safety bound for the raw source inspected while cutting a rendered excerpt.
+/// The rendered budget is tiny, but long hidden targets must not make the scan
+/// unbounded.
+const RENDERED_EXCERPT_RAW_LIMIT: usize = 4096;
+
 pub fn normalize_search(text: &str) -> String {
     text.nfkc().collect::<String>().to_lowercase()
 }
@@ -35,7 +46,9 @@ fn strip_links(text: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
             let open = if rest.starts_with("![[") { i + 1 } else { i };
             let content_start = open + 2;
             let Some(close_rel) = text[content_start..].find("]]") else {
-                out.push_str(rest);
+                // A caller that truncated the source (or malformed input) may
+                // leave an unclosed wiki link at the tail. Never expose its
+                // raw `[[id:...` syntax in a rendered excerpt.
                 break;
             };
             let close = content_start + close_rel;
@@ -152,6 +165,103 @@ pub fn plain_excerpt_with(body: &str, resolve: &dyn Fn(&str) -> Option<String>) 
     let text = strip_inline_code(&text);
     let text = strip_emphasis(&text);
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The raw prefix of `text` whose rendered form stays at or below `max_chars`.
+///
+/// Cuts happen only between inline elements, so a wiki link, Markdown link,
+/// emphasis span or code span is either kept whole or left out entirely. The
+/// budget counts what the user sees: labels for labelled links and `id:`
+/// references, resolved titles when a resolver is available, and a short
+/// estimate for label-less IDs without one. At most
+/// [`RENDERED_EXCERPT_RAW_LIMIT`] raw bytes are returned.
+pub fn rendered_excerpt_with<'a>(
+    text: &'a str,
+    max_chars: usize,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> &'a str {
+    if max_chars == 0 {
+        return "";
+    }
+    let mut cursor = 0usize;
+    let mut used = 0usize;
+    let elements = crate::inline_elements(text);
+    for element in elements {
+        let mut start = element.start;
+        // `![alt](url)` is grouped from `[`; keep the bang with its image so
+        // the image is not cut between `!` and `]`.
+        if start > cursor
+            && text.as_bytes().get(start - 1) == Some(&b'!')
+            && text[start..].starts_with('[')
+        {
+            start -= 1;
+        }
+        if start > cursor {
+            for ch in text[cursor..start].chars() {
+                let bytes = ch.len_utf8();
+                if cursor + bytes > RENDERED_EXCERPT_RAW_LIMIT || used.saturating_add(1) > max_chars
+                {
+                    return &text[..cursor];
+                }
+                cursor += bytes;
+                used += 1;
+            }
+        }
+        let raw_len = element.end.saturating_sub(start);
+        if cursor + raw_len > RENDERED_EXCERPT_RAW_LIMIT {
+            return &text[..cursor];
+        }
+        let chars = element_display_chars(&text[start..element.end], resolve);
+        if used.saturating_add(chars) > max_chars {
+            return &text[..cursor];
+        }
+        used += chars;
+        cursor = element.end;
+    }
+    for ch in text[cursor..].chars() {
+        let bytes = ch.len_utf8();
+        if cursor + bytes > RENDERED_EXCERPT_RAW_LIMIT || used.saturating_add(1) > max_chars {
+            return &text[..cursor];
+        }
+        cursor += bytes;
+        used += 1;
+    }
+    &text[..cursor]
+}
+
+/// The rendered character count of one complete inline element.
+fn element_display_chars(element: &str, resolve: &dyn Fn(&str) -> Option<String>) -> usize {
+    if let Some(inner) = wiki_link_inner(element) {
+        let (target, label) = inner
+            .split_once('|')
+            .map_or((inner, None), |(target, label)| (target, Some(label)));
+        if let Some(label) = label {
+            return label.chars().count();
+        }
+        let target = target.split('#').next().unwrap_or(target);
+        if let Some(id) = target.strip_prefix("id:") {
+            return resolve(id).map_or(UNRESOLVED_ID_DISPLAY_CHARS, |title| title.chars().count());
+        }
+        return target.chars().count();
+    }
+    let rendered = strip_links(element, resolve);
+    let rendered = strip_inline_code(&rendered);
+    let rendered = strip_emphasis(&rendered);
+    rendered.chars().count()
+}
+
+/// The source inside a complete `[[...]]` or `![[...]]` inline element.
+fn wiki_link_inner(element: &str) -> Option<&str> {
+    let open = if element.starts_with("![[") {
+        3
+    } else if element.starts_with("[[") {
+        2
+    } else {
+        return None;
+    };
+    element
+        .strip_suffix("]]")
+        .map(|without_close| &without_close[open..])
 }
 
 /// A short plain-text card excerpt: the same marker, link and inline code
@@ -793,5 +903,83 @@ mod tests {
         assert!(structured_card_excerpt(body, 0, 10).is_empty());
         assert!(structured_card_excerpt(body, 10, 0).is_empty());
         assert!(structured_card_excerpt("\n\n  \n", 10, 10).is_empty());
+    }
+
+    #[test]
+    fn rendered_excerpt_keeps_many_long_id_links() {
+        let id = "a".repeat(64);
+        let body = format!("[[id:{id}|短い表示名]] と [[id:{id}|別名]] と [[id:{id}|三つ目]]");
+        assert!(
+            body.chars().count() > 200,
+            "the raw body is longer than the 160-char view budget"
+        );
+        let cut = rendered_excerpt_with(&body, 160, &|_| None);
+        assert_eq!(cut, body, "the displayed text is only a few characters");
+        let rendered = plain_excerpt_with(cut, &|_| None);
+        assert!(rendered.contains("短い表示名"));
+        assert!(!rendered.contains("[["), "{rendered}");
+        assert!(!rendered.contains("id:"), "{rendered}");
+    }
+
+    #[test]
+    fn rendered_excerpt_never_cuts_inside_a_link_or_markdown_link() {
+        let id = "b".repeat(64);
+        let prefix = "x".repeat(158);
+
+        let wiki = format!("{prefix}[[id:{id}|長い表示名]]");
+        let cut = rendered_excerpt_with(&wiki, 160, &|_| Some("長い表示名".to_owned()));
+        assert_eq!(cut, prefix, "158 + 5 displayed characters does not fit");
+        let rendered = plain_excerpt_with(cut, &|_| Some("長い表示名".to_owned()));
+        assert!(!rendered.contains("[["), "{rendered}");
+        assert!(!rendered.contains("id:"), "{rendered}");
+
+        let markdown = format!(
+            "{prefix}[長い表示名](https://example.org/{})",
+            "y".repeat(100)
+        );
+        let cut = rendered_excerpt_with(&markdown, 160, &|_| None);
+        assert_eq!(cut, prefix, "158 + 5 displayed characters does not fit");
+        let rendered = plain_excerpt_with(cut, &|_| None);
+        assert!(!rendered.contains("]("), "{rendered}");
+
+        let exact = format!("{prefix}[短い](https://example.org/x)");
+        let cut = rendered_excerpt_with(&exact, 160, &|_| None);
+        assert_eq!(cut, exact, "158 + 2 displayed characters exactly fits");
+        let rendered = plain_excerpt_with(cut, &|_| None);
+        assert!(rendered.ends_with("短い"));
+        assert!(!rendered.contains("]("), "{rendered}");
+    }
+
+    #[test]
+    fn rendered_excerpt_budgets_label_less_ids_by_title_or_estimate() {
+        let id = "c".repeat(64);
+        let body = format!("{}[[id:{id}]]", "a".repeat(150));
+        let cut = rendered_excerpt_with(&body, 170, &|_| None);
+        assert_eq!(cut, body, "the 20-character estimate fits");
+        let cut = rendered_excerpt_with(&body, 169, &|_| None);
+        assert_eq!(cut, "a".repeat(150));
+
+        let title = "abcdefghij".to_owned();
+        let resolve = |_id: &str| Some(title.clone());
+        let cut = rendered_excerpt_with(&body, 160, &resolve);
+        assert_eq!(cut, body, "150 + the resolved 10-character title");
+        let cut = rendered_excerpt_with(&body, 159, &resolve);
+        assert_eq!(cut, "a".repeat(150));
+    }
+
+    #[test]
+    fn rendered_excerpt_has_a_raw_byte_safety_limit() {
+        let text = "x".repeat(RENDERED_EXCERPT_RAW_LIMIT + 1000);
+        let cut = rendered_excerpt_with(&text, usize::MAX, &|_| None);
+        assert_eq!(cut.len(), RENDERED_EXCERPT_RAW_LIMIT);
+        assert_eq!(cut.chars().count(), RENDERED_EXCERPT_RAW_LIMIT);
+    }
+
+    #[test]
+    fn unclosed_wiki_link_never_leaks_raw_id_syntax() {
+        let text = format!("before [[id:{}", "d".repeat(64));
+        let rendered = plain_excerpt_with(&text, &|_| None);
+        assert_eq!(rendered, "before");
+        assert!(!rendered.contains("id:"));
     }
 }

@@ -14,6 +14,13 @@ pub(crate) fn title_set(titles: impl IntoIterator<Item = String>) -> TitleSet {
     Rc::new(RefCell::new(titles.into_iter().collect()))
 }
 
+/// Whether a body link names a wiki page or an external HTTP(S) URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkKind {
+    Wiki,
+    Web,
+}
+
 /// How a body link was activated (D-52).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkGesture {
@@ -34,9 +41,9 @@ pub(crate) enum LinkGesture {
     SendToWindow,
 }
 
-/// Where the clicked link sits in the host body, when the click came from the
-/// body itself. The chooser uses this to normalize the clicked link to an
-/// `id:` reference without touching a stale or shifted range.
+/// Where a clicked wiki link sits in the host body. The chooser uses this to
+/// normalize the clicked link to an `id:` reference without touching a stale
+/// or shifted range. External links never carry this record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LinkClick {
     /// The editor the click came from. A tab body and an in-place embed each
@@ -52,17 +59,21 @@ pub(crate) struct LinkClick {
     pub(crate) source: String,
 }
 
-/// One body link activation: the target, the click gesture and, for host-body
-/// links, the clicked source location.
+/// One body link activation: the Wiki target or web destination, the click
+/// gesture and, for host-body wiki links, the clicked source location.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LinkActivation {
     /// The document buffer the clicked link belongs to. A tab body passes the
     /// tab's buffer id; an editable embed passes the target buffer's id (the
     /// embedding side wires this when it builds its `editor_view` call).
     pub(crate) source_id: String,
-    /// The raw `[[...]]` target, the part before `|`.
+    /// The raw `[[...]]` target (the part before `|`), or the validated
+    /// HTTP(S) destination for a `Web` activation.
     pub(crate) target: String,
+    pub(crate) kind: LinkKind,
     pub(crate) gesture: LinkGesture,
+    /// Wiki links carry the source location used by the chooser. External
+    /// links do not normalize anything, so this is `None` for `Web`.
     pub(crate) click: Option<LinkClick>,
 }
 
@@ -79,6 +90,16 @@ pub(super) struct PendingLinkClick {
 /// host-body click, the clicked editor and link location, so the shell can
 /// normalize the link in the right buffer and editor.
 pub(crate) type LinkOpener = Rc<dyn Fn(&LinkActivation)>;
+
+/// The inline link under the pointer, with the information the activation
+/// needs. A wiki link carries its normalization range; a web link carries only
+/// the validated browser destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkHit {
+    pub(crate) kind: LinkKind,
+    pub(crate) target: String,
+    pub(crate) click: Option<LinkClick>,
+}
 
 /// The gesture a click asks for. The primary modifier (Ctrl/Cmd) wins over
 /// Shift: Ctrl+Shift+click opens a foreground tab, Ctrl+click a background
@@ -98,19 +119,27 @@ pub(crate) fn link_gesture(modifiers: Modifiers) -> LinkGesture {
     }
 }
 
-/// The wiki link at a byte of the text, from the inline spans. A web link, a
+/// The wiki or web link at a byte of the text, from the inline spans. A
 /// non-link byte or a link without a target returns `None`.
-pub(super) fn link_hit_at(text: &str, at: usize, editor: EditorRef) -> Option<LinkClick> {
+pub(super) fn link_hit_at(text: &str, at: usize, editor: EditorRef) -> Option<LinkHit> {
     let spans = inline_spans(text);
-    let index = spans
-        .iter()
-        .position(|span| span.kind == InlineKind::Link && (span.start..span.end).contains(&at))?;
+    let index = spans.iter().position(|span| {
+        matches!(span.kind, InlineKind::Link | InlineKind::WebLink)
+            && (span.start..span.end).contains(&at)
+    })?;
     let span = &spans[index];
     let target = span
         .target
         .as_ref()
         .filter(|target| !target.trim().is_empty())?
         .clone();
+    if span.kind == InlineKind::WebLink {
+        return Some(LinkHit {
+            kind: LinkKind::Web,
+            target,
+            click: None,
+        });
+    }
     let label = span.label.clone().unwrap_or_else(|| target.clone());
     let mut start = span.start;
     let mut end = span.end;
@@ -146,12 +175,17 @@ pub(super) fn link_hit_at(text: &str, at: usize, editor: EditorRef) -> Option<Li
     }) {
         end = marker.end;
     }
-    Some(LinkClick {
+    let click = LinkClick {
         editor,
         range: start..end,
-        target,
+        target: target.clone(),
         label,
         source: text.get(start..end)?.to_owned(),
+    };
+    Some(LinkHit {
+        kind: LinkKind::Wiki,
+        target,
+        click: Some(click),
     })
 }
 

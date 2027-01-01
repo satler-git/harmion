@@ -1,6 +1,7 @@
 package org.harmion.folio
 
 import org.harmion.folio.core.normalizeSearch as coreNormalizeSearch
+import org.harmion.folio.core.plainExcerpt
 import org.harmion.folio.core.searchHighlight as coreSearchHighlight
 import org.json.JSONObject
 
@@ -45,7 +46,9 @@ internal fun searchHits(items: List<JSONObject>, index: LinkIndex): List<SearchH
                 when (descriptor.optString("type")) {
                     "body" -> {
                         bodySeen = true
-                        bodyExcerpt = excerpt
+                        // Highlight ranges are computed on this same cleaned text, so
+                        // removed wiki/Markdown syntax never shifts them.
+                        bodyExcerpt = plainExcerpt(excerpt)
                     }
                     "attribute" -> {
                         if (field.optBoolean("matched")) titleMatch = true

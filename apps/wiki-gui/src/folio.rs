@@ -17,7 +17,7 @@ use super::*;
 use crate::editor_proof::{
     AttachmentContent, CollectionContent, CollectionItem, CompletionBinding, CompletionUi,
     EditorOptions, EmbedContent, EmbedEdit, EmbedRef, EmbedResolver, EmbedState, FindHighlights,
-    LinkActivation, LinkClick, LinkGesture, LinkOpener, TitleSet, completion_popup_view,
+    LinkActivation, LinkClick, LinkGesture, LinkKind, LinkOpener, TitleSet, completion_popup_view,
     contain_size, editor_view, embed_cache_key, embed_has_fragment, embeds_in, hash_of,
     intrinsic_embed_state, title_set,
 };
@@ -107,6 +107,9 @@ enum ClipboardImage {
 }
 
 type ClipboardImageReader = Box<dyn Fn() -> ClipboardImage>;
+/// Runs the desktop URL opener. Tests replace this so a link click never
+/// launches a real browser process.
+type OpenUrlRunner = Box<dyn Fn(&str) -> Result<(), String>>;
 const MAX_RETRY_DELAY_MS: u64 = 8_000;
 /// How often a deferred external update checks whether the IME composition
 /// that postponed it has ended.
@@ -1503,6 +1506,9 @@ pub(crate) struct FolioState {
     /// Probes the system clipboard for an image when the editor gets Ctrl+V.
     /// Replaced by tests so the paste path does not touch the real clipboard.
     clipboard_image_reader: Rc<RefCell<ClipboardImageReader>>,
+    /// Opens an HTTP(S) URL in the desktop browser. Replaced by tests so a
+    /// link click does not spawn `xdg-open`.
+    open_url_runner: Rc<RefCell<OpenUrlRunner>>,
     /// Scroll containers of home tabs, keyed by tab id, for `j`/`k` paging.
     home_scrolls: Rc<RefCell<BTreeMap<String, NodeRef>>>,
     root: NodeRef,
@@ -1887,6 +1893,7 @@ impl FolioState {
             find: Rc::new(FindState::new()),
             menu_generation: signal(0),
             clipboard_image_reader: Rc::new(RefCell::new(Box::new(read_clipboard_image))),
+            open_url_runner: Rc::new(RefCell::new(Box::new(open_url))),
             home_scrolls: Rc::new(RefCell::new(BTreeMap::new())),
             root: node_ref(),
             add_button: node_ref(),
@@ -6151,6 +6158,12 @@ impl FolioState {
         let source_id = activation.source_id.as_str();
         let target = raw.trim();
         if target.is_empty() {
+            return;
+        }
+        if activation.kind == LinkKind::Web {
+            if let Err(error) = (self.open_url_runner.borrow())(target) {
+                eprintln!("wiki-gui: URL を開けません: {error}");
+            }
             return;
         }
         let fragment = target
@@ -11749,6 +11762,36 @@ fn open_attachment_externally(name: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Opens an HTTP(S) URL with the desktop opener, falling back to `gio open`.
+/// `run` is injected so tests can assert the order without spawning a browser.
+fn open_url_with(url: &str, run: &dyn Fn(&str, &[&str]) -> bool) -> Result<(), String> {
+    if !harmion_wiki_core::is_web_url(url) {
+        return Err("http/https の URL だけを開けます".to_owned());
+    }
+    if run("xdg-open", &[url]) {
+        return Ok(());
+    }
+    if run("gio", &["open", url]) {
+        return Ok(());
+    }
+    Err("外部ブラウザを起動できません".to_owned())
+}
+
+fn run_external_command(program: &str, args: &[&str]) -> bool {
+    use std::process::{Command, Stdio};
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+fn open_url(url: &str) -> Result<(), String> {
+    open_url_with(url, &run_external_command)
+}
+
 /// The edit that inserts the canonical `![[id:<id>]]` embed. When the cursor is
 /// in the middle of a text line, newlines are added around the embed so the
 /// parser sees it as its own block; on an empty line the embed alone is
@@ -11775,6 +11818,19 @@ fn attachment_markup(body: &str, offset: usize, id: &str) -> (std::ops::Range<us
 /// embeds become display names, Markdown becomes prose, and raw ids never leak.
 fn display_excerpt(raw: &str, titles: &BTreeMap<String, String>) -> String {
     harmion_wiki_core::plain_excerpt_with(raw, &|id| titles.get(id).cloned())
+}
+
+/// Up to `max_lines` rendered excerpt lines for the same-title chooser. Unlike
+/// [`display_excerpt`], the line structure is kept because the chooser stacks
+/// the candidate previews.
+fn chooser_excerpt(raw: &str, titles: &BTreeMap<String, String>, max_lines: usize) -> String {
+    harmion_wiki_core::structured_card_excerpt_with(raw, max_lines, 160, &|id| {
+        titles.get(id).cloned()
+    })
+    .into_iter()
+    .map(|line| line.text)
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 fn page_card(

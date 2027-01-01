@@ -363,6 +363,12 @@
             bins = [ "wiki-gui" ];
             extraInstall = ''
               wrapProgram $out/bin/wiki-gui \
+                --prefix PATH : ${
+                  pkgs.lib.makeBinPath [
+                    pkgs.xdg-utils
+                    pkgs.glib
+                  ]
+                } \
                 --prefix LD_LIBRARY_PATH : ${
                   pkgs.lib.makeLibraryPath [
                     pkgs.wayland

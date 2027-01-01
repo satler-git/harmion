@@ -833,13 +833,7 @@ private fun CollapsedPreview(text: String, onExpand: () -> Unit) {
 
 /** The first lines of [body], used by a collapsed embed. */
 internal fun embedPreview(body: String, maxLines: Int = 2, maxChars: Int = 120): String {
-    val text =
-        body
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .take(maxLines)
-            .joinToString(" ")
+    val text = plainLinePreview(body, maxLines)
     return if (text.length > maxChars) text.take(maxChars).trimEnd() + "…" else text
 }
 

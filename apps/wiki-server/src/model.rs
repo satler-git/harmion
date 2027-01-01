@@ -311,9 +311,7 @@ pub fn excerpt(body: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    text.chars()
-        .take(SUMMARY_EXCERPT_CHARS)
-        .collect::<String>()
+    harmion_wiki_core::rendered_excerpt_with(&text, SUMMARY_EXCERPT_CHARS, &|_| None)
         .trim_end()
         .to_owned()
 }
@@ -370,6 +368,16 @@ mod tests {
             "- top   \n  - nested\n    - deeper\n\t- tabbed\n# 見出し\n```\n!```\n\n関連: legacy\n";
         let text = excerpt(body);
         assert_eq!(text, "- top\n  - nested\n    - deeper\n\t- tabbed");
+    }
+
+    #[test]
+    fn excerpt_keeps_long_id_links_whole_instead_of_breaking_the_syntax() {
+        let id = "a".repeat(64);
+        let body = format!("[[id:{id}|短い表示名]] と [[id:{id}|別名]] と [[id:{id}|三つ目]]");
+        assert!(body.chars().count() > 200);
+        let text = excerpt(&body);
+        assert_eq!(text, body, "the rendered text stays well below 160 chars");
+        assert!(!text.is_empty());
     }
 
     #[test]

@@ -3235,9 +3235,7 @@ pub(crate) fn excerpt_of(body: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    text.chars()
-        .take(CARD_EXCERPT_CHARS)
-        .collect::<String>()
+    harmion_wiki_core::rendered_excerpt_with(&text, CARD_EXCERPT_CHARS, &|_| None)
         .trim_end()
         .to_owned()
 }

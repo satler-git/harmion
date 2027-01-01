@@ -1648,3 +1648,12 @@ fn excerpt_of_preserves_nested_bullet_indentation_and_line_breaks() {
     let long = "あ".repeat(300);
     assert_eq!(excerpt_of(&long).chars().count(), 160);
 }
+
+#[test]
+fn excerpt_of_keeps_long_id_links_whole_until_the_rendered_budget() {
+    let id = "a".repeat(64);
+    let body = format!("[[id:{id}|短い表示名]] と [[id:{id}|別名]] と [[id:{id}|三つ目]]");
+    assert!(body.chars().count() > 200);
+    assert_eq!(excerpt_of(&body), body);
+    assert!(!harmion_wiki_core::plain_excerpt(&excerpt_of(&body)).contains("id:"));
+}

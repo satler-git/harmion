@@ -153,11 +153,7 @@ internal fun TemplatePickerScreen(
             ) {
                 items(visible, key = { it.id }) { template ->
                     val preview =
-                        template.body
-                            .lineSequence()
-                            .filter { it.isNotBlank() }
-                            .take(2)
-                            .joinToString(" ")
+                        plainLinePreview(template.body, maxLines = 2)
                     val title = template.title.ifBlank { stringResource(R.string.action_new_page) }
                     Column {
                         Column(
@@ -193,4 +189,3 @@ internal fun TemplatePickerScreen(
         }
     }
 }
-

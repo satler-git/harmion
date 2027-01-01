@@ -5270,39 +5270,78 @@ fn link_at_reads_the_target_of_a_wiki_link_only() {
 
     let editor = editor_ref();
     let hit = link_hit_at(text, 5, editor).expect("a wiki link");
-    assert_eq!(hit.range, 2..11);
+    assert_eq!(hit.kind, LinkKind::Wiki);
+    let click = hit.click.as_ref().expect("a wiki link location");
+    assert_eq!(click.range, 2..11);
     assert_eq!(hit.target, "Folio");
-    assert_eq!(hit.label, "Folio");
-    assert_eq!(hit.source, "[[Folio]]");
-    assert_eq!(hit.editor, editor, "the click keeps its source editor");
+    assert_eq!(click.label, "Folio");
+    assert_eq!(click.source, "[[Folio]]");
+    assert_eq!(click.editor, editor, "the click keeps its source editor");
 
     let labelled = "a [[Folio|表示名]] b";
     let label = labelled.find("表示名").unwrap();
     let hit = link_hit_at(labelled, label + 1, editor).expect("a labelled wiki link");
-    assert_eq!(hit.range, 2..labelled.find("]]").unwrap() + 2);
+    let click = hit.click.as_ref().expect("a labelled wiki link location");
+    assert_eq!(hit.kind, LinkKind::Wiki);
+    assert_eq!(click.range, 2..labelled.find("]]").unwrap() + 2);
     assert_eq!(hit.target, "Folio");
-    assert_eq!(hit.label, "表示名");
-    assert_eq!(hit.source, "[[Folio|表示名]]");
+    assert_eq!(click.label, "表示名");
+    assert_eq!(click.source, "[[Folio|表示名]]");
 
     let bold = "**[[Folio]]**";
     let hit = link_hit_at(bold, 5, editor).expect("a link inside bold text");
-    assert_eq!(hit.range, 2..11);
-    assert_eq!(hit.source, "[[Folio]]");
+    let click = hit.click.as_ref().expect("a link location");
+    assert_eq!(click.range, 2..11);
+    assert_eq!(click.source, "[[Folio]]");
 
     let empty_label = "a [[Folio|]] b";
     let hit = link_hit_at(empty_label, 5, editor).expect("an empty-label link");
+    let click = hit.click.as_ref().expect("an empty-label link location");
     assert_eq!(
-        hit.range,
+        click.range,
         2..empty_label.find("]]").unwrap() + 2,
         "the empty-label pipe is part of the link range"
     );
-    assert_eq!(hit.label, "Folio");
-    assert_eq!(hit.source, "[[Folio|]]");
+    assert_eq!(click.label, "Folio");
+    assert_eq!(click.source, "[[Folio|]]");
 
     let fragment = "a [[Dup#節]] b";
     let hit = link_hit_at(fragment, 5, editor).expect("a fragment link");
+    let click = hit.click.as_ref().expect("a fragment link location");
     assert_eq!(hit.target, "Dup#節");
-    assert_eq!(hit.source, "[[Dup#節]]");
+    assert_eq!(click.source, "[[Dup#節]]");
+}
+
+#[test]
+fn link_hit_at_reads_markdown_and_bare_web_links_without_a_normalization_click() {
+    let editor = editor_ref();
+    let markdown = "see [仕様](https://example.net/a) now";
+    let label = markdown.find("仕様").unwrap();
+    let hit = link_hit_at(markdown, label + 1, editor).expect("a markdown web link");
+    assert_eq!(hit.kind, LinkKind::Web);
+    assert_eq!(hit.target, "https://example.net/a");
+    assert!(hit.click.is_none(), "web links never normalize a wiki link");
+
+    let bare = "see https://example.org/x now";
+    let at = bare.find("https://").unwrap();
+    let hit = link_hit_at(bare, at + 1, editor).expect("a bare web link");
+    assert_eq!(hit.kind, LinkKind::Web);
+    assert_eq!(hit.target, "https://example.org/x");
+    assert!(hit.click.is_none());
+}
+
+#[test]
+fn urls_in_code_blocks_and_inline_code_are_not_activatable() {
+    let code = "intro\n\n```\nhttps://example.org/x\n```\n";
+    let at = code.find("https://").unwrap() + 1;
+    assert!(
+        link_is_in_code_or_embed(code, at),
+        "a URL inside a code block is not a body link"
+    );
+    assert!(
+        link_hit_at("`https://example.org/x`", 5, editor_ref()).is_none(),
+        "a URL inside inline code is not a web link span"
+    );
 }
 
 #[test]
