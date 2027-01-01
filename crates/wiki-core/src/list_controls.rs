@@ -10,7 +10,7 @@ use crate::outline_edit::{
     OutlineEditItem, boundary, fold_range_with, hidden_line_indices_with, line_end_at,
     line_index_of, line_start_at, outline_item_at, protected_block_lines,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A GFM task item line (`- [ ]`, `* [x]`, `+ [X]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,14 +371,28 @@ pub struct IndentGuide {
     pub dashed: bool,
 }
 
-/// Solid and dashed indent guides for the visible lines of `text`.
-pub fn indent_guides(text: &str, folded_starts: &[usize]) -> Vec<IndentGuide> {
+/// One visible indent guide together with the parent list item it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndentGuideWithOwner {
+    /// Zero-based line index the guide is drawn on.
+    pub line: usize,
+    /// Indent column before the guide's column on that line.
+    pub anchor: usize,
+    pub dashed: bool,
+    /// Byte offset of the owning parent list item's line start.
+    pub owner_start: usize,
+    /// Whether the owning parent can be folded. Parents whose subtree crosses
+    /// a protected code, table or embed block are not foldable.
+    pub foldable: bool,
+}
+
+fn indent_guides_inner(text: &str, folded_starts: &[usize]) -> Vec<IndentGuideWithOwner> {
     let protected = protected_block_lines(text);
     let hidden: BTreeSet<usize> = hidden_line_indices_with(text, folded_starts, &protected)
         .into_iter()
         .collect();
     let items = list_guide_items_with(text, &protected, &hidden);
-    let mut out: BTreeSet<(usize, usize, bool)> = BTreeSet::new();
+    let mut out: BTreeMap<(usize, usize, bool), usize> = BTreeMap::new();
 
     // A depth with at least two siblings under the same parent gets a solid
     // guide on each of those items' own lines. A lone child gets none.
@@ -408,7 +422,8 @@ pub fn indent_guides(text: &str, folded_starts: &[usize]) -> Vec<IndentGuide> {
             scan += 1;
         }
         if siblings >= 2 {
-            out.insert((current.line, current.anchor, false));
+            out.entry((current.line, current.anchor, false))
+                .or_insert(items[parent].start);
         }
     }
 
@@ -428,19 +443,81 @@ pub fn indent_guides(text: &str, folded_starts: &[usize]) -> Vec<IndentGuide> {
             let to = items[next - 1].line;
             for line in from..=to {
                 if !hidden.contains(&line) && !protected.contains(&line) {
-                    out.insert((line, parent.anchor, true));
+                    out.entry((line, parent.anchor, true))
+                        .or_insert(parent.start);
                 }
             }
         }
     }
 
     out.into_iter()
-        .map(|(line, anchor, dashed)| IndentGuide {
-            line,
-            anchor,
-            dashed,
+        .map(|((line, anchor, dashed), owner_start)| {
+            let foldable = outline_item_at(text, owner_start).is_some_and(|item| {
+                item.start == owner_start && fold_range_with(text, &item, &protected).is_some()
+            });
+            IndentGuideWithOwner {
+                line,
+                anchor,
+                dashed,
+                owner_start,
+                foldable,
+            }
         })
         .collect()
+}
+
+/// Solid and dashed indent guides for the visible lines of `text`.
+pub fn indent_guides(text: &str, folded_starts: &[usize]) -> Vec<IndentGuide> {
+    indent_guides_inner(text, folded_starts)
+        .into_iter()
+        .map(|guide| IndentGuide {
+            line: guide.line,
+            anchor: guide.anchor,
+            dashed: guide.dashed,
+        })
+        .collect()
+}
+
+/// Solid and dashed indent guides for the visible lines of `text`, each with
+/// the foldable parent item that owns it.
+pub fn indent_guides_with_owners(text: &str, folded_starts: &[usize]) -> Vec<IndentGuideWithOwner> {
+    indent_guides_inner(text, folded_starts)
+}
+
+/// The number of list items hidden under `parent_start` when that item is
+/// folded. Counts every list item line (bullet, ordered or task) at any depth
+/// inside the item's fold range; blank lines, continuation text lines and
+/// protected block lines are not counted. Returns 0 when `parent_start` is not
+/// a foldable list item (including when its subtree crosses a protected block).
+pub fn folded_hidden_item_count(text: &str, parent_start: usize) -> usize {
+    let protected = protected_block_lines(text);
+    let Some(item) = outline_item_at(text, parent_start) else {
+        return 0;
+    };
+    if item.start != parent_start {
+        return 0;
+    }
+    let Some((from, end)) = fold_range_with(text, &item, &protected) else {
+        return 0;
+    };
+    let mut count = 0;
+    let mut line_start = from;
+    let mut line_index = line_index_of(text, from);
+    while line_start <= end && line_start <= text.len() {
+        let line_end = line_end_at(text, line_start);
+        if !protected.contains(&line_index)
+            && let Some(child) = outline_item_at(text, line_start)
+            && child.start == line_start
+        {
+            count += 1;
+        }
+        if line_end >= end || line_end >= text.len() {
+            break;
+        }
+        line_start = line_end + 1;
+        line_index += 1;
+    }
+    count
 }
 
 /// Drops folds that hide the line containing `offset`, so moving the caret into
@@ -720,6 +797,63 @@ mod tests {
 
         let no_sibling = "- a\n  - b\n  - c";
         assert!(indent_guides(no_sibling, &[]).iter().all(|g| !g.dashed));
+    }
+
+    #[test]
+    fn guides_with_owners_link_solid_and_dashed_guides_to_the_right_parent() {
+        let text = "- a\n  - b\n    - c\n      - d\n      - e\n    - f\n  - g\n";
+        let a = 0;
+        let b = text.find("  - b").unwrap();
+        let c = text.find("    - c").unwrap();
+        let guides = indent_guides_with_owners(text, &[]);
+        let at = |line: usize, anchor: usize, dashed: bool| {
+            guides
+                .iter()
+                .find(|guide| {
+                    guide.line == line && guide.anchor == anchor && guide.dashed == dashed
+                })
+                .map(|guide| (guide.owner_start, guide.foldable))
+        };
+        assert_eq!(at(1, 1, false), Some((a, true)));
+        assert_eq!(at(2, 1, true), Some((b, true)));
+        assert_eq!(at(3, 1, true), Some((b, true)));
+        assert_eq!(at(3, 3, true), Some((c, true)));
+        assert_eq!(at(3, 5, false), Some((c, true)));
+    }
+
+    #[test]
+    fn guides_owned_by_a_block_crossing_parent_are_not_foldable() {
+        let text =
+            "- root\n  - parent\n    - child\n      ```\n      code\n      ```\n  - sibling\n";
+        let root = 0;
+        let parent = text.find("  - parent").unwrap();
+        let guides = indent_guides_with_owners(text, &[]);
+        let solid = guides
+            .iter()
+            .find(|guide| guide.line == 1 && guide.anchor == 1 && !guide.dashed)
+            .expect("parent has a solid guide to root");
+        assert_eq!(solid.owner_start, root);
+        assert!(!solid.foldable);
+        let dashed = guides
+            .iter()
+            .find(|guide| guide.line == 2 && guide.anchor == 1 && guide.dashed)
+            .expect("the parent connection crosses the child line");
+        assert_eq!(dashed.owner_start, parent);
+        assert!(!dashed.foldable);
+    }
+
+    #[test]
+    fn folded_hidden_item_count_counts_all_descendant_list_items_only() {
+        let text = "- parent\n  - child\n    - grand\n\n  paragraph\n  - child2\n- sibling";
+        assert_eq!(folded_hidden_item_count(text, 0), 3);
+        let child = text.find("  - child").unwrap();
+        assert_eq!(folded_hidden_item_count(text, child), 1);
+        let sibling = text.find("- sibling").unwrap();
+        assert_eq!(folded_hidden_item_count(text, sibling), 0);
+        let paragraph = text.find("  paragraph").unwrap();
+        assert_eq!(folded_hidden_item_count(text, paragraph), 0);
+        let protected = "- parent\n  ```\n  code\n  ```\n- next";
+        assert_eq!(folded_hidden_item_count(protected, 0), 0);
     }
 
     fn assert_eq_lines(guides: &[&IndentGuide], expected: &[usize]) {

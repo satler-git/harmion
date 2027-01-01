@@ -38,12 +38,12 @@ use harmion_wiki_core::{
     ListMarker, RowPosition, TableBlock, TableCell, TableCellPos, completion_patch,
     completion_trigger_at, context_for, cycle_task_at, delete_table_column, delete_table_row,
     embed_removal_range, evaluate as evaluate_edit_rule, fold_range, foldable_outline_starts,
-    hidden_line_indices, indent_guides, indent_selection_with_folds, inline_elements, inline_spans,
-    insert_table_column, insert_table_row, is_rule_key, line_index_of,
-    move_outline_item_with_folds, outline_item_at, outline_parent_at, parse_document,
-    parse_markdown_table, rank_link_candidates, remap_folds_across_edit, retain_folds,
-    reveal_folds, table_column_width_ratios, task_item_at, toggle_fold, toggle_task_at,
-    unescape_table_cell, update_table_cell, visible_list_controls,
+    folded_hidden_item_count, hidden_line_indices, indent_guides, indent_guides_with_owners,
+    indent_selection_with_folds, inline_elements, inline_spans, insert_table_column,
+    insert_table_row, is_rule_key, line_index_of, move_outline_item_with_folds, outline_item_at,
+    outline_parent_at, parse_document, parse_markdown_table, rank_link_candidates,
+    remap_folds_across_edit, retain_folds, reveal_folds, table_column_width_ratios, task_item_at,
+    toggle_fold, toggle_task_at, unescape_table_cell, update_table_cell, visible_list_controls,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -1197,6 +1197,7 @@ pub(crate) fn editor_view(
     let key_focus = focus.clone();
     let click_links = links.clone();
     let pending_link: Rc<RefCell<Option<PendingLinkClick>>> = Rc::new(RefCell::new(None));
+    let pending_guide: Rc<RefCell<Option<PendingGuideClick>>> = Rc::new(RefCell::new(None));
     let previous_selection: Rc<Cell<Option<(usize, usize)>>> = Rc::new(Cell::new(Some((0, 0))));
     let source_id = source_id.to_owned();
     let context_source_id = source_id.clone();
@@ -1400,6 +1401,7 @@ pub(crate) fn editor_view(
             .on_pointer_down({
                 let source_id = source_id.clone();
                 let pending_link = pending_link.clone();
+                let pending_guide = pending_guide.clone();
                 move |event| {
                     let Some(button) = event.button else {
                         return;
@@ -1409,8 +1411,24 @@ pub(crate) fn editor_view(
                     }
                     if button == PointerButton::Primary && event.modifiers.alt {
                         pending_link.borrow_mut().take();
+                        pending_guide.borrow_mut().take();
                         return;
                     }
+                    if button == PointerButton::Primary
+                        && let Some(hit) =
+                            guide_hit_at_pointer(editor, host, folded, event.position, list_metrics)
+                    {
+                        *pending_guide.borrow_mut() = Some(PendingGuideClick {
+                            owner_start: hit.owner_start,
+                            position: event.position,
+                            button,
+                        });
+                        pending_link.borrow_mut().take();
+                        event.prevent_default();
+                        event.stop_propagation();
+                        return;
+                    }
+                    pending_guide.borrow_mut().take();
                     let Some(mut activation) = link_at_pointer(editor, &source_id, event) else {
                         pending_link.borrow_mut().take();
                         return;
@@ -1428,7 +1446,24 @@ pub(crate) fn editor_view(
             })
             .on_pointer_up({
                 let pending_link = pending_link.clone();
+                let pending_guide = pending_guide.clone();
                 move |event| {
+                    if let Some(pending) = pending_guide.borrow_mut().take() {
+                        if event.button != Some(pending.button) {
+                            *pending_guide.borrow_mut() = Some(pending);
+                            return;
+                        }
+                        let slop =
+                            anti_webui::core::tree::with_doc(|document| document.scale.pxf(4.0));
+                        if pending.position.distance(event.position) < slop
+                            && let Some(owner_start) = pending.owner_start
+                        {
+                            toggle_fold_owner(editor, folded, owner_start);
+                        }
+                        event.prevent_default();
+                        event.stop_propagation();
+                        return;
+                    }
                     let Some(pending) = pending_link.borrow_mut().take() else {
                         return;
                     };
@@ -1446,16 +1481,25 @@ pub(crate) fn editor_view(
             })
             .on_pointer_move({
                 let pending_link = pending_link.clone();
+                let pending_guide = pending_guide.clone();
                 move |event| {
-                    let Some(position) = pending_link
+                    let slop = anti_webui::core::tree::with_doc(|document| document.scale.pxf(4.0));
+                    let guide_position = pending_guide
                         .borrow()
                         .as_ref()
-                        .map(|pending| pending.position)
-                    else {
-                        return;
-                    };
-                    let slop = anti_webui::core::tree::with_doc(|document| document.scale.pxf(4.0));
-                    if position.distance(event.position) >= slop {
+                        .map(|pending| pending.position);
+                    if let Some(position) = guide_position
+                        && position.distance(event.position) >= slop
+                    {
+                        pending_guide.borrow_mut().take();
+                    }
+                    let link_position = pending_link
+                        .borrow()
+                        .as_ref()
+                        .map(|pending| pending.position);
+                    if let Some(position) = link_position
+                        && position.distance(event.position) >= slop
+                    {
                         // Any drag cancels the pending link, even if the
                         // pointer later returns near the press point.
                         pending_link.borrow_mut().take();
@@ -1860,6 +1904,9 @@ const LIST_INDENT_STEP: f32 = 33.0;
 /// The dot box is the 18px marker slot; its 5px dot is centred.
 const LIST_MARKER_CENTER: f32 = LIST_GUTTER / 2.0;
 const GUIDE_WIDTH: f32 = 2.0;
+/// Half-width of the pointer target around a guide's 2px column. Adjacent
+/// guide columns are 33px apart, so their hit regions stay disjoint.
+const GUIDE_HIT_HALF_WIDTH: f32 = 12.0;
 
 /// Metrics of the body line box, measured from the body font.
 #[derive(Clone, Copy)]
@@ -2110,14 +2157,19 @@ fn fold_chevron_view(
         .into_view()
 }
 
-/// A quiet ellipsis after a folded item's line, matching Android's " …".
-fn fold_ellipsis_view(metrics: ListMetrics) -> View {
+/// A quiet ellipsis and hidden item count after a folded item's line.
+fn fold_ellipsis_view(metrics: ListMetrics, count: usize) -> View {
+    let label = if count > 0 {
+        format!(" … {count}")
+    } else {
+        " …".to_owned()
+    };
     div()
         .h(metrics.line_height)
         .mb(-metrics.descent())
         .flex()
         .items_center()
-        .child(text(" …").text_color(TEXT_FAINT))
+        .child(text(label).text_color(TEXT_FAINT))
         .into_view()
 }
 
@@ -2426,6 +2478,105 @@ fn apply_fold_state(
         fold_signal.set(next);
         editor.redecorate();
     }
+}
+
+#[derive(Clone, Copy)]
+struct GuideHit {
+    /// The foldable owner's line-start offset, or `None` when the guide's
+    /// owner crosses a protected block and must not fold.
+    owner_start: Option<usize>,
+}
+
+/// A pointer press on a guide column, claimed until the pointer is released
+/// without dragging away from the press point.
+struct PendingGuideClick {
+    owner_start: Option<usize>,
+    position: PointF,
+    button: PointerButton,
+}
+
+fn toggle_fold_owner(
+    editor: EditorRef,
+    folded: Option<Signal<Vec<usize>>>,
+    owner_start: usize,
+) -> bool {
+    let Some(fold_signal) = folded else {
+        return false;
+    };
+    let Some((text, anchor, focus, preedit, read_only)) = editor_edit_state(editor) else {
+        return false;
+    };
+    if preedit || read_only {
+        return false;
+    }
+    let current = fold_signal.get_untracked();
+    let next = toggle_fold(&text, &current, owner_start);
+    if next == current {
+        return false;
+    }
+    apply_fold_state(
+        editor,
+        &text,
+        fold_signal,
+        next,
+        anchor,
+        focus,
+        Some(owner_start),
+    );
+    true
+}
+
+/// The guide nearest the pointer on the pointer's line, if the pointer is
+/// within the guide column's hit width. The row's left edge is taken from the
+/// laid-out row under the pointer, so wrapped continuation lines and active
+/// raw-prefix padding use the same `guide_x(anchor)` coordinate as the
+/// background image.
+fn guide_hit_at_pointer(
+    editor: EditorRef,
+    host: NodeRef,
+    folded: Option<Signal<Vec<usize>>>,
+    pointer: PointF,
+    metrics: ListMetrics,
+) -> Option<GuideHit> {
+    let fold_signal = folded?;
+    let (text, preedit, read_only) = editor.with(|data| {
+        (
+            data.text.to_string(),
+            data.preedit.is_some(),
+            data.read_only,
+        )
+    })?;
+    if preedit || read_only {
+        return None;
+    }
+    let offset = editor.offset_at(pointer)?;
+    let line = line_index_of(&text, offset);
+    let folds = fold_signal.get_untracked();
+    let guides = indent_guides_with_owners(&text, &folds);
+    if guides.is_empty() {
+        return None;
+    }
+    let host_id = host.get()?;
+    let row_left = anti_webui::core::tree::with_doc(|document| {
+        let host = document.nodes.get(host_id)?;
+        host.children.iter().find_map(|&child| {
+            let rect = document.window_rect(child)?;
+            let top = rect.y as f32;
+            let bottom = (rect.y + rect.height) as f32;
+            (pointer.y >= top && pointer.y < bottom).then_some(rect.x)
+        })
+    })?;
+    let mut best: Option<(f32, Option<usize>)> = None;
+    for guide in guides.iter().filter(|guide| guide.line == line) {
+        let center = row_left as f32 + metrics.guide_x(guide.anchor);
+        let distance = (pointer.x - center).abs();
+        if distance <= GUIDE_HIT_HALF_WIDTH
+            && best.is_none_or(|(best_distance, _)| distance < best_distance)
+        {
+            best = Some((distance, guide.foldable.then_some(guide.owner_start)));
+        }
+    }
+    best.map(|(_, owner_start)| GuideHit { owner_start })
 }
 
 /// `Alt+↑/↓` moves the item on the caret's line, together with its subtree,
@@ -3520,10 +3671,14 @@ fn decorate_rows(
             && control.line_start == line_range.start
         {
             if control.folded && control.has_children {
-                let key = hash_of(&format!("fold-ellipsis {line} {}", control.line_start));
+                let count = folded_hidden_item_count(cx.text, control.line_start);
+                let key = hash_of(&format!(
+                    "fold-ellipsis {line} {} {count}",
+                    control.line_start
+                ));
                 look.replace.push((
                     line_range.len()..line_range.len(),
-                    Some(Widget::new(key, move || fold_ellipsis_view(metrics))),
+                    Some(Widget::new(key, move || fold_ellipsis_view(metrics, count))),
                 ));
             }
             if control.has_children {

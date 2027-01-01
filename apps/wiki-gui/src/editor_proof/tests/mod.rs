@@ -7757,14 +7757,14 @@ fn a_folded_line_shows_the_quiet_ellipsis() {
     proof.host.focus();
     proof.editor.select(0, 0);
     ui.update();
-    assert!(!row_has_text(&proof, 1, " …"));
+    assert!(!row_has_text(&proof, 1, " … 1"));
     let chevron = row_clickable_rect(&proof, 1).expect("fold chevron");
     click(&mut ui, at(chevron, 0.5, 0.5), 10);
     assert!(
-        row_has_text(&proof, 1, " …"),
-        "a folded item ends with a quiet ellipsis"
+        row_has_text(&proof, 1, " … 1"),
+        "a folded item ends with a quiet ellipsis and its hidden item count"
     );
-    assert!(!row_has_text(&proof, 3, " …"));
+    assert!(!row_has_text(&proof, 3, " … 1"));
 }
 
 #[test]
@@ -8598,6 +8598,214 @@ fn checked_checkbox_checkmark_is_stroked_and_centred_in_its_box() {
             "the mark is nudged for optical centring"
         );
     });
+}
+
+/// The centre of each distinct guide column drawn on a row, left to right.
+fn guide_click_points(proof: &Proof, row: usize) -> Vec<PointF> {
+    let mut columns: Vec<(i32, i32)> = Vec::new();
+    for rect in row_guide_rects(proof, row) {
+        if !columns.iter().any(|(x, _)| *x == rect.x) {
+            columns.push((rect.x, rect.y + rect.height / 2));
+        }
+    }
+    columns.sort_by_key(|(x, _)| *x);
+    columns
+        .into_iter()
+        .map(|(x, y)| PointF::new(x as f32 + GUIDE_WIDTH / 2.0, y as f32))
+        .collect()
+}
+
+#[test]
+fn guide_clicks_fold_the_outer_and_inner_parents_on_a_nested_line() {
+    let source = "- a\n  - b\n    - c\n      - d\n      - e\n    - f\n  - g\n";
+    for (column, parent_marker) in [(0, "  - b"), (2, "    - c")] {
+        let proof = Proof::new();
+        proof.source.set(source.to_owned());
+        let mut ui = mount(proof.clone());
+        proof.host.focus();
+        proof.editor.select(0, 0);
+        ui.update();
+        let columns = guide_click_points(&proof, 3);
+        assert_eq!(
+            columns.len(),
+            3,
+            "the nested line has outer and inner guides"
+        );
+        click(&mut ui, columns[column], 10);
+        let parent = source.find(parent_marker).unwrap();
+        assert_eq!(proof.folded.get_untracked(), vec![parent]);
+    }
+}
+
+#[test]
+fn guide_click_avoids_the_chevron_box_and_chevron_still_folds_its_item() {
+    let source = "- a\n  - b\n    - c\n      - d\n      - e\n    - f\n  - g\n";
+    let b = source.find("  - b").unwrap();
+    let c = source.find("    - c").unwrap();
+    let proof = Proof::new();
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+    let columns = guide_click_points(&proof, 2);
+    assert_eq!(
+        columns.len(),
+        2,
+        "line c has a solid and an outer dashed guide"
+    );
+    click(&mut ui, columns[0], 10);
+    assert_eq!(
+        proof.folded.get_untracked(),
+        vec![b],
+        "the outer guide outside the chevron box folds the parent"
+    );
+
+    let proof = Proof::new();
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+    let chevron = row_clickable_rect(&proof, 2).expect("nested fold chevron");
+    click(&mut ui, at(chevron, 0.5, 0.5), 20);
+    assert_eq!(
+        proof.folded.get_untracked(),
+        vec![c],
+        "the chevron icon still folds its own item"
+    );
+}
+
+#[test]
+fn guide_click_on_a_link_line_folds_without_opening_the_link() {
+    let proof = Proof::new();
+    proof
+        .source
+        .set("- parent\n  - [[Target]]\n  - [[Other]]\n".to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+    let columns = guide_click_points(&proof, 1);
+    assert!(!columns.is_empty(), "the child line has a guide");
+    click(&mut ui, columns[0], 10);
+    assert_eq!(proof.folded.get_untracked(), vec![0]);
+    assert!(
+        proof.links.borrow().is_empty(),
+        "the link was not activated"
+    );
+}
+
+#[test]
+fn guide_click_on_a_text_line_does_not_select_text_and_folds_the_parent() {
+    let source = "- a\n  - b\n    - c\n    - paragraph\n    - d\n  - e\n";
+    let proof = Proof::new();
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+    let columns = guide_click_points(&proof, 3);
+    assert!(
+        !columns.is_empty(),
+        "the text line carries a dashed parent guide"
+    );
+    click(&mut ui, columns[0], 10);
+    let b = source.find("  - b").unwrap();
+    assert_eq!(proof.folded.get_untracked(), vec![b]);
+    assert_eq!(proof.source.get_untracked(), source);
+    assert_eq!(selection(&proof), (0, 0), "the press did not select text");
+}
+
+#[test]
+fn guide_click_moves_a_hidden_caret_to_the_parent_line() {
+    let source = "- parent\n  - child\n  - other\n";
+    let proof = Proof::new();
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    let child = source.find("- child").unwrap() + 2;
+    proof.editor.select(child, child);
+    ui.update();
+    let columns = guide_click_points(&proof, 1);
+    assert!(!columns.is_empty());
+    click(&mut ui, columns[0], 10);
+    assert_eq!(proof.folded.get_untracked(), vec![0]);
+    assert_eq!(selection(&proof), (0, 0));
+}
+
+#[test]
+fn guide_click_on_a_block_crossing_parent_is_a_noop() {
+    let source = "- root\n  - parent\n    - child\n      ```\n      code\n      ```\n  - sibling\n";
+    let proof = Proof::new();
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+    let columns = guide_click_points(&proof, 1);
+    assert!(!columns.is_empty(), "the guide is still drawn");
+    click(&mut ui, columns[0], 10);
+    assert!(proof.folded.get_untracked().is_empty());
+    assert_eq!(proof.source.get_untracked(), source);
+    assert_eq!(selection(&proof), (0, 0));
+}
+
+#[test]
+fn guide_click_works_on_wrapped_lines_and_active_raw_prefix() {
+    let long = "とても長い項目の文章を何度も繰り返して折り返しを発生させる。".repeat(8);
+    let source = format!("- parent\n  - {long}\n  - sibling\n");
+    let proof = Proof::new();
+    proof.source.set(source.clone());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+    let row = row_rect(&proof, 1);
+    let line = ListMetrics::body(crate::fonts().0.as_str(), TYPE_BODY, LINE_BODY).line_height;
+    assert!(row.height as f32 > line * 1.8, "the child wraps");
+    let columns = guide_click_points(&proof, 1);
+    assert!(!columns.is_empty());
+    let second_line = PointF::new(columns[0].x, row.y as f32 + row.height as f32 * 0.8);
+    click(&mut ui, second_line, 10);
+    assert_eq!(proof.folded.get_untracked(), vec![0]);
+    assert_eq!(proof.source.get_untracked(), source);
+
+    let source = "- parent\n  - child\n  - sibling\n";
+    let proof = Proof::new();
+    proof.source.set(source.to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    let child_line = source.find("  - child").unwrap();
+    proof.editor.select(child_line, child_line);
+    ui.update();
+    let columns = guide_click_points(&proof, 1);
+    assert!(!columns.is_empty());
+    click(&mut ui, columns[0], 20);
+    assert_eq!(proof.folded.get_untracked(), vec![0]);
+    assert_eq!(selection(&proof), (0, 0));
+}
+
+#[test]
+fn folded_indicator_shows_the_hidden_item_count_and_unfolding_clears_it() {
+    let proof = Proof::new();
+    proof
+        .source
+        .set("intro\n- parent\n  - child\n  - second\n    - grand\n- sibling\n".to_owned());
+    let mut ui = mount(proof.clone());
+    proof.host.focus();
+    proof.editor.select(0, 0);
+    ui.update();
+    let chevron = row_clickable_rect(&proof, 1).expect("fold chevron");
+    click(&mut ui, at(chevron, 0.5, 0.5), 10);
+    assert!(
+        row_has_text(&proof, 1, " … 3"),
+        "the folded indicator counts child, second and grand"
+    );
+    let chevron = row_clickable_rect(&proof, 1).expect("fold chevron");
+    click(&mut ui, at(chevron, 0.5, 0.5), 20);
+    assert!(!row_has_text(&proof, 1, " … 3"));
+    assert!(!row_has_text(&proof, 1, " … 1"));
 }
 
 #[test]
