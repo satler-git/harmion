@@ -67,7 +67,7 @@ case "$lane" in
             perl -0pi -e "s/\"artifactVersion\": \"[^\"]*\"/\"artifactVersion\": \"$version\"/" "$license_metadata"
             git add "$license_metadata"
         fi
-        git add Cargo.toml Cargo.lock
+        git add Cargo.toml Cargo.lock Cargo.nix
         git commit -m "chore(release): native v$version"
         ;;
     android)
