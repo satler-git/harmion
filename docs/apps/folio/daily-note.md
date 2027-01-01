@@ -1,7 +1,7 @@
 # デイリーノート — 要件
 
 状態: 要件 / 対象: Folio（+ Mote, Ledger）
-最終更新: 2026-12-19
+最終更新: 2026-12-31
 正となる実装: [android/folio](../../../android/folio)（生成、前日/翌日移動、collection 表示）、[wiki-core](../../../crates/wiki-core)（collection の意味と順序）
 
 その日の断片を1枚に集め、あとから読める形にする。Harmion のアプリ横断の合成点。
@@ -177,3 +177,24 @@
 | Mote | Inbox の短文を選別し、掲載日付きの集約 Content を作る |
 | Folio | 合成して見せる。literal と include を編集する |
 | Ledger（未着手） | 支出を Content として書く。集計を provider で出す |
+
+## 11. 設定（`harmion-settings`）
+
+共通仕様の正本は [設定 Content と論理日](../../core/settings.md)。Folio は次のスキーマを読む。
+
+- 設定は kind `harmion-settings` の Content に置く。`wiki` kind を含めない。
+- 旧 `folio-settings` Content と旧 `user.*` 属性は読まない。移行・フォールバックは持たない。
+
+| 属性キー | 形式 | 用途 |
+|---|---|---|
+| `harmion.timezone` | IANA タイムゾーン ID（例: `Asia/Tokyo`） | 論理日とローカル時刻。未設定・不正時はシステムローカル TZ、取得不可なら UTC |
+| `harmion.day-start` | `HH:MM`（ゼロ埋め、`00:00`〜`11:59`） | 1 日の開始時刻。未設定・不正時は `00:00` |
+| `folio.daily-template` | 非空文字列（Template Content ID） | デイリーノート生成のテンプレート |
+| `folio.new-page-template` | 非空文字列（Template Content ID） | 新規ページ生成のテンプレート |
+| `folio.home-sort` | 非空文字列 | ホームの既定の並び順 |
+
+`harmion.day-start` は厳格にパースし、`4:00`・`12:00`・`24:00`・`04:60`・負数を拒否する。`00:00` と `11:59` は受け付ける。
+
+複数の `harmion-settings` Content があるときは `updated_at` 降順・Content ID 昇順に並べ、**キーごとに先頭から最初の有効な非空値を採用する（キー単位マージ）**。空・不正な値はそのキーだけ次の候補へ送り、別のキーは独立に解決する。
+
+論理日は、UTC マイクロ秒を `harmion.timezone` の壁時計に変換し、`(hour, minute)` が `harmion.day-start` より前なら前日、それ以降なら当日として `YYYY-MM-DD` で表す（例: `04:30` 設定時は `04:29` が前日、`04:30` が当日）。`{now}` はローカルの `YYYY-MM-DD HH:MM:SS`、Mote の転送ラベルはローカルの `HH:mm` を使う。次の `day-start` 境界までの待機ミリ秒は DST のギャップではギャップを終える遷移の瞬間、重複では `now` より後の次の出現を境界とし、常に正の値を返す。

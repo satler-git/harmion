@@ -1,0 +1,12 @@
+[package]
+name = "harmion-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+jiff.workspace = true
+
+[lints]
+workspace = true

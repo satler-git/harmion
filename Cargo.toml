@@ -18,6 +18,7 @@ harmion-node = { path = "crates/node" }
 harmion-protocol = { path = "crates/protocol" }
 harmion-runtime = { path = "crates/runtime" }
 harmion-sdk-native = { path = "crates/client-ffi" }
+harmion-settings = { path = "crates/settings" }
 harmion-store-sqlite = { path = "crates/store-sqlite" }
 harmion-wiki-core = { path = "crates/wiki-core" }
 mote = { path = "apps/mote" }
@@ -44,6 +45,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 iroh = { version = "1.4.1", default-features = false, features = ["tls-ring"] }
 iroh-relay = { version = "1.4.1", default-features = false, features = ["server", "tls-ring"] }
+jiff = { version = "0.2.16", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 jni = "0.22.4"
 js-sys = "=0.3.107"
 netwatch = "0.20.3"

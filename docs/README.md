@@ -1,6 +1,6 @@
 # ドキュメント
 
-最終更新: 2026-12-30
+最終更新: 2026-12-31
 
 ここが唯一の索引。`docs/README.md` に無い文書は存在しない扱いにする。ルートの [README.md](../README.md) は入口だけを持つ。
 
@@ -22,6 +22,7 @@
 | 文書 | 内容 | 状態 |
 |---|---|---|
 | [requirements.md](core/requirements.md) | 仕様と設計方針（正本） | 要件 |
+| [settings.md](core/settings.md) | `harmion-settings` のスキーマ・決定論的解決規則・タイムゾーンと論理日計算 | 設計 |
 | [architecture.md](core/architecture.md) | パッケージ構成と責務 | 設計 |
 | [domain.md](core/domain.md) | 内部表現・同期・競合の初期設計 | 設計 |
 | [app-api.md](core/app-api.md) | 取得・編集・購読・OAuth・同期フロンティアの契約 | 実装済み |
