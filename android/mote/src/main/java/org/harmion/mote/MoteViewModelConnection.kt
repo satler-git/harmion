@@ -33,14 +33,18 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.harmion.sdk.AuthorizationIdentity
 import org.harmion.sdk.AuthorizationRequest
 import org.harmion.sdk.Filter
+import org.harmion.sdk.HARMION_SETTINGS_KIND
 import org.harmion.sdk.Harmion
 import org.harmion.sdk.HarmionException
 import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.Requests
+import org.harmion.sdk.ResolvedSettings
 
 internal const val WATCHDOG_TIMEOUT_MILLIS = 35_000L
 internal const val PREVIOUS_CONNECTION_JOIN_MILLIS = 1_500L
+internal val MOTE_READ_KINDS = listOf(CAPTURE_KIND, "attachment", HARMION_SETTINGS_KIND)
+internal val MOTE_WRITE_KINDS = listOf(CAPTURE_KIND, "attachment", CAPTURE_COPY_KIND)
 
 /**
  * Arms a single timeout for the live subscription's first confirmation. Every
@@ -310,9 +314,11 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                 }
             }
             if (approve) {
-                val kinds = listOf(CAPTURE_KIND, "attachment")
                 session.authorize(
-                    AuthorizationRequest(read = Filter.Kinds(kinds), write = Filter.Kinds(kinds + CAPTURE_COPY_KIND)),
+                    AuthorizationRequest(
+                        read = Filter.Kinds(MOTE_READ_KINDS),
+                        write = Filter.Kinds(MOTE_WRITE_KINDS),
+                    ),
                     "Mote",
                 )
                 updateConnection(MoteConnection.Loading, preserveTransient = quiet)
@@ -330,6 +336,7 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
             repository = captures
             change { copy(wikiCopyGranted = wikiCopyGranted) }
             updateConnection(MoteConnection.Ready, preserveTransient = quiet)
+            refreshWikiSettingsFrom(captures)
             refreshSearch()
             startSyncPolling(captures)
             armWatchdog()
@@ -387,6 +394,7 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                         }
                         lastConnectionMessage = null
                         refreshSearch()
+                        refreshWikiSettingsFrom(captures)
                         // A create committed while the session was down goes out as soon as it is back.
                         drainQueue()
                         if (resumeWikiCopyOnSnapshot && wikiCopyGranted && !_state.value.busy) {
@@ -408,6 +416,7 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
                         }
                         lastConnectionMessage = null
                         refreshSearch()
+                        refreshWikiSettingsFrom(captures)
                         drainQueue()
                         if (resumeWikiCopyOnSnapshot && wikiCopyGranted && !_state.value.busy) {
                             resumeWikiCopyOnSnapshot = false
@@ -468,6 +477,8 @@ internal fun MoteViewModel.startConnection(approve: Boolean, force: Boolean = fa
  */
 internal fun MoteViewModel.clearCachedReads() {
     cachedIdentity = null
+    settingsJob?.cancel()
+    settingsJob = null
     preloadedCache?.close()
     preloadedCache = null
     pendingChecks.clear()
@@ -481,6 +492,7 @@ internal fun MoteViewModel.clearCachedReads() {
             cacheLoaded = false,
             cacheSavedAtMicros = null,
             previews = CapturePreviews(),
+            settings = ResolvedSettings(),
             sending = pendingRows(),
             search = MoteSearchUi(query = requestedSearchQuery),
         )
@@ -511,6 +523,7 @@ internal fun MoteViewModel.updateConnection(
             snapshotLoaded = if (clearReads) false else snapshotLoaded,
             cacheLoaded = if (clearReads) false else cacheLoaded,
             cacheSavedAtMicros = if (clearReads) null else cacheSavedAtMicros,
+            settings = if (clearReads) ResolvedSettings() else settings,
             archiveNotice = if (preserveTransient) archiveNotice else null,
             previews = if (preserveTransient) previews else CapturePreviews(),
             sending = pendingRows(),

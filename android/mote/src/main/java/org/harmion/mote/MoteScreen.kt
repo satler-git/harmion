@@ -114,6 +114,7 @@ internal fun MoteScreen(
     onCancelReply: () -> Unit,
     onPushToLong: (List<String>) -> Unit,
     onCopyToWiki: (List<Capture>, LocalDate) -> Unit,
+    onRefreshWikiSettings: () -> Unit,
     onResumeWikiCopy: () -> Unit,
     onBeginEdit: (Capture) -> Unit,
     onCancelEdit: () -> Unit,
@@ -851,8 +852,12 @@ internal fun MoteScreen(
                         canCopyToWiki = canCopyToWiki,
                         onWiki = if (archiveView == ArchiveView.Inbox && state.wikiCopyAvailable) {
                             {
-                                if (state.wikiCopyGranted) wikiSources = wikiSelection.toList()
-                                else onAuthorize()
+                                if (state.wikiCopyGranted) {
+                                    onRefreshWikiSettings()
+                                    wikiSources = wikiSelection.toList()
+                                } else {
+                                    onAuthorize()
+                                }
                             }
                         } else null,
                         modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
@@ -1076,6 +1081,8 @@ internal fun MoteScreen(
     wikiSources?.let { sources ->
         WikiCopyDateDialog(
             enabled = canCopyToWiki && state.wikiCopyGranted,
+            nowMicros = nowMicros,
+            settings = state.settings,
             onDismiss = { wikiSources = null },
             onDate = { date ->
                 wikiSources = null

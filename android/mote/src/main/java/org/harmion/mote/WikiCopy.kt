@@ -1,13 +1,11 @@
 package org.harmion.mote
 
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 import org.harmion.sdk.AuthorizationIdentity
 import org.harmion.sdk.HarmionException
 import org.harmion.sdk.Requests
+import org.harmion.sdk.formatLocalHhmm
 
 internal const val CAPTURE_COPY_KIND = "capture-copy"
 
@@ -15,7 +13,6 @@ internal fun Capture.canCopyToWiki(nowMicros: Long): Boolean =
     !isLong && !archived && !isSnoozed(nowMicros) && !conflicted &&
         (body.isNotBlank() || photoId != null)
 
-private val timeLabel = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 internal val contentIdPattern = Regex("[0-9a-fA-F]{64}")
 
 internal fun Capture.wikiSourceDigest(): String {
@@ -35,10 +32,7 @@ internal fun freezeWikiCopy(
     val sorted = captures.sortedWith(compareBy(Capture::createdAtMicros, Capture::id))
     val body = sorted.joinToString("\n\n") { capture ->
         require(contentIdPattern.matches(capture.id))
-        val time = capture.createdAtMicros?.let {
-            Instant.ofEpochSecond(Math.floorDiv(it, 1_000_000L), Math.floorMod(it, 1_000_000L) * 1_000)
-                .atZone(zone).format(timeLabel)
-        } ?: "時刻不明"
+        val time = capture.createdAtMicros?.let { formatLocalHhmm(it, zone) } ?: "時刻不明"
         buildString {
             append("[[id:${capture.id}|$time]]")
             if (capture.body.isNotEmpty()) append(' ').append(capture.body)

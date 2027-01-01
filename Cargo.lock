@@ -3294,6 +3294,7 @@ name = "mote-core"
 version = "0.6.0"
 dependencies = [
  "harmion-protocol",
+ "harmion-settings",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
@@ -3308,6 +3309,7 @@ dependencies = [
  "encoding_rs",
  "harmion-client",
  "harmion-local",
+ "harmion-settings",
  "image",
  "mote",
  "mote-core",

@@ -1,7 +1,7 @@
 # Mote — テキスト Capture の実装と確認
 
 状態: 実装済み / 対象: Mote（Android・Linux CLI）
-最終更新: 2026-12-20
+最終更新: 2027-01-01
 正となる実装: [android/mote](../../../android/mote)、[apps/mote](../../../apps/mote)、[crates/mote-core](../../../crates/mote-core)
 
 [要件 v0.2](requirements.md) の短文・長文テキスト Capture を実装する。Mote はノードの `:app` とは別 APK（`android/mote`、Gradle パス `:mote`、applicationId `dev.satler.mote`、Kotlin namespace `org.harmion.mote`）。公開ホスト・DNS・外部 API は不要で、Harmion の宛先をこのドメインに固定しない。
@@ -13,7 +13,7 @@
 - **競合:** 可視競合のある Capture は時刻の横に警告を出し、詳細に競合した項目と「解決」を表示する。「解決」はノードアプリの競合画面を `content_id` 付きで開く（`org.harmion.android.action.OPEN_CONFLICTS`）。Mote は解決操作を持たず、競合のある Capture への変更はノードの検査で失敗する。
 - **触覚:** 操作の区切りにだけ返す。スワイプのしきい値、長押し、選択の切り替え、ピン、送信のローカル確定、保存・追記・完了、削除。端末へ書けた時点で返し、ノードの応答は待たない。画面遷移、展開、コピー、スクロールには付けない。端末のタッチフィードバック設定に従い、専用の振動パターンや `VIBRATE` 権限は使わない。設定で一括してオフにできる。
 - **ViewModel:** 下書き・送信待ちの行列・承認・購読・操作結果・返信先・同期状態・検索結果を UI に渡す。検索は入力のたびに問い合わせを始め、連続する入力は短くまとめ、古い検索語の応答を捨てる。ページは届いた順に出すので、広い検索語でも先頭の一致はすぐ見える。購読の変更と再接続、スヌーズ期限の経過では同じ検索語とフィルターで問い合わせ直す。最後の完全なスナップショットを保持し、再接続中も一覧を読み取り専用で表示する。書き込みは `sessionUse` で直列化するが、入力欄と他の行を止めない。
-- **CaptureRepository:** ノードを正本とする。短文と写真には `capture`・`attachment` の read / write を使い、M-4 では `capture-copy` の write を加える。検索は標準 Search API に本文だけを指定し、現在のアーカイブとピンの状態を Query 条件で渡す。端末内の検索索引を持たない。Android SDK の署名検証済み Binder と証明書ピン付き HTTPS で接続する。同期はノードが担当する。
+- **CaptureRepository:** ノードを正本とする。短文と写真には `capture`・`attachment` の read / write を使い、M-4 では `capture-copy` の write と `harmion-settings` の read を加える（設定の書き込み権限は持たない）。検索は標準 Search API に本文だけを指定し、現在のアーカイブとピンの状態を Query 条件で渡す。端末内の検索索引を持たない。Android SDK の署名検証済み Binder と証明書ピン付き HTTPS で接続する。同期はノードが担当する。
 
 ## Harmion に保存する形
 
@@ -41,10 +41,10 @@
 
 ### Wiki へ（M-4 / W-3）
 
-Mote Android と HUD の Inbox の複数選択に「Wiki へ」がある。「今日」「昨日」「日付を選ぶ」（カレンダー）から掲載日を指定する。写真だけの短文も選択対象とする。既存の承認に `capture-copy` の Write がなければ、Android は初回に承認を開き、HUD は `mote connect` での再承認を案内する。
+Mote Android と HUD の Inbox の複数選択に「Wiki へ」がある。「今日」「昨日」「日付を選ぶ」（カレンダー）から掲載日を指定する。基準日は `harmion-settings` の `harmion.timezone` と `harmion.day-start` から `logical_date` / `logicalDate` で決め、設定 Content がない・読み取り権限がない場合は端末ローカル TZ と `00:00` にフォールバックする。Android は接続・同期更新時とダイアログ表示時に設定を読み直し、HUD は同期更新時に最新設定を保持する。写真だけの短文も選択対象とする。既存の承認に `capture-copy` の Write がなければ、Android は初回に承認を開き、HUD は `mote connect` での再承認を案内する。
 
 1. 1回の操作で Kind が `wiki` と `capture-copy` の Content を1件作る。`wiki.daily-ext-date` は選択した日付の文字列（例 `2026-12-03`）。掲載日を決めるのは送信者で、元投稿の作成日と異なってよい。デイリーページが未作成でも保存できる。
-2. 本文は元投稿の作成時刻順（同時刻は Content ID 順）。各項目に元の Content ID へのリンクと選択時点の本文を入れる。リンクのラベルは端末のローカル時刻 `HH:mm`。作成時刻がない投稿は先頭に置き、ラベルを「時刻不明」にする。`capture.photo_id` があれば同じ画像 Content の埋め込みを添える。原本のバイト列は既存のものを使う。
+2. 本文は元投稿の作成時刻順（同時刻は Content ID 順）。各項目に元の Content ID へのリンクと選択時点の本文を入れる。リンクのラベルは `harmion.timezone` の壁時計時刻 `HH:mm`（`format_local_hhmm` / `formatLocalHhmm`。設定未解決時は端末ローカル TZ）。作成時刻がない投稿は先頭に置き、ラベルを「時刻不明」にする。`capture.photo_id` があれば同じ画像 Content の埋め込みを添える。原本のバイト列は既存のものを使う。
 
    ```text
    [[id:<元captureのID>|14:32]] 散歩中に見つけた花

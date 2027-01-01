@@ -10,9 +10,10 @@ use harmion_client::{
     random_id,
 };
 use mote_core::Capture;
+use mote_core::harmion_settings::{ResolvedSettings, format_local_hhmm};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, io::ErrorKind, path::Path};
-use time::{Date, OffsetDateTime, macros::format_description};
+use time::{Date, macros::format_description};
 
 pub const KIND: &str = "capture-copy";
 const JOURNAL: &str = "pending.json";
@@ -115,20 +116,21 @@ fn source_digest(capture: &Capture) -> String {
     hex(&hash.chain_update(capture.body.as_bytes()).finalize())
 }
 
-fn freeze(client_id: &str, captures: &[Capture], date: Date, now: i64) -> Result<Pending, String> {
+fn freeze(
+    client_id: &str,
+    captures: &[Capture],
+    date: Date,
+    now: i64,
+    settings: &ResolvedSettings,
+) -> Result<Pending, String> {
     let mut sources: Vec<_> = captures.iter().collect();
     sources.sort_by_key(|capture| (capture.created_at_micros, &capture.id));
+    let time_zone = settings.resolve_timezone();
     let mut parts = Vec::new();
     for capture in &sources {
         let label = capture
             .created_at_micros
-            .and_then(|at| OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000).ok())
-            .map(|utc| {
-                let local = utc.to_offset(
-                    time::UtcOffset::local_offset_at(utc).unwrap_or(time::UtcOffset::UTC),
-                );
-                format!("{:02}:{:02}", local.hour(), local.minute())
-            })
+            .map(|at| format_local_hhmm(at, &time_zone))
             .unwrap_or_else(|| "時刻不明".into());
         let id = &capture.id;
         let mut part = format!("[[id:{id}|{label}]]");
@@ -258,6 +260,7 @@ pub async fn send(
     client_id: &str,
     selected: Option<(&[Capture], Date)>,
     automatic: bool,
+    settings: &ResolvedSettings,
 ) -> Result<Option<usize>, String> {
     let (journal, _lock) = lock_journal(directory)?;
     let grants = client
@@ -297,7 +300,7 @@ pub async fn send(
                 }
                 verified.push(latest);
             }
-            let pending = freeze(client_id, &verified, date, now)?;
+            let pending = freeze(client_id, &verified, date, now, settings)?;
             record(&journal, Some(&pending))?;
             pending
         }
@@ -359,7 +362,28 @@ pub async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mote_core::harmion_settings;
     use time::macros::date;
+
+    fn settings(timezone: Option<&str>) -> ResolvedSettings {
+        ResolvedSettings {
+            timezone: timezone.map(str::to_owned),
+            ..ResolvedSettings::default()
+        }
+    }
+
+    fn body_of(pending: &Pending) -> String {
+        let bytes =
+            unhex_bytes(&pending.request, MAX_JOURNAL_BYTES / 2).expect("the frozen request");
+        let batch = decode_save_batch(&bytes).expect("the frozen batch");
+        let Command::Create { fields } = &batch.operations[0].command else {
+            panic!("expected create")
+        };
+        match &fields[&Field::Body] {
+            Value::Body(body) => body.clone(),
+            other => panic!("expected a body, got {other:?}"),
+        }
+    }
 
     #[test]
     fn freezes_one_request_in_creation_order_and_reuses_the_photo_id() {
@@ -376,6 +400,7 @@ mod tests {
             &[photo.clone(), text.clone()],
             date!(2026 - 12 - 03),
             123,
+            &settings(Some("Asia/Tokyo")),
         )
         .unwrap();
         assert_eq!(pending.sources, [text.id.clone(), photo.id.clone()]);
@@ -420,6 +445,58 @@ mod tests {
                 photo.id,
                 photo.photo_id.unwrap()
             )),
+        );
+    }
+
+    #[test]
+    fn time_labels_follow_the_configured_timezone_not_the_device_zone() {
+        let mut view = crate::fixture_view(1, "本文", "2026-12-04 14:32", false, None, false);
+        view["edit_token"] = serde_json::json!("01".repeat(32));
+        let capture = Capture::from_view(&view).unwrap();
+        let pending = freeze(
+            "client",
+            &[capture],
+            date!(2026 - 12 - 03),
+            123,
+            &settings(Some("America/Los_Angeles")),
+        )
+        .unwrap();
+        assert_eq!(
+            body_of(&pending),
+            format!("[[id:{}|21:32]] 本文", pending.sources.first().unwrap())
+        );
+
+        let utc = freeze(
+            "client",
+            &[Capture::from_view(&view).unwrap()],
+            date!(2026 - 12 - 03),
+            123,
+            &settings(Some("UTC")),
+        )
+        .unwrap();
+        assert!(body_of(&utc).contains("|05:32]]"), "{}", body_of(&utc));
+    }
+
+    #[test]
+    fn unset_timezone_falls_back_to_the_device_zone() {
+        let mut view = crate::fixture_view(1, "本文", "2026-12-04 14:32", false, None, false);
+        view["edit_token"] = serde_json::json!("01".repeat(32));
+        let capture = Capture::from_view(&view).unwrap();
+        let now = capture.created_at_micros.unwrap();
+        let expected =
+            harmion_settings::format_local_hhmm(now, &harmion_settings::resolve_timezone(None));
+        let pending = freeze(
+            "client",
+            &[capture],
+            date!(2026 - 12 - 03),
+            123,
+            &settings(None),
+        )
+        .unwrap();
+        assert!(
+            body_of(&pending).contains(&format!("|{expected}]]")),
+            "{}",
+            body_of(&pending)
         );
     }
 }

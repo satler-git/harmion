@@ -44,6 +44,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
+import org.harmion.sdk.ResolvedSettings
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -236,10 +237,12 @@ internal fun SnoozeRow(label: String, whenText: String?, onClick: () -> Unit) {
 @Composable
 internal fun WikiCopyDateDialog(
     enabled: Boolean,
+    nowMicros: Long,
+    settings: ResolvedSettings,
     onDismiss: () -> Unit,
     onDate: (LocalDate) -> Unit,
 ) {
-    val today = LocalDate.now()
+    val today = logicalToday(nowMicros, settings)
     var showCalendar by rememberSaveable { mutableStateOf(false) }
     if (showCalendar) {
         val date = rememberDatePickerState(

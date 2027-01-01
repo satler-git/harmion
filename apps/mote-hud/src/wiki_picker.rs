@@ -4,6 +4,7 @@ use super::{
     selected_capture, ui_text, wiki_copy,
 };
 use anti_webui::prelude::*;
+use mote_core::harmion_settings::{ResolvedSettings, logical_date};
 use time::{Date, Duration, Month};
 
 pub(super) fn toggle_current(session: &Session, ui: UiState) {
@@ -47,6 +48,7 @@ pub(super) fn open(session: &Session, ui: UiState) {
             .cloned()
             .collect();
         if !captures.is_empty() && captures.len() == ids.len() {
+            session.refresh_settings();
             ui.wiki_sources.set(captures);
             ui.wiki_month.set(None);
             ui.wiki_date.set(None);
@@ -72,12 +74,25 @@ fn send(session: &Session, ui: UiState, date: Date) {
     close(ui);
 }
 
-fn today() -> Date {
-    local_at(now()).date()
+fn logical_today(settings: &ResolvedSettings, now: i64) -> Date {
+    let date = logical_date(
+        now,
+        &settings.resolve_timezone(),
+        settings.day_start_or_midnight(),
+    );
+    Date::parse(
+        &date,
+        time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .unwrap_or_else(|_| local_at(now).date())
 }
 
-fn calendar(ui: UiState) {
-    select_date(ui, today());
+fn today(session: &Session) -> Date {
+    logical_today(&session.model().get().settings, now())
+}
+
+fn calendar(session: &Session, ui: UiState) {
+    select_date(ui, today(session));
 }
 
 fn select_date(ui: UiState, date: Date) {
@@ -121,13 +136,13 @@ pub(super) fn key(session: &Session, ui: UiState, key: &Key) {
         }
     } else if let Key::Character(key) = key {
         match key.as_str() {
-            "1" => send(session, ui, today()),
+            "1" => send(session, ui, today(session)),
             "2" => {
-                if let Some(date) = today().previous_day() {
+                if let Some(date) = today(session).previous_day() {
                     send(session, ui, date);
                 }
             }
-            "3" => calendar(ui),
+            "3" => calendar(session, ui),
             _ => {}
         }
     }
@@ -247,20 +262,21 @@ pub(super) fn overlay(session: &Session, ui: UiState) -> Div {
                     }
                     let for_today = session.clone();
                     let for_yesterday = session.clone();
+                    let for_calendar = session.clone();
                     div()
                         .flex()
                         .flex_col()
                         .gap(6.0_f32)
                         .child(button("今日", Some("1"), false, move || {
-                            send(&for_today, ui, today())
+                            send(&for_today, ui, today(&for_today))
                         }))
                         .child(button("昨日", Some("2"), false, move || {
-                            if let Some(date) = today().previous_day() {
+                            if let Some(date) = today(&for_yesterday).previous_day() {
                                 send(&for_yesterday, ui, date);
                             }
                         }))
                         .child(button("日付を選ぶ", Some("3"), false, move || {
-                            calendar(ui)
+                            calendar(&for_calendar, ui)
                         }))
                 })),
         )
@@ -355,4 +371,76 @@ fn calendar_view(session: &Session, ui: UiState, month: Date) -> Div {
                 }
             },
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mote_core::harmion_settings;
+    use time::macros::format_description;
+
+    fn utc_micros(value: &str) -> i64 {
+        time::PrimitiveDateTime::parse(
+            value,
+            format_description!("[year]-[month]-[day] [hour]:[minute]"),
+        )
+        .expect("the test instant")
+        .assume_utc()
+        .unix_timestamp()
+            * 1_000_000
+    }
+
+    fn date(value: &str) -> Date {
+        Date::parse(value, format_description!("[year]-[month]-[day]")).expect("the test date")
+    }
+
+    fn configured(timezone: &str, day_start: &str) -> ResolvedSettings {
+        ResolvedSettings {
+            timezone: Some(timezone.to_owned()),
+            day_start: Some(harmion_settings::parse_day_start(day_start).unwrap()),
+            ..ResolvedSettings::default()
+        }
+    }
+
+    #[test]
+    fn today_uses_the_configured_timezone_and_day_start() {
+        let tokyo = configured("Asia/Tokyo", "04:00");
+        assert_eq!(
+            logical_today(&tokyo, utc_micros("2027-01-01 18:30")),
+            date("2027-01-01")
+        );
+        assert_eq!(
+            logical_today(&tokyo, utc_micros("2027-01-01 19:00")),
+            date("2027-01-02")
+        );
+
+        let los_angeles = configured("America/Los_Angeles", "04:00");
+        assert_eq!(
+            logical_today(&los_angeles, utc_micros("2024-01-02 11:30")),
+            date("2024-01-01")
+        );
+        assert_eq!(
+            logical_today(&los_angeles, utc_micros("2024-01-02 12:00")),
+            date("2024-01-02")
+        );
+
+        let utc = configured("UTC", "04:00");
+        assert_eq!(
+            logical_today(&utc, utc_micros("2024-01-02 03:30")),
+            date("2024-01-01")
+        );
+        assert_eq!(
+            logical_today(&utc, utc_micros("2024-01-02 04:00")),
+            date("2024-01-02")
+        );
+    }
+
+    #[test]
+    fn missing_settings_keep_the_device_local_midnight_date() {
+        let instant = utc_micros("2027-01-01 18:30");
+        assert_eq!(
+            logical_today(&ResolvedSettings::default(), instant),
+            local_at(instant).date()
+        );
+    }
 }

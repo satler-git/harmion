@@ -1,7 +1,7 @@
 # Mote — 要件定義 v0.2
 
 状態: 要件 / 対象: Mote（Android・Linux）
-最終更新: 2026-12-19
+最終更新: 2027-01-01
 正となる実装: [android/mote](../../../android/mote)、[apps/mote](../../../apps/mote)、[apps/mote-hud](../../../apps/mote-hud)、[crates/mote-core](../../../crates/mote-core)
 
 ## 1. 概要
@@ -329,7 +329,7 @@ Mote独自のゴミ箱機能は必須としない。復元については、Harm
 
 ### 3.6.3. 複数選択から Wiki へ（M-4）
 
-Inbox の短文を選択し、掲載日を指定して本文と写真参照を1件の Wiki Content にまとめる。集約の作成と元の短文のアーカイブを一括で確定する。Android と HUD の操作、保存形式、再送の条件は [Mote の設計](design.md) に従う。
+Inbox の短文を選択し、掲載日を指定して本文と写真参照を1件の Wiki Content にまとめる。掲載日の「今日」「昨日」とカレンダーの初期日付は `harmion-settings` のタイムゾーンと 1 日の開始時刻から計算した論理日、本文の時刻ラベルは設定タイムゾーンの壁時計時刻を使う。集約の作成と元の短文のアーカイブを一括で確定する。Android と HUD の操作、保存形式、再送の条件は [Mote の設計](design.md) に従う。
 
 ### 3.7. 長文Captureビュー
 
@@ -434,7 +434,7 @@ Kindは、Contentを解釈・利用するアプリケーションやInterpreter�
 - 元Captureには`capture` Kindを付与する。
 - LLMによって生成された派生Contentにも、初期状態では`capture` Kindのみを付与する。
 - LLM整形によって`wiki`などのKindを自動的に付与しない。
-- 短文は `capture`、写真は `attachment` の権限で扱う。「Wiki へ」の集約作成には `capture-copy` の Write を使う。
+- 短文は `capture`、写真は `attachment` の権限で扱う。設定の読み取りには `harmion-settings` の Read を使い、Write は要求しない。「Wiki へ」の集約作成には `capture-copy` の Write を使う。
 - Harmion全体のKindベースのアクセス制御を尊重する。
 - `capture`と他のKindが共存できるというHarmionの既存の設計は維持する。
 

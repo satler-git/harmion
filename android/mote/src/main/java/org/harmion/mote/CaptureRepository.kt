@@ -1,7 +1,6 @@
 package org.harmion.mote
 
 import java.time.LocalDate
-import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -17,6 +16,7 @@ import org.harmion.sdk.HarmionSession
 import org.harmion.sdk.NodeStatus
 import org.harmion.sdk.PreloadedSubscription
 import org.harmion.sdk.Requests
+import org.harmion.sdk.ResolvedSettings
 import org.json.JSONObject
 
 internal const val CAPTURE_KIND = "capture"
@@ -79,6 +79,10 @@ internal class CaptureRepository(
 
     /** A pause-free nudge for the node scheduler; the node still applies its own policy. */
     suspend fun requestSync() = session.requestSync()
+
+    /** Reads every `harmion-settings` Content; missing or forbidden reads return defaults. */
+    suspend fun readSettings(): ResolvedSettings =
+        readMoteSettings { session.queryAll(settingsCondition(), identity) }
 
     /**
      * Live search against the node's Search API. Only the body is searched; the current
@@ -158,12 +162,16 @@ internal class CaptureRepository(
         return null
     }
 
-    suspend fun prepareWikiCopy(captures: List<Capture>, date: LocalDate): PendingWikiCopy {
+    suspend fun prepareWikiCopy(
+        captures: List<Capture>,
+        date: LocalDate,
+        settings: ResolvedSettings,
+    ): PendingWikiCopy {
         return preparePendingWikiCopy(
             identity = identity,
             captures = captures,
             date = date,
-            zone = ZoneId.systemDefault(),
+            zone = settings.resolveTimezone(),
             supportsBatch = { session.supportsSaveBatch(identity) },
             readCurrent = { id -> currentView(id) },
             encodeBatch = { requests -> session.prepareBatch(requests) },

@@ -367,7 +367,11 @@ pub fn connection_info(directory: &Path) -> Result<ConnectionInfo> {
 pub fn offer(name: &str) -> Result<ConnectionOffer> {
     let grants = GrantSpec {
         read: Some(FilterSpec::Kinds {
-            kinds: vec!["attachment".into(), "capture".into()],
+            kinds: vec![
+                "attachment".into(),
+                "capture".into(),
+                "harmion-settings".into(),
+            ],
         }),
         write: Some(FilterSpec::Kinds {
             kinds: vec!["capture".into(), "capture-copy".into()],
@@ -433,7 +437,11 @@ mod tests {
         assert_eq!(
             offer.grants.read,
             Some(FilterSpec::Kinds {
-                kinds: vec!["attachment".into(), "capture".into()]
+                kinds: vec![
+                    "attachment".into(),
+                    "capture".into(),
+                    "harmion-settings".into()
+                ]
             })
         );
         assert_eq!(offer.grants.write, Some(capture));

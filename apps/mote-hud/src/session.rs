@@ -10,6 +10,10 @@ use harmion_client::protocol::{
 use harmion_client::{Client, random_id};
 use mote::auth::Credentials;
 use mote::spool::{PendingCapture, Spool};
+use mote_core::harmion_settings::ResolvedSettings;
+use mote_core::settings::{
+    fallback_settings, query_condition as settings_query_condition, resolve_settings_views,
+};
 use mote_core::{ArchiveFilter, Capture, Filter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,6 +31,7 @@ const SNAPSHOT_FILE: &str = "hud-snapshot.json";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 const PAGE: u32 = 32;
 const MAX_CAPTURES: usize = 20_000;
+const MAX_SETTINGS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -63,6 +68,8 @@ pub struct Model {
     pub from_cache: bool,
     pub wiki_pending: bool,
     pub wiki_granted: bool,
+    /// Resolved `harmion-settings`; falls back to device-local midnight defaults.
+    pub settings: ResolvedSettings,
     pub wiki_message: Option<String>,
     /// Bumped whenever a new Wiki message is recorded, even if the text repeats.
     pub wiki_message_seq: u64,
@@ -85,6 +92,7 @@ impl Model {
             from_cache: false,
             wiki_pending: false,
             wiki_granted: false,
+            settings: fallback_settings(),
             wiki_message: None,
             wiki_message_seq: 0,
             search: SearchState::default(),
@@ -105,6 +113,7 @@ pub enum Command {
     WikiCopy(Vec<Capture>, time::Date),
     ResumeWikiCopy,
     Search(String),
+    RefreshSettings,
 }
 
 #[derive(Clone)]
@@ -159,6 +168,9 @@ impl Session {
                         Ok(Command::Search(query)) => {
                             search_query = query;
                             search_captures(&worker, &node, &search_query).await;
+                        }
+                        Ok(Command::RefreshSettings) => {
+                            refresh_settings_only(&worker, &node).await;
                         }
                         Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => {
                             announce_due(&worker);
@@ -272,6 +284,10 @@ impl Session {
     pub fn search(&self, query: &str) {
         let _ = self.commands.send(Command::Search(query.to_owned()));
     }
+
+    pub fn refresh_settings(&self) {
+        let _ = self.commands.send(Command::RefreshSettings);
+    }
 }
 
 async fn search_capture_ids(client: &Client, query: &str) -> Result<Vec<String>, String> {
@@ -369,12 +385,14 @@ async fn send_wiki(
     let result = async {
         let directory = node_dir(node)?;
         let (client, credentials) = client_and_credentials(&directory).await?;
+        let settings = read_settings(&client).await;
         wiki_copy::send(
             &directory,
             &client,
             &credentials.client_id,
             selected,
             automatic,
+            &settings,
         )
         .await
     }
@@ -765,6 +783,7 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
     let pending = pending_now();
     let previous = model.get();
     let wiki_granted = wiki_copy::can_copy(&grants);
+    let settings = read_settings(&client).await;
     let next = Model {
         gallery: Some(crate::photos::Gallery::new(
             client,
@@ -784,6 +803,7 @@ async fn refresh(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
         from_cache: false,
         wiki_pending: wiki_copy::pending(&directory),
         wiki_granted,
+        settings,
         wiki_message: previous.wiki_message.clone(),
         wiki_message_seq: previous.wiki_message_seq,
         search: previous.search.clone(),
@@ -889,6 +909,65 @@ async fn fetch_views(client: &Client) -> Result<Vec<Value>, String> {
     }
 }
 
+async fn fetch_settings(client: &Client) -> Result<ResolvedSettings, String> {
+    let condition = settings_query_condition();
+    let mut restarted = false;
+    'pages: loop {
+        let mut page = client
+            .query_read_only(condition.clone(), PAGE)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let mut views = Vec::new();
+        loop {
+            views.extend(page.items);
+            if views.len() > MAX_SETTINGS {
+                return Err(format!("{MAX_SETTINGS} 件を超えています"));
+            }
+            match page.next {
+                Some(cursor) => match client.query_next_read_only(cursor, PAGE).await {
+                    Ok(next) => page = next,
+                    Err(harmion_client::Error::Api(api)) if api.status == 410 && !restarted => {
+                        restarted = true;
+                        continue 'pages;
+                    }
+                    Err(error) => return Err(format!("{error:?}")),
+                },
+                None => return Ok(resolve_settings_views(&views)),
+            }
+        }
+    }
+}
+
+fn settings_or_fallback(result: Result<ResolvedSettings, String>) -> ResolvedSettings {
+    match result {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("mote-hud: settings: {error}; using device defaults");
+            fallback_settings()
+        }
+    }
+}
+
+/// Read `harmion-settings` without failing the capture refresh. An old
+/// approval has no read grant for this kind and answers 403; the transfer
+/// dialog then keeps device-local midnight defaults.
+async fn read_settings(client: &Client) -> ResolvedSettings {
+    settings_or_fallback(fetch_settings(client).await)
+}
+
+async fn refresh_settings_only(model: &SharedSignal<Arc<Model>>, node: &Option<String>) {
+    let Ok(directory) = node_dir(node) else {
+        return;
+    };
+    let Ok((client, _credentials)) = client_and_credentials(&directory).await else {
+        return;
+    };
+    let settings = read_settings(&client).await;
+    let mut next = (*model.get()).clone();
+    next.settings = settings;
+    model.set(Arc::new(next));
+}
+
 fn parse_views(views: &[Value]) -> Vec<Capture> {
     let mut captures: Vec<Capture> = views
         .iter()
@@ -971,4 +1050,28 @@ fn save_snapshot(views: &[Value]) -> Result<(), ()> {
         file.sync_all().map_err(|_| ())?;
     }
     std::fs::rename(&temporary, &path).map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forbidden_or_missing_settings_read_uses_device_defaults() {
+        assert_eq!(
+            settings_or_fallback(Err("HTTP 403 permission denied".into())),
+            fallback_settings()
+        );
+        assert_eq!(
+            settings_or_fallback(Err("timeout".into())),
+            fallback_settings()
+        );
+
+        let configured = ResolvedSettings {
+            timezone: Some("Asia/Tokyo".into()),
+            day_start: Some(mote_core::harmion_settings::parse_day_start("04:00").unwrap()),
+            ..ResolvedSettings::default()
+        };
+        assert_eq!(settings_or_fallback(Ok(configured.clone())), configured);
+    }
 }

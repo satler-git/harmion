@@ -1,5 +1,7 @@
 package org.harmion.mote
 
+import org.harmion.sdk.ResolvedSettings
+
 internal enum class MoteConnection { Loading, NeedsApproval, Approving, Ready, Unavailable, Failed }
 
 /** Touch signals for writes. Most fire when the row is shown as written, not when the node answers. */
@@ -61,6 +63,8 @@ internal data class MoteUiState(
     val wikiCopyGranted: Boolean = false,
     val wikiCopyPending: Boolean = false,
     val wikiCopyBusy: Boolean = false,
+    /** Resolved `harmion-settings`; defaults to the device zone and midnight. */
+    val settings: ResolvedSettings = ResolvedSettings(),
     val search: MoteSearchUi = MoteSearchUi(),
 ) {
     /** True while any write is running. It is not a reason to refuse a new one. */

@@ -13267,6 +13267,7 @@ let
         localCrate = "/crates/mote-core";
         dependencies = [
           "harmion-protocol"
+          "harmion-settings"
           {
             name = "serde";
             packageId = "serde";
@@ -13320,6 +13321,7 @@ let
           "encoding_rs"
           "harmion-client"
           "harmion-local"
+          "harmion-settings"
           {
             name = "image";
             packageId = "image";

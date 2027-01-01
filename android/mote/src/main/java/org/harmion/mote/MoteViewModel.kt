@@ -80,6 +80,7 @@ internal class MoteViewModel(application: Application) : AndroidViewModel(applic
     internal var repository: CaptureRepository? = null
     internal var draftOnDisk: CaptureDraft? = null
     internal var syncPollJob: Job? = null
+    internal var settingsJob: Job? = null
     /** Creates committed locally, oldest first, keyed by the row ID shown for each. */
     internal val queue = LinkedHashMap<String, QueuedCapture>()
     internal var senderJob: Job? = null

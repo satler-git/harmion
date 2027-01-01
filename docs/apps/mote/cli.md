@@ -3,7 +3,7 @@
 Mote の `capture` Content を Linux の端末から読む・書く・処理する CLI。Android 版と同じ Harmion の Content を扱う。
 
 状態: 実装済み（V1）/ 対象: Mote CLI（Linux）
-最終更新: 2026-12-25
+最終更新: 2027-01-01
 正となる実装: [apps/mote](../../../apps/mote)、[crates/mote-core](../../../crates/mote-core)
 
 短文 Capture、outbox、接続・credential更新、一覧、詳細、検索、アーカイブ、ピン留めまで。長文、削除、音声は未実装。HUD は別アプリ（[hud.md](hud.md)）で、CLI の `hud` サブコマンドは無い。
@@ -29,7 +29,7 @@ MOTE_NODE=main mote list
 
 ### 認可
 
-- 初回は `mote connect` で所有者に接続を承認してもらい、`capture` と `attachment` を読み、`capture` と `capture-copy` を書ける access token と refresh token を `<node>/mote-credentials.json`（0600）へ保存する。HUD の「Wiki へ」は同じ認可を使う。
+- 初回は `mote connect` で所有者に接続を承認してもらい、`capture`・`attachment`・`harmion-settings` を読み、`capture` と `capture-copy` を書ける access token と refresh token を `<node>/mote-credentials.json`（0600）へ保存する。HUD の「Wiki へ」は同じ認可を使う。設定の書き込み権限は持たない。
 - access tokenは最長10分。期限が近づくとrefresh tokenで自動更新し、rotate後のrefresh tokenを先に保存する。
 - `mote connect` はブラウザを自動で開かない。表示された `connection_id` を所有者が `harmion tui` の承認受信箱または `harmion --node DIR connect approve ID` で承認する。
 - `--token-file FILE` / `MOTE_TOKEN` は既存のaccess tokenを一時的に使う経路。argvの `--token` は廃止した（プロセス一覧と shell history に残るため）。token と `--node` は同じ信頼境界として扱う。他者から渡されたノードディレクトリの `connection.json` に token を送らない。
@@ -39,7 +39,7 @@ MOTE_NODE=main mote list
 
 ### 接続とcredential
 
-`mote connect` はノードの `connect-start` に読取 `capture`・`attachment` と書込 `capture`・`capture-copy` の grant を出し、`connect-complete` で得た token を `<node>/mote-credentials.json` に保存する。所有者は `harmion tui` の承認受信箱または `harmion --node DIR connect approve ID` で承認する。Mote は `admin.secret` を読まない（`admin.secret` 自体が廃止済み）。
+`mote connect` はノードの `connect-start` に読取 `capture`・`attachment`・`harmion-settings` と書込 `capture`・`capture-copy` の grant を出し、`connect-complete` で得た token を `<node>/mote-credentials.json` に保存する。所有者は `harmion tui` の承認受信箱または `harmion --node DIR connect approve ID` で承認する。Mote は `admin.secret` を読まない（`admin.secret` 自体が廃止済み）。
 
 ```sh
 mote connect --timeout 600

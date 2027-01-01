@@ -125,6 +125,7 @@ pub(super) fn fixture_model() -> Model {
         from_cache: false,
         wiki_pending: false,
         wiki_granted: true,
+        settings: mote_core::settings::fallback_settings(),
         wiki_message: None,
         wiki_message_seq: 0,
         search: Default::default(),

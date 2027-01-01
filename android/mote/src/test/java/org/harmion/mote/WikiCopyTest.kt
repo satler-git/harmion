@@ -7,6 +7,7 @@ import java.time.ZoneId
 import kotlinx.coroutines.runBlocking
 import org.harmion.sdk.AuthorizationIdentity
 import org.harmion.sdk.HarmionException
+import org.harmion.sdk.ResolvedSettings
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -42,6 +43,35 @@ class WikiCopyTest {
         assertEquals("2026-12-03", dateField.getString("value"))
         assertTrue(photo.canCopyToWiki(Long.MAX_VALUE))
         assertEquals(pending, writeAndRead(pending))
+    }
+
+    @Test
+    fun timeLabelsUseTheConfiguredTimezoneNotTheDeviceZone() {
+        val losAngeles =
+            freezeWikiCopy(
+                identity,
+                listOf(text),
+                date,
+                ResolvedSettings(timezone = "America/Los_Angeles").resolveTimezone(),
+            )
+        val losAngelesFields = JSONObject(losAngeles.requestJson).getJSONObject("command").getJSONArray("fields")
+        assertEquals(
+            "[[id:${text.id}|21:32]] 本文",
+            losAngelesFields.getJSONObject(0).getString("text"),
+        )
+
+        val utc =
+            freezeWikiCopy(
+                identity,
+                listOf(text),
+                date,
+                ResolvedSettings(timezone = "UTC").resolveTimezone(),
+            )
+        val utcFields = JSONObject(utc.requestJson).getJSONObject("command").getJSONArray("fields")
+        assertEquals(
+            "[[id:${text.id}|05:32]] 本文",
+            utcFields.getJSONObject(0).getString("text"),
+        )
     }
 
     @Test

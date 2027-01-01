@@ -44,8 +44,27 @@ internal fun MoteViewModel.copyToWiki(selected: List<Capture>, date: LocalDate) 
     val now = System.currentTimeMillis() * 1_000L
     if (selected.any { !it.canCopyToWiki(now) || it.id in state.previews.ids }) return
     runWikiCopy(freshBatch = true) { captures ->
-        captures.prepareWikiCopy(selected, date).also { persistWikiCopy(it) }
+        captures.prepareWikiCopy(selected, date, _state.value.settings).also { persistWikiCopy(it) }
     }
+}
+
+/** Refreshes `harmion-settings` for the current Ready connection. */
+internal fun MoteViewModel.refreshWikiSettings() {
+    val captures = repository ?: return
+    refreshWikiSettingsFrom(captures)
+}
+
+/** Refreshes `harmion-settings` without disturbing the capture list or transfer state. */
+internal fun MoteViewModel.refreshWikiSettingsFrom(captures: CaptureRepository) {
+    if (repository !== captures || _state.value.connection != MoteConnection.Ready) return
+    settingsJob?.cancel()
+    settingsJob =
+        viewModelScope.launch {
+            val resolved = captures.readSettings()
+            if (repository === captures && _state.value.connection == MoteConnection.Ready) {
+                change { copy(settings = resolved) }
+            }
+        }
 }
 
 internal fun MoteViewModel.resumeWikiCopy() {

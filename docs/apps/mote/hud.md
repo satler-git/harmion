@@ -1,7 +1,7 @@
 # Mote デスクトップ HUD
 
 状態: 実装済み / 対象: Mote デスクトップ HUD（Linux: niri + Wayland）
-最終更新: 2026-12-25
+最終更新: 2027-01-01
 正となる実装: [apps/mote-hud](../../../apps/mote-hud)
 
 導入手順とキー一覧は [mote-hud-install.md](hud-install.md)。
@@ -12,7 +12,7 @@
 
 - 描画は **AntiWebUI の layer surface**。`mote-hud` という常駐プロセスが、召喚のたびに 1 枚の surface を開く。
 - 召喚はコンポジタのキーバインドから `mote-hud toggle`。Unix socket で常駐プロセスに伝えるため、2回目以降は待ちなしで開く。
-- データは CLI と同じ認可（読取は `capture`・`attachment`、書込は `capture`） と `harmion-client` を直接使う。CLI を subprocess で叩かない。
+- データは CLI と同じ認可（読取は `capture`・`attachment`・`harmion-settings`、書込は `capture`・`capture-copy`） と `harmion-client` を直接使う。CLI を subprocess で叩かない。
 - 一覧と詳細の読み取りは表示専用（`x-harmion-edit-tokens: none`）とし、編集トークンは操作の直前にgetで取得する。一覧の再取得で不要なトークンを発行しない。
 - 短文の `capture.photo_id` で画像 Content を参照する。一覧の写真は長辺 128、詳細は長辺 384 論理 px に収める。縦横比を維持し、画面付近の投稿で原本を取得する。
 - `mote-core` は純粋なまま保ち、認証・outbox・ノード読み書きを `apps/mote` の lib に寄せて CLI と HUD で共有する。
@@ -78,6 +78,7 @@ apps/mote-hud            新規
 
 - Daemon 起動時に `~/.local/state/mote/hud-snapshot.json` を読み、接続前に一覧を出す。snapshot には edit token を保存しない（復帰後は再取得まで読み取り専用）。
 - デーモン起動後に capture 全体を購読し、切れたら再購読する。購読が使えない時は、surface を開いた時と操作の後に全件 query する。フィルタは手元のスナップショットで行い、検索はノードの Search API（`fields` は本文のみ）に問い合わせる。同期や書き込みの後は、検索語が残っていれば同じ語で検索し直す。
+- 同期のたびと「Wiki へ」で掲載日ダイアログを開く時に `harmion-settings` を query し、共有の決定論的規則で `harmion.timezone` と `harmion.day-start` を解決して保持する。設定 Content がない・読み取り権限がない（既存承認は 403）・取得に失敗した場合は端末ローカル TZ と `00:00` にフォールバックし、転送機能はそのまま使う。Wiki 転送日の「今日」「昨日」とカレンダーの初期日付は `logical_date`、本文の `HH:mm` ラベルは `format_local_hhmm` を設定値で計算する（[共通仕様](../../core/settings.md)）。
 - 1つの `Session actor` がノードとキャッシュを所有し、`Arc<Model>` を `SharedSignal` で UI に渡す。UI はコマンドを channel で送る。
 - 書き込みは楽観更新。ローカルに適用して表示し、保存が失敗したら戻して status に出す。アーカイブとピンは取り消せる。
 - outbox は CLI と同じ `~/.local/state/mote/outbox`。Capture は spool に書いてから送る。成功したら spool を消し、同じ content ID の行をノードの Capture に置き換える。
@@ -423,7 +424,7 @@ Mod+Shift+S { spawn "mote-hud" "capture"; }
 | 4 | 長文の追記・完了 | 詳細は読み取り専用で出す。データ層に追記を足すなら P4、足さないなら V1.1 |
 | 5 | 並び順 | デザイン通り新しい順。Android の古い順とは変える |
 | 6 | 削除 | 確認つきで入れる。プロトコルは対応済み。認可で拒否されたらアーカイブへ倒す |
-| 7 | 複数選択（M-4） | Inbox で `x` または「選択」、`w` または「Wiki へ」で掲載日を選ぶ。集約の作成と元投稿のアーカイブを一括保存する。権限は接続更新時と送信時にノードから取得する。[共通の保存・再開条件](design.md) |
+| 7 | 複数選択（M-4） | Inbox で `x` または「選択」、`w` または「Wiki へ」で掲載日を選ぶ。掲載日の基準日は `harmion.timezone` と `harmion.day-start` の論理日、本文の時刻ラベルは `harmion.timezone` の壁時計時刻。集約の作成と元投稿のアーカイブを一括保存する。権限は接続更新時と送信時にノードから取得する。[共通の保存・再開条件](design.md) |
 | 8 | 召喚キー | `Mod+S` で一覧、`Mod+Shift+S` で Capture。niri 設定ではこの2つを追加する。`Mod+Shift+C` は center-column が使用中 |
 | 9 | 召喚直後のフォーカス | 一覧に置く（`j/k` ですぐ処理できる）。検索は `/` かクリック。v2 の見た目に合わせて検索欄に置くなら、単キー操作の入口を別に決める |
 
