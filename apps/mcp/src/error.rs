@@ -101,13 +101,7 @@ impl ToolResult {
     /// A tool execution error (`isError: true`) whose content is a JSON text
     /// block `{"code": ..., "message": ..., "details": ...}`.
     pub fn error(code: &str, message: impl Into<String>, details: Option<Value>) -> Self {
-        let mut error = Map::new();
-        error.insert("code".to_owned(), json!(code));
-        error.insert("message".to_owned(), json!(message.into()));
-        if let Some(details) = details {
-            error.insert("details".to_owned(), details);
-        }
-        let value = Value::Object(error);
+        let value = error_object(code, message, details);
         Self {
             content: vec![text_block(pretty_json(&value))],
             structured_content: None,
@@ -164,6 +158,42 @@ impl ToolResult {
     }
 }
 
+fn error_object(code: &str, message: impl Into<String>, details: Option<Value>) -> Value {
+    let mut error = Map::new();
+    error.insert("code".to_owned(), json!(code));
+    error.insert("message".to_owned(), json!(message.into()));
+    if let Some(details) = details {
+        error.insert("details".to_owned(), details);
+    }
+    Value::Object(error)
+}
+
+/// Internal structured form shared by tool-level errors and per-item errors in
+/// batch results.
+struct ErrorSpec {
+    code: String,
+    message: String,
+    details: Option<Value>,
+}
+
+impl ErrorSpec {
+    fn new(code: impl Into<String>, message: impl Into<String>, details: Option<Value>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            details,
+        }
+    }
+
+    fn into_tool_result(self) -> ToolResult {
+        ToolResult::error(&self.code, self.message, self.details)
+    }
+
+    fn into_value(self) -> Value {
+        error_object(&self.code, self.message, self.details)
+    }
+}
+
 /// Map any client failure into a structured tool execution error.
 pub fn map_client_error(error: &ClientError) -> ToolResult {
     map_client_error_in(ErrorContext::Write, error)
@@ -186,62 +216,70 @@ pub enum ErrorContext {
 /// Map any client failure into a structured tool execution error, using the
 /// permission context of the operation.
 pub fn map_client_error_in(context: ErrorContext, error: &ClientError) -> ToolResult {
+    client_error_spec(context, error).into_tool_result()
+}
+
+/// Map any client failure into the `{code, message, details}` object used for
+/// per-item errors in a batch tool result.
+pub fn map_client_error_json(context: ErrorContext, error: &ClientError) -> Value {
+    client_error_spec(context, error).into_value()
+}
+
+fn client_error_spec(context: ErrorContext, error: &ClientError) -> ErrorSpec {
     match error {
-        ClientError::Api(api) => map_api_error_in(context, api),
+        ClientError::Api(api) => api_error_spec(context, api),
         ClientError::OAuth(reason) => {
             let message = if reason == "invalid_grant" {
                 "OAuth refresh failed: the saved connection is no longer valid; run `harmion-mcp connect` again".to_owned()
             } else {
                 format!("OAuth token request failed: {reason}")
             };
-            ToolResult::error("oauth_error", message, Some(json!({"reason": reason})))
+            ErrorSpec::new("oauth_error", message, Some(json!({"reason": reason})))
         }
-        ClientError::ReauthenticationRequired | ClientError::CredentialReplaced => {
-            ToolResult::error(
-                "oauth_error",
-                "the saved connection can no longer refresh automatically; run `harmion-mcp connect` again",
-                None,
-            )
-        }
-        ClientError::ResponseLost => ToolResult::error(
+        ClientError::ReauthenticationRequired | ClientError::CredentialReplaced => ErrorSpec::new(
+            "oauth_error",
+            "the saved connection can no longer refresh automatically; run `harmion-mcp connect` again",
+            None,
+        ),
+        ClientError::ResponseLost => ErrorSpec::new(
             "oauth_error",
             "the OAuth token request may have been processed; run `harmion-mcp connect` again",
             None,
         ),
-        ClientError::Transport | ClientError::Unreachable => ToolResult::error(
+        ClientError::Transport | ClientError::Unreachable => ErrorSpec::new(
             "transport_unavailable",
             "cannot reach the Harmion node; check that the node is running and the connection information is current",
             None,
         ),
-        ClientError::Timeout => ToolResult::error(
+        ClientError::Timeout => ErrorSpec::new(
             "timeout",
             "the Harmion node did not answer before the deadline",
             None,
         ),
         ClientError::Io(error) => {
-            ToolResult::error("io_error", format!("node connection failed: {error}"), None)
+            ErrorSpec::new("io_error", format!("node connection failed: {error}"), None)
         }
-        ClientError::InvalidDiscovery => ToolResult::error(
+        ClientError::InvalidDiscovery => ErrorSpec::new(
             "invalid_connection",
             "the node connection information is invalid; reconnect with `harmion-mcp connect`",
             None,
         ),
-        ClientError::InvalidRequest => ToolResult::error(
+        ClientError::InvalidRequest => ErrorSpec::new(
             "invalid_request",
             "the request could not be encoded for the Harmion App API",
             None,
         ),
-        ClientError::InvalidResponse => ToolResult::error(
+        ClientError::InvalidResponse => ErrorSpec::new(
             "invalid_response",
             "the Harmion node returned an unexpected response",
             None,
         ),
-        ClientError::ProviderAttachRejected { code } => ToolResult::error(
+        ClientError::ProviderAttachRejected { code } => ErrorSpec::new(
             "provider_attach_rejected",
             format!("the node rejected the interpreter provider attachment (code {code})"),
             Some(json!({"code": code})),
         ),
-        ClientError::Signer(message) => ToolResult::error(
+        ClientError::Signer(message) => ErrorSpec::new(
             "signer_error",
             format!("owner signer failed: {message}"),
             None,
@@ -256,6 +294,10 @@ pub fn map_api_error(api: &ApiError) -> ToolResult {
 
 /// Map a node App API error response using the operation's permission context.
 pub fn map_api_error_in(context: ErrorContext, api: &ApiError) -> ToolResult {
+    api_error_spec(context, api).into_tool_result()
+}
+
+fn api_error_spec(context: ErrorContext, api: &ApiError) -> ErrorSpec {
     let (code, code_was_missing) = match &api.code {
         Some(code) => (code.as_str().to_owned(), false),
         None => (status_fallback_code(api.status).to_owned(), true),
@@ -287,14 +329,14 @@ pub fn map_api_error_in(context: ErrorContext, api: &ApiError) -> ToolResult {
             if let Some(server) = &server_message {
                 message.push_str(&format!(" Node response: {server}"));
             }
-            ToolResult::error("forbidden", message, details)
+            ErrorSpec::new("forbidden", message, details)
         }
         403 => {
             let message = match &server_message {
                 Some(server) => format!("forbidden ({code}): {server}"),
                 None => format!("forbidden ({code})"),
             };
-            ToolResult::error(&code, message, details)
+            ErrorSpec::new(code, message, details)
         }
         409 => {
             let message = match code.as_str() {
@@ -324,7 +366,7 @@ pub fn map_api_error_in(context: ErrorContext, api: &ApiError) -> ToolResult {
                     None => format!("{other}: the node reported a conflict"),
                 },
             };
-            ToolResult::error(&code, message, details)
+            ErrorSpec::new(code, message, details)
         }
         401 => {
             let mut message = String::from(
@@ -333,14 +375,14 @@ pub fn map_api_error_in(context: ErrorContext, api: &ApiError) -> ToolResult {
             if let Some(server) = &server_message {
                 message.push_str(&format!(" ({server})"));
             }
-            ToolResult::error(&code, message, details)
+            ErrorSpec::new(code, message, details)
         }
         _ => {
             let message = match &server_message {
                 Some(server) => format!("HTTP {} {code}: {server}", api.status),
                 None => format!("HTTP {} {code}", api.status),
             };
-            ToolResult::error(&code, message, details)
+            ErrorSpec::new(code, message, details)
         }
     }
 }

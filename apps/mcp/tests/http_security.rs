@@ -524,6 +524,7 @@ async fn json_rpc_errors_tools_and_body_limit() {
         vec![
             "harmion_search",
             "harmion_get",
+            "harmion_get_many",
             "harmion_query",
             "harmion_create",
             "harmion_edit",

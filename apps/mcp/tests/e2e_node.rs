@@ -630,9 +630,10 @@ fn tool_names(tools: &[Value]) -> Vec<String> {
         .collect()
 }
 
-const STANDARD_TOOLS: [&str; 6] = [
+const STANDARD_TOOLS: [&str; 7] = [
     "harmion_search",
     "harmion_get",
+    "harmion_get_many",
     "harmion_query",
     "harmion_create",
     "harmion_edit",
@@ -804,6 +805,29 @@ async fn e2e_agent_boundary_and_standard_tools() {
         .as_str()
         .expect("minted edit token for readable page")
         .to_owned();
+
+    let many = tool_call(
+        addr,
+        token,
+        &session,
+        json!(18),
+        "harmion_get_many",
+        json!({
+            "ids": [own_id, existing_id_hex],
+            "include_edit_token": false
+        }),
+    )
+    .await;
+    let many_view = tool_json(&many);
+    assert_eq!(many_view["truncated"], false);
+    assert_eq!(many_view["omitted_ids"], json!([]));
+    let many_items = many_view["items"].as_array().unwrap();
+    assert_eq!(many_items.len(), 2);
+    assert_eq!(many_items[0]["content_id"], own_id);
+    assert_eq!(many_items[0]["error"]["code"], "not_found");
+    assert_eq!(many_items[1]["content_id"], existing_id_hex);
+    assert_eq!(many_items[1]["view"]["content"]["id"], existing_id_hex);
+    assert!(many_items[1]["view"].get("edit_token").is_none());
 
     for (id, name, arguments) in [
         (
@@ -1073,7 +1097,12 @@ async fn e2e_read_only_hides_write_tools_and_rejects_direct_calls() {
     let tools = tools_list(addr, token, &session, json!(2)).await;
     assert_eq!(
         tool_names(&tools),
-        vec!["harmion_search", "harmion_get", "harmion_query"]
+        vec![
+            "harmion_search",
+            "harmion_get",
+            "harmion_get_many",
+            "harmion_query"
+        ]
     );
     for name in ["harmion_create", "harmion_edit", "harmion_delete"] {
         let response = tool_call(addr, token, &session, json!(3), name, json!({})).await;

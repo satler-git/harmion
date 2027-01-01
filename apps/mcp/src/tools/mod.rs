@@ -1,6 +1,6 @@
 //! Tool definitions and execution for the MCP server.
 //!
-//! * [`standard`] provides the six built-in `harmion_*` tools over the App API.
+//! * [`standard`] provides the seven built-in `harmion_*` tools over the App API.
 //! * [`interpreter`] converts cataloged Interpreter manifests into dynamic
 //!   `interp_*` tools and maps `interpreter-call` responses to MCP results.
 //!

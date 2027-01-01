@@ -15,9 +15,10 @@ pub const INTERP_TOOL_PREFIX: &str = "interp_";
 pub const MAX_TOOL_NAME_BYTES: usize = 128;
 /// Names reserved for the built-in Harmion tools. Dynamic tools must never
 /// collide with these names or any other `harmion_*` name.
-pub const STANDARD_TOOL_NAMES: [&str; 6] = [
+pub const STANDARD_TOOL_NAMES: [&str; 7] = [
     "harmion_search",
     "harmion_get",
+    "harmion_get_many",
     "harmion_query",
     "harmion_create",
     "harmion_edit",

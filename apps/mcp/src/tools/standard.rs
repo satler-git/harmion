@@ -1,4 +1,4 @@
-//! The six built-in `harmion_*` tools.
+//! The seven built-in `harmion_*` tools.
 //!
 //! Read tools wrap `search` / `get` / `query`; write tools wrap `save` with the
 //! caller-supplied edit token. The server applies no kind restrictions of its
@@ -7,7 +7,9 @@
 //! listed nor executable.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use harmion_client::protocol::domain::{
     AttributeKey, AttributeValue, ContentId, Field, Number, Value as DomainValue,
 };
@@ -20,15 +22,24 @@ use harmion_client::protocol::search::{
 use harmion_client::protocol::{
     Command, EditToken, MAX_EDIT_TOKEN_BYTES, RequestId, SaveRequest, hex, unhex, unhex_bytes,
 };
-use harmion_client::{QueryPage, random_id};
+use harmion_client::{Error as ClientError, QueryPage, random_id};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::time::{Instant, sleep_until};
 
-use crate::error::{ErrorContext, ToolResult, map_client_error_in};
+use crate::error::{ErrorContext, ToolResult, map_client_error_in, map_client_error_json};
 use crate::tools::HarmionDataApi;
 
 /// Default page size for `harmion_search` and `harmion_query`.
 pub const DEFAULT_PAGE_LIMIT: u32 = 10;
+/// Maximum number of Content IDs accepted by `harmion_get_many`.
+pub const MAX_GET_MANY_IDS: usize = 32;
+/// Maximum number of concurrent `get` calls made by `harmion_get_many`.
+const GET_MANY_CONCURRENCY: usize = 4;
+/// Maximum total serialized view bytes returned by `harmion_get_many`.
+const GET_MANY_MAX_VIEW_BYTES: usize = 8 * 1024 * 1024;
+/// Overall deadline for one `harmion_get_many` call.
+const GET_MANY_DEADLINE: Duration = Duration::from_secs(60);
 
 macro_rules! try_tool {
     ($result:expr) => {
@@ -49,6 +60,14 @@ const GET_DESCRIPTION: &str = "Fetch one Harmion Content by content_id. Returns 
 deletion_conflict). When the connection can write and include_edit_token is not false, the view \
 includes an edit_token for harmion_edit and harmion_delete. Read-only connections never mint an \
 edit token.";
+
+const GET_MANY_DESCRIPTION: &str = "Fetch up to 32 Harmion Content items by content_id in one \
+call; use harmion_get for a single ID. Returns items in request order. Each item is either \
+{content_id, view} or {content_id, error:{code,message,details}}; per-ID failures do not fail \
+other IDs and do not set isError. When the size or time limit stops the batch, truncated is true \
+and omitted_ids lists the IDs not returned; retry those IDs or fetch them individually with \
+harmion_get. This is not a single snapshot: each ID is read independently. include_edit_token has \
+the same meaning as in harmion_get; set it to false for display-only batch reads.";
 
 const QUERY_DESCRIPTION: &str = "List Harmion Content matching a typed condition (and, or, not, \
 kind, last_edited_at, attribute, conflicted). Returns items (Content views) and next (opaque \
@@ -83,7 +102,7 @@ const CONDITION_DESCRIPTION: &str = "Typed query condition. Forms: {\"type\":\"a
 /// Standard tools exposed to the client. Write tools are hidden in read-only
 /// mode.
 pub fn list_tools(read_only: bool) -> Vec<Value> {
-    let mut tools = vec![search_tool(), get_tool(), query_tool()];
+    let mut tools = vec![search_tool(), get_tool(), get_many_tool(), query_tool()];
     if !read_only {
         tools.extend([create_tool(), edit_tool(), delete_tool()]);
     }
@@ -148,6 +167,37 @@ fn get_tool() -> Value {
                 }
             },
             "required": ["content_id"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn get_many_tool() -> Value {
+    json!({
+        "name": "harmion_get_many",
+        "title": "Get multiple Harmion content items",
+        "description": GET_MANY_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "description": "Content IDs to fetch (1-32 unique IDs).",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$",
+                        "description": "Content ID (64 lowercase hex characters)."
+                    },
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "uniqueItems": true
+                },
+                "include_edit_token": {
+                    "type": "boolean",
+                    "description": "When the connection can write, request an edit token for each item (default true). false forces display-only reads. On a read-only connection true is rejected."
+                }
+            },
+            "required": ["ids"],
             "additionalProperties": false
         }
     })
@@ -295,6 +345,7 @@ pub async fn call(
     match name {
         "harmion_search" => call_search(args, api).await,
         "harmion_get" => call_get(args, read_only, api).await,
+        "harmion_get_many" => call_get_many(args, read_only, api).await,
         "harmion_query" => call_query(args, read_only, api).await,
         "harmion_create" => call_create(args, api).await,
         "harmion_edit" => call_edit(args, api).await,
@@ -355,6 +406,125 @@ async fn call_get(
         Ok(value) => ToolResult::json(value),
         Err(error) => map_client_error_in(ErrorContext::Read, &error),
     }
+}
+
+async fn call_get_many(
+    args: &Map<String, Value>,
+    read_only: bool,
+    api: &dyn HarmionDataApi,
+) -> ToolResult {
+    call_get_many_with_deadline(args, read_only, api, GET_MANY_DEADLINE).await
+}
+
+async fn call_get_many_with_deadline(
+    args: &Map<String, Value>,
+    read_only: bool,
+    api: &dyn HarmionDataApi,
+    deadline: Duration,
+) -> ToolResult {
+    if let Err(result) = ensure_known_args(args, &["ids", "include_edit_token"]) {
+        return result;
+    }
+    let ids = try_tool!(parse_get_many_ids(args));
+    let include_edit_token = match args.get("include_edit_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            return ToolResult::invalid_arguments("`include_edit_token` must be a boolean");
+        }
+    };
+    if read_only && include_edit_token == Some(true) {
+        return ToolResult::error(
+            "read_only",
+            "edit tokens are unavailable because this MCP connection is read-only",
+            None,
+        );
+    }
+    let display_only = read_only || include_edit_token == Some(false);
+    let deadline = Instant::now() + deadline;
+    let mut items = Vec::new();
+    let mut omitted_ids = Vec::new();
+    let mut truncated = false;
+    let mut used_bytes = 0usize;
+    let mut next = 0usize;
+
+    while next < ids.len() {
+        if Instant::now() >= deadline {
+            truncated = true;
+            omitted_ids.extend(hex_ids(&ids[next..]));
+            break;
+        }
+
+        let end = (next + GET_MANY_CONCURRENCY).min(ids.len());
+        let mut in_flight = FuturesUnordered::new();
+        for (offset, id) in ids[next..end].iter().enumerate() {
+            let id = *id;
+            in_flight.push(async move { (offset, api.get(id, display_only).await) });
+        }
+        let mut results: Vec<Option<Result<Value, ClientError>>> =
+            (next..end).map(|_| None).collect();
+        let sleep = sleep_until(deadline);
+        tokio::pin!(sleep);
+        'window: while !in_flight.is_empty() {
+            tokio::select! {
+                biased;
+                Some((offset, result)) = in_flight.next() => {
+                    if let Err(error) = &result
+                        && is_batch_fatal(error)
+                    {
+                        return map_client_error_in(ErrorContext::Read, error);
+                    }
+                    results[offset] = Some(result);
+                }
+                _ = &mut sleep => break 'window,
+            }
+        }
+
+        let mut stop = false;
+        for (offset, result) in results.into_iter().enumerate() {
+            let index = next + offset;
+            let Some(result) = result else {
+                truncated = true;
+                omitted_ids.extend(hex_ids(&ids[index..]));
+                stop = true;
+                break;
+            };
+            match result {
+                Ok(view) => {
+                    let size = json_size(&view);
+                    if !items.is_empty()
+                        && used_bytes.saturating_add(size) > GET_MANY_MAX_VIEW_BYTES
+                    {
+                        truncated = true;
+                        omitted_ids.extend(hex_ids(&ids[index..]));
+                        stop = true;
+                        break;
+                    }
+                    used_bytes = used_bytes.saturating_add(size);
+                    items.push(json!({
+                        "content_id": hex(&ids[index].0),
+                        "view": view
+                    }));
+                }
+                Err(error) => {
+                    items.push(json!({
+                        "content_id": hex(&ids[index].0),
+                        "error": map_client_error_json(ErrorContext::Read, &error)
+                    }));
+                }
+            }
+        }
+        if stop {
+            break;
+        }
+        next = end;
+    }
+
+    ToolResult::json(json!({
+        "items": items,
+        "truncated": truncated,
+        "omitted_ids": omitted_ids
+    }))
 }
 
 async fn call_query(
@@ -504,6 +674,81 @@ fn parse_hex32(text: &str, field: &str) -> Result<[u8; 32], ToolResult> {
             "`{field}` must be 64 lowercase hexadecimal characters"
         ))
     })
+}
+
+fn parse_get_many_ids(args: &Map<String, Value>) -> Result<Vec<ContentId>, ToolResult> {
+    let value = args
+        .get("ids")
+        .ok_or_else(|| ToolResult::invalid_arguments("missing required argument `ids`"))?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| ToolResult::invalid_arguments("`ids` must be an array of strings"))?;
+    if items.is_empty() || items.len() > MAX_GET_MANY_IDS {
+        return Err(ToolResult::invalid_arguments(format!(
+            "`ids` must contain between 1 and {MAX_GET_MANY_IDS} Content IDs"
+        )));
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let text = item
+            .as_str()
+            .ok_or_else(|| ToolResult::invalid_arguments("`ids` must contain strings"))?;
+        let bytes = unhex::<32>(text).map_err(|_| {
+            ToolResult::invalid_arguments("`ids` must contain 64 lowercase hexadecimal characters")
+        })?;
+        if !seen.insert(bytes) {
+            return Err(ToolResult::invalid_arguments(
+                "`ids` must not contain duplicate Content IDs",
+            ));
+        }
+        ids.push(ContentId(bytes));
+    }
+    Ok(ids)
+}
+
+fn hex_ids(ids: &[ContentId]) -> Vec<String> {
+    ids.iter().map(|id| hex(&id.0)).collect()
+}
+
+fn json_size(value: &Value) -> usize {
+    struct CountingWriter {
+        len: usize,
+    }
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.len += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = CountingWriter { len: 0 };
+    if serde_json::to_writer(&mut writer, value).is_ok() {
+        writer.len
+    } else {
+        usize::MAX
+    }
+}
+
+fn is_batch_fatal(error: &ClientError) -> bool {
+    match error {
+        ClientError::Api(api) => api.status == 401,
+        ClientError::OAuth(_)
+        | ClientError::ReauthenticationRequired
+        | ClientError::CredentialReplaced
+        | ClientError::ResponseLost
+        | ClientError::Transport
+        | ClientError::Unreachable
+        | ClientError::Io(_)
+        | ClientError::InvalidDiscovery
+        | ClientError::InvalidRequest
+        | ClientError::ProviderAttachRejected { .. }
+        | ClientError::Signer(_) => true,
+        ClientError::Timeout | ClientError::InvalidResponse => false,
+    }
 }
 
 fn parse_request_id(args: &Map<String, Value>) -> Result<RequestId, ToolResult> {
@@ -999,9 +1244,16 @@ fn parse_attributes_arg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
     use crate::test_support::{DataCall, MockDataApi, hex32};
-    use crate::tools::standard;
-    use harmion_client::protocol::search::{SearchCoverage, SearchSemanticState, SearchSource};
+    use crate::tools::{DataFuture, standard};
+    use harmion_client::protocol::search::{
+        SearchCoverage, SearchPage, SearchSemanticState, SearchSource,
+    };
+    use harmion_client::{ApiError, ApiErrorCode};
     use serde_json::json;
 
     fn tool_names(read_only: bool) -> Vec<String> {
@@ -1017,11 +1269,172 @@ mod tests {
         serde_json::from_str(text).unwrap()
     }
 
+    #[derive(Clone)]
+    enum BatchReply {
+        View(Value),
+        Api {
+            status: u16,
+            code: Option<ApiErrorCode>,
+            body: &'static str,
+        },
+        Transport,
+        OAuth,
+    }
+
+    impl BatchReply {
+        fn api(status: u16, code: Option<ApiErrorCode>, body: &'static str) -> Self {
+            Self::Api { status, code, body }
+        }
+    }
+
+    #[derive(Default)]
+    struct BatchCounters {
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+    }
+
+    struct ActiveCall(Arc<BatchCounters>);
+
+    impl Drop for ActiveCall {
+        fn drop(&mut self) {
+            self.0.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct BatchMockDataApi {
+        replies: Mutex<HashMap<ContentId, BatchReply>>,
+        delays: Mutex<HashMap<ContentId, Duration>>,
+        calls: Mutex<Vec<DataCall>>,
+        counters: Arc<BatchCounters>,
+    }
+
+    impl BatchMockDataApi {
+        fn new() -> Self {
+            Self {
+                replies: Mutex::new(HashMap::new()),
+                delays: Mutex::new(HashMap::new()),
+                calls: Mutex::new(Vec::new()),
+                counters: Arc::new(BatchCounters::default()),
+            }
+        }
+
+        fn set_reply(&self, id: ContentId, reply: BatchReply) {
+            self.replies.lock().unwrap().insert(id, reply);
+        }
+
+        fn set_delay(&self, id: ContentId, delay: Duration) {
+            self.delays.lock().unwrap().insert(id, delay);
+        }
+
+        fn calls(&self) -> Vec<DataCall> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn max_active(&self) -> usize {
+            self.counters.max_active.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HarmionDataApi for BatchMockDataApi {
+        fn search(
+            &self,
+            _text: String,
+            _fields: Option<Vec<SearchField>>,
+            _condition: Condition,
+            _limit: u32,
+        ) -> DataFuture<'_, SearchPage> {
+            unimplemented!("get_many tests do not search")
+        }
+
+        fn search_next(&self, _cursor: SearchCursor, _limit: u32) -> DataFuture<'_, SearchPage> {
+            unimplemented!("get_many tests do not search")
+        }
+
+        fn get(&self, content_id: ContentId, read_only: bool) -> DataFuture<'_, Value> {
+            self.calls.lock().unwrap().push(DataCall::Get {
+                content_id: content_id.0,
+                read_only,
+            });
+            let active = self.counters.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.counters.max_active.fetch_max(active, Ordering::SeqCst);
+            let guard = ActiveCall(self.counters.clone());
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .get(&content_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    BatchReply::View(json!({"content": {"id": hex(&content_id.0)}}))
+                });
+            let delay = self
+                .delays
+                .lock()
+                .unwrap()
+                .get(&content_id)
+                .copied()
+                .unwrap_or(Duration::ZERO);
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let result = match reply {
+                    BatchReply::View(view) => Ok(view),
+                    BatchReply::Api { status, code, body } => Err(ClientError::Api(ApiError {
+                        status,
+                        code,
+                        index: None,
+                        body: body.as_bytes().to_vec(),
+                    })),
+                    BatchReply::Transport => Err(ClientError::Transport),
+                    BatchReply::OAuth => Err(ClientError::OAuth("invalid_grant".to_owned())),
+                };
+                drop(guard);
+                result
+            })
+        }
+
+        fn query(
+            &self,
+            _condition: Condition,
+            _limit: u32,
+            _read_only: bool,
+        ) -> DataFuture<'_, QueryPage> {
+            unimplemented!("get_many tests do not query")
+        }
+
+        fn query_next(
+            &self,
+            _cursor: QueryCursor,
+            _limit: u32,
+            _read_only: bool,
+        ) -> DataFuture<'_, QueryPage> {
+            unimplemented!("get_many tests do not query")
+        }
+
+        fn save(&self, _request: SaveRequest) -> DataFuture<'_, Value> {
+            unimplemented!("get_many tests do not save")
+        }
+    }
+
+    fn cid(byte: u8) -> ContentId {
+        ContentId([byte; 32])
+    }
+
+    fn id_list(count: u8) -> Vec<String> {
+        (1..=count).map(hex32).collect()
+    }
+
     #[test]
     fn read_only_hides_write_tools_and_lists_schemas() {
         assert_eq!(
             tool_names(true),
-            vec!["harmion_search", "harmion_get", "harmion_query"]
+            vec![
+                "harmion_search",
+                "harmion_get",
+                "harmion_get_many",
+                "harmion_query"
+            ]
         );
         assert_eq!(
             tool_names(false),
@@ -1047,6 +1460,23 @@ mod tests {
             .unwrap();
         assert!(kinds_description.contains("agent"));
         assert!(kinds_description.contains("unchanged"));
+
+        let get_many = get_many_tool();
+        assert_eq!(get_many["name"], "harmion_get_many");
+        let description = get_many["description"].as_str().unwrap();
+        assert!(description.contains("32"), "{description}");
+        assert!(description.contains("omitted_ids"), "{description}");
+        assert!(description.contains("snapshot"), "{description}");
+        assert!(description.contains("include_edit_token"), "{description}");
+        let schema = &get_many["inputSchema"];
+        assert_eq!(schema["required"], json!(["ids"]));
+        assert_eq!(schema["properties"]["ids"]["minItems"], 1);
+        assert_eq!(schema["properties"]["ids"]["maxItems"], 32);
+        assert_eq!(schema["properties"]["ids"]["uniqueItems"], true);
+        assert_eq!(
+            schema["properties"]["ids"]["items"]["pattern"],
+            "^[0-9a-f]{64}$"
+        );
     }
 
     #[tokio::test]
@@ -1150,6 +1580,372 @@ mod tests {
         .await;
         assert_eq!(error_payload(&result)["code"], "read_only");
         assert_eq!(api.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn get_many_returns_items_in_request_order() {
+        let api = BatchMockDataApi::new();
+        for byte in 1..=6 {
+            api.set_reply(
+                cid(byte),
+                BatchReply::View(json!({"content": {"id": hex32(byte)}})),
+            );
+        }
+        let result =
+            standard::call("harmion_get_many", &json!({"ids": id_list(6)}), false, &api).await;
+        assert!(!result.is_error, "{result:?}");
+        let payload = result.structured_content.as_ref().unwrap();
+        assert_eq!(payload["truncated"], false);
+        assert_eq!(payload["omitted_ids"], json!([]));
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 6);
+        for (index, item) in items.iter().enumerate() {
+            let byte = index as u8 + 1;
+            assert_eq!(item["content_id"], hex32(byte));
+            assert_eq!(item["view"]["content"]["id"], hex32(byte));
+            assert!(item.get("error").is_none());
+        }
+        assert_eq!(api.calls().len(), 6);
+        assert!(api.calls().iter().all(|call| {
+            matches!(
+                call,
+                DataCall::Get {
+                    read_only: false,
+                    ..
+                }
+            )
+        }));
+    }
+
+    #[tokio::test]
+    async fn get_many_keeps_partial_item_errors() {
+        let api = BatchMockDataApi::new();
+        api.set_reply(
+            cid(1),
+            BatchReply::View(json!({"content": {"id": hex32(1)}})),
+        );
+        api.set_reply(
+            cid(2),
+            BatchReply::api(
+                404,
+                Some(ApiErrorCode::NotFound),
+                r#"{"error":"not_found"}"#,
+            ),
+        );
+        api.set_reply(
+            cid(3),
+            BatchReply::api(
+                403,
+                Some(ApiErrorCode::Forbidden),
+                r#"{"error":"forbidden"}"#,
+            ),
+        );
+        api.set_reply(
+            cid(4),
+            BatchReply::api(
+                413,
+                Some(ApiErrorCode::ResponseTooLarge),
+                r#"{"error":"response_too_large"}"#,
+            ),
+        );
+        api.set_reply(
+            cid(5),
+            BatchReply::View(json!({"content": {"id": hex32(5)}})),
+        );
+        let result =
+            standard::call("harmion_get_many", &json!({"ids": id_list(5)}), false, &api).await;
+        assert!(!result.is_error, "{result:?}");
+        let payload = result.structured_content.as_ref().unwrap();
+        assert_eq!(payload["truncated"], false);
+        assert_eq!(payload["omitted_ids"], json!([]));
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0]["content_id"], hex32(1));
+        assert_eq!(items[0]["view"]["content"]["id"], hex32(1));
+        assert_eq!(items[1]["content_id"], hex32(2));
+        assert_eq!(items[1]["error"]["code"], "not_found");
+        assert_eq!(items[2]["content_id"], hex32(3));
+        assert_eq!(items[2]["error"]["code"], "forbidden");
+        let message = items[2]["error"]["message"].as_str().unwrap();
+        assert!(message.contains("read denied"), "{message}");
+        assert!(message.contains("Read<Filter>"), "{message}");
+        assert!(!message.contains("agent"), "{message}");
+        assert_eq!(items[3]["content_id"], hex32(4));
+        assert_eq!(items[3]["error"]["code"], "response_too_large");
+        assert_eq!(items[4]["content_id"], hex32(5));
+        assert_eq!(items[4]["view"]["content"]["id"], hex32(5));
+        assert_eq!(api.calls().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn get_many_validates_all_ids_before_calling_the_node() {
+        let api = MockDataApi::new();
+        let too_many: Vec<String> = (0..33u8).map(|byte| hex(&[byte; 32])).collect();
+        let cases = [
+            json!({}),
+            json!({"ids": []}),
+            json!({"ids": too_many}),
+            json!({"ids": [hex32(1), hex32(1)]}),
+            json!({"ids": [hex32(1), "AA".repeat(32)]}),
+            json!({"ids": [hex32(1), "short"]}),
+            json!({"ids": [hex32(1)], "include_edit_token": "yes"}),
+            json!({"ids": [hex32(1)], "extra": true}),
+        ];
+        for args in cases {
+            let result = standard::call("harmion_get_many", &args, false, &api).await;
+            assert_eq!(
+                error_payload(&result)["code"],
+                "invalid_arguments",
+                "{args}"
+            );
+        }
+        assert!(api.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_many_honors_read_only_and_edit_token_modes() {
+        let api = MockDataApi::new();
+        let refused = standard::call(
+            "harmion_get_many",
+            &json!({
+                "ids": [hex32(1), hex32(2)],
+                "include_edit_token": true
+            }),
+            true,
+            &api,
+        )
+        .await;
+        assert_eq!(error_payload(&refused)["code"], "read_only");
+        assert!(api.calls().is_empty());
+
+        let display = standard::call(
+            "harmion_get_many",
+            &json!({"ids": [hex32(1), hex32(2)]}),
+            true,
+            &api,
+        )
+        .await;
+        assert!(!display.is_error, "{display:?}");
+        let display_false = standard::call(
+            "harmion_get_many",
+            &json!({
+                "ids": [hex32(1), hex32(2)],
+                "include_edit_token": false
+            }),
+            true,
+            &api,
+        )
+        .await;
+        assert!(!display_false.is_error, "{display_false:?}");
+        let calls = api.calls();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|call| {
+            matches!(
+                call,
+                DataCall::Get {
+                    read_only: true,
+                    ..
+                }
+            )
+        }));
+
+        let writable = MockDataApi::new();
+        let result = standard::call(
+            "harmion_get_many",
+            &json!({"ids": [hex32(1), hex32(2)]}),
+            false,
+            &writable,
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        let result = standard::call(
+            "harmion_get_many",
+            &json!({
+                "ids": [hex32(1), hex32(2)],
+                "include_edit_token": false
+            }),
+            false,
+            &writable,
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        let calls = writable.calls();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[..2].iter().all(|call| {
+            matches!(
+                call,
+                DataCall::Get {
+                    read_only: false,
+                    ..
+                }
+            )
+        }));
+        assert!(calls[2..].iter().all(|call| {
+            matches!(
+                call,
+                DataCall::Get {
+                    read_only: true,
+                    ..
+                }
+            )
+        }));
+    }
+
+    #[tokio::test]
+    async fn get_many_stops_on_batch_fatal_errors() {
+        let cases = [
+            (
+                BatchReply::api(
+                    401,
+                    Some(ApiErrorCode::Unauthenticated),
+                    r#"{"error":"unauthenticated"}"#,
+                ),
+                "unauthenticated",
+            ),
+            (BatchReply::Transport, "transport_unavailable"),
+            (BatchReply::OAuth, "oauth_error"),
+        ];
+        for (reply, expected) in cases {
+            let api = BatchMockDataApi::new();
+            for byte in [1u8, 3, 4, 5, 6] {
+                api.set_delay(cid(byte), Duration::from_secs(5));
+            }
+            api.set_reply(cid(2), reply);
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                standard::call("harmion_get_many", &json!({"ids": id_list(6)}), false, &api),
+            )
+            .await
+            .expect("a fatal error must stop the batch promptly");
+            assert!(result.is_error, "{result:?}");
+            assert_eq!(error_payload(&result)["code"], expected);
+            let calls = api.calls();
+            assert!(calls.len() <= 4, "only the first window may be issued");
+            assert!(calls.iter().all(|call| {
+                matches!(
+                    call,
+                    DataCall::Get { content_id, .. }
+                        if content_id != &cid(5).0 && content_id != &cid(6).0
+                )
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn get_many_reports_capacity_as_item_errors_without_retry() {
+        let api = BatchMockDataApi::new();
+        api.set_reply(
+            cid(1),
+            BatchReply::View(json!({"content": {"id": hex32(1)}})),
+        );
+        api.set_reply(
+            cid(2),
+            BatchReply::api(503, Some(ApiErrorCode::Capacity), r#"{"error":"capacity"}"#),
+        );
+        api.set_reply(
+            cid(3),
+            BatchReply::api(429, Some(ApiErrorCode::Capacity), r#"{"error":"capacity"}"#),
+        );
+        let result =
+            standard::call("harmion_get_many", &json!({"ids": id_list(3)}), false, &api).await;
+        assert!(!result.is_error, "{result:?}");
+        let payload = result.structured_content.as_ref().unwrap();
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["content_id"], hex32(1));
+        assert_eq!(items[1]["error"]["code"], "capacity");
+        assert_eq!(items[2]["error"]["code"], "capacity");
+        assert_eq!(api.calls().len(), 3, "no capacity retry may be issued");
+    }
+
+    #[tokio::test]
+    async fn get_many_truncates_at_size_budget_without_fetching_later_windows() {
+        let api = BatchMockDataApi::new();
+        api.set_reply(
+            cid(1),
+            BatchReply::View(json!({
+                "content": {"body": "x".repeat(5 * 1024 * 1024)}
+            })),
+        );
+        api.set_reply(
+            cid(2),
+            BatchReply::View(json!({
+                "content": {"body": "y".repeat(4 * 1024 * 1024)}
+            })),
+        );
+        let result =
+            standard::call("harmion_get_many", &json!({"ids": id_list(6)}), false, &api).await;
+        assert!(!result.is_error, "{result:?}");
+        let payload = result.structured_content.as_ref().unwrap();
+        assert_eq!(payload["truncated"], true);
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "the first item must always be returned");
+        assert_eq!(items[0]["content_id"], hex32(1));
+        let expected: Vec<String> = (2..=6u8).map(hex32).collect();
+        assert_eq!(payload["omitted_ids"], json!(expected));
+        let calls = api.calls();
+        assert_eq!(calls.len(), 4, "the next window must not be fetched");
+        assert!(!calls.iter().any(|call| {
+            matches!(
+                call,
+                DataCall::Get { content_id, .. }
+                    if content_id == &cid(5).0 || content_id == &cid(6).0
+            )
+        }));
+    }
+
+    #[tokio::test]
+    async fn get_many_limits_concurrency_to_four() {
+        let api = BatchMockDataApi::new();
+        for byte in 1..=8 {
+            api.set_delay(cid(byte), Duration::from_millis(20));
+        }
+        let result =
+            standard::call("harmion_get_many", &json!({"ids": id_list(8)}), false, &api).await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
+        assert!(api.max_active() <= 4, "max active {}", api.max_active());
+        assert_eq!(api.max_active(), 4);
+        assert_eq!(api.calls().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn get_many_returns_partial_items_at_the_overall_deadline() {
+        let api = BatchMockDataApi::new();
+        for byte in [2u8, 3, 4] {
+            api.set_delay(cid(byte), Duration::from_secs(5));
+        }
+        let args = json!({"ids": id_list(6)});
+        let result = call_get_many_with_deadline(
+            args.as_object().unwrap(),
+            false,
+            &api,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        let payload = result.structured_content.as_ref().unwrap();
+        assert_eq!(payload["truncated"], true);
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["content_id"], hex32(1));
+        let expected: Vec<String> = (2..=6u8).map(hex32).collect();
+        assert_eq!(payload["omitted_ids"], json!(expected));
+        let calls = api.calls();
+        assert_eq!(calls.len(), 4, "the next window must not be started");
+        assert!(!calls.iter().any(|call| {
+            matches!(
+                call,
+                DataCall::Get { content_id, .. }
+                    if content_id == &cid(5).0 || content_id == &cid(6).0
+            )
+        }));
     }
 
     #[tokio::test]

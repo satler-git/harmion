@@ -202,6 +202,7 @@ mod tests {
             vec![
                 "harmion_search",
                 "harmion_get",
+                "harmion_get_many",
                 "harmion_query",
                 "harmion_create",
                 "harmion_edit",
@@ -215,6 +216,7 @@ mod tests {
             vec![
                 "harmion_search",
                 "harmion_get",
+                "harmion_get_many",
                 "harmion_query",
                 "interp_wiki__links",
             ]

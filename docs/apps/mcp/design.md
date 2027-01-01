@@ -2,7 +2,7 @@
 
 状態: 実装済み
 対象: Harmion MCP サーバー（`apps/mcp`、A-3 / A-4）
-最終更新: 2026-12-30
+最終更新: 2027-01-01
 正となる実装: [apps/mcp](../../../apps/mcp)
 
 この文書は Harmion MCP サーバー（`harmion-mcp`）の権限境界、トランスポート、露出ツール契約、カタログ同期を定める。A-3 の正本であり、A-4 の書き込み経路は §1 で境界を定める。
@@ -36,7 +36,7 @@ Folio のページとして作成する場合の推奨規約（`kinds: ["wiki", 
 
 `agent` kind 外のユーザー資産への書き込み経路は、A-4 で R2 相当の承認（管理プレーンの challenge と所有者署名）を伴う別経路として分離する。A-3 の書き込みツールは `agent` kind の範囲に留まる。
 
-- `serve --read-only` を指定した起動、または保存済み資格情報の `write` grant が無い接続では、標準書き込み 3 ツール（`harmion_create` / `harmion_edit` / `harmion_delete`）を `tools/list` に露出せず、直接 `tools/call` してもアプリ側で `read_only`（`isError: true`）として拒否する。`harmion_get` と `harmion_query` は編集トークンを発行しない読取り専用 API を使い、`harmion_get` に明示的な `include_edit_token: true` を渡すと `read_only` エラーになる。
+- `serve --read-only` を指定した起動、または保存済み資格情報の `write` grant が無い接続では、標準書き込み 3 ツール（`harmion_create` / `harmion_edit` / `harmion_delete`）を `tools/list` に露出せず、直接 `tools/call` してもアプリ側で `read_only`（`isError: true`）として拒否する。`harmion_get` / `harmion_get_many` と `harmion_query` は編集トークンを発行しない読取り専用 API を使い、`harmion_get` / `harmion_get_many` に明示的な `include_edit_token: true` を渡すと `read_only` エラーになる。
 
 ## 2. トランスポート（MCP Streamable HTTP）
 
@@ -90,12 +90,13 @@ Folio のページとして作成する場合の推奨規約（`kinds: ["wiki", 
 
 ### 標準ツール（`harmion_*` 予約）
 
-標準ツール名は `harmion_*` を予約し、次の6つを固定とする。
+標準ツール名は `harmion_*` を予約し、次の7つを固定とする。
 
 | ツール | 種別 | 呼び出す App API |
 |---|---|---|
 | `harmion_search` | 読み取り | `search` / カーソル時 `search-next` |
 | `harmion_get` | 読み取り | `get`（書込み可能な接続で既定は編集トークン発行。`include_edit_token:false` または読み取り専用接続では `get_read_only`） |
+| `harmion_get_many` | 読み取り | ID ごとに `get` / `get_read_only`（最大4並列、最大32件） |
 | `harmion_query` | 読み取り | `query` / `query-next`（読み取り専用接続では `query_read_only` / `query_next_read_only`） |
 | `harmion_create` | 書き込み | `save` の Create |
 | `harmion_edit` | 書き込み | 編集トークン取得後の `save` の Edit |
@@ -103,10 +104,11 @@ Folio のページとして作成する場合の推奨規約（`kinds: ["wiki", 
 
 書き込みツールは、`serve --read-only` でないことと保存済み資格情報の grant に書き込み権限があることの両方を満たす場合だけ露出・受理する。`--read-only` で接続した場合、または `write` grant が無い場合は `harmion_create` / `harmion_edit` / `harmion_delete` を露出しない。直接呼ばれた場合も `read_only` エラーで拒否する。書き込みは呼び出し直前に `get` で編集トークンを取り、`save` するのではなく、呼び出し引数の `edit_token`（`harmion_get` が返したもの）を使う。標準ツールは `outputSchema` を露出せず、`inputSchema` は `additionalProperties: false` で厳格に検証する。
 
-標準6ツールの実引数:
+標準7ツールの実引数:
 
 - `harmion_search`: `text`（正規化 1〜1024 バイト、`cursor` 指定時は無視）、`fields`（省略時は本文のみ。要素は `{"type":"body"}` または `{"type":"attribute","namespace":"...","key":"..."}` の配列）、`condition`（下記の条件 JSON、省略可）、`limit`（1〜32、既定 10）、`cursor`（前回の `next` の 64 桁 hex）。`text` または `cursor` のいずれかが必要。応答は `{items,next,source,coverage,semantic}`。
 - `harmion_get`: `content_id`（64 桁小文字 hex）、`include_edit_token`（任意の真偽値）。書き込み可能な接続では `include_edit_token` が未指定または `true` のとき `get` を呼び編集トークンを発行し、`false` のとき表示専用の `get_read_only` を呼ぶ。読み取り専用接続では常に `get_read_only` を呼び、`include_edit_token: true` は `read_only` エラーにする（編集トークンを発行しない）。応答は App API の表示用ビュー（`content`、`edit_token`、`created_at`、`updated_at`、`body_update_id`、`conflicts`、`deletion_conflict`）。
+- `harmion_get_many`: `ids`（必須、1〜32件・重複なしの64桁小文字 hex 配列）、`include_edit_token`（任意、`harmion_get` と同じ）。各 ID を独立に取得し、入力順の `{items, truncated, omitted_ids}` を返す。item は成功なら `{content_id, view}`、失敗なら `{content_id, error:{code,message,details}}`。404/403/413 や 429/503 の容量系、個別タイムアウトは item エラーにして他の ID を続行し、バッチ自体は `isError: false` とする。認証失効（401/OAuth）、接続情報不正、ノード到達不能などはバッチ全体の `isError: true` とし、残りを打ち切る。同時実行は最大4、各 `view` JSON の合計は 8 MiB、全体期限は 60 秒。最初の1件はサイズ超過でも返し、次以降を足して上限を超えるか期限に達した場合は、その ID と残りを `omitted_ids` に入れて `truncated: true` を返す。未取得 ID の再試行は呼び出し側が行い、サーバーは 429/503 を自動再試行しない。ID ごとに独立した読み取りで単一スナップショットではない。
 - `harmion_query`: `condition`（下記の条件 JSON、省略時は全てに一致）、`limit`（1〜32、既定 10）、`cursor`（前回の `next` の 64 桁 hex）。応答は `{items,next}`。読み取り専用接続では編集トークンを発行しない API を使う。
 - `harmion_create`: `kinds`（必須、空でなく重複無しの文字列配列）、`content_id`（任意、64 桁 hex、省略時は乱数生成）、`request_id`（任意、64 桁 hex、省略時は乱数生成）、`body`（任意の文字列）、`attributes`（任意の配列。要素は `{"namespace":"...","key":"...","value":<任意 JSON>}`）。`kinds` はそのままノードへ渡し、サーバーは `agent` を暗黙に追加しない。
 - `harmion_edit`: `content_id` と `edit_token`（必須）、`request_id`（任意）、`body`（任意、置換）、`attributes`（任意。要素は `value` を設定するか `absent: true` で解除する）、`kinds`（任意。`{"add":[...],"remove":[...]}`）。指定した変更だけを適用し、空の変更は拒否する。
@@ -124,6 +126,7 @@ Folio のページとして作成する場合の推奨規約（`kinds: ["wiki", 
 
 - `tools/call` の成功結果は `{"content":[...],"isError":false}` を持ち、`structuredContent` は結果の JSON が object のときだけ付ける。`_meta` は Interpreter 呼び出しで `invocation_id`、`provider_id`、`manifest_digest`、`interpreter`（呼び出し要求のピン留め値）、応答由来の `partial`（true のときのみ）と `watermark`（あるときのみ）を持つ。
 - ツール実行エラーは `isError: true` とし、`content[0]` は `{"code":"...","message":"...","details":{...}}` の JSON テキスト（object でない場合は pretty JSON）にする。`structuredContent` は付けない。ノードの HTTP ステータス・App API エラーコード・サーバーメッセージは `details` に保持し、長いテキストは 2048 文字で切り詰める。
+- `harmion_get_many` の item エラーはバッチ全体の `isError` を立てず、成功結果の `items[]` に `{"content_id":"...","error":{"code":"...","message":"...","details":{...}}}` として入れる。エラー構造は単体 `harmion_get` と同じ写像を使い、403 は読み取り文脈（`Read<Filter>`）のメッセージにする。
 - 未知ツールや引数が JSON object でない場合などはツール結果ではなく JSON-RPC エラー（`-32602` 等）にする。
 - **403 の文脈分離**: `Write<Filter>` による書き込み拒否（`harmion_create` / `harmion_edit` / `harmion_delete`）は `write denied` として `agent` kind と書き込み grant の説明を出す。読み取りの 403 は `Read<Filter>`、Interpreter 呼び出しの 403 は `call_patterns` とプロバイダ可用性を説明し、`agent` が必要だと誤誘導する文言を出さない。
 
@@ -169,7 +172,7 @@ A-3 Step 1 で実装済み:
 
 A-3 Step 2a で実装済み:
 
-- 標準6ツール（`harmion_search` / `harmion_get` / `harmion_query` / `harmion_create` / `harmion_edit` / `harmion_delete`）と動的 Interpreter ツールの実行ハンドラ。
+- 当時の標準6ツール（`harmion_search` / `harmion_get` / `harmion_query` / `harmion_create` / `harmion_edit` / `harmion_delete`）と動的 Interpreter ツールの実行ハンドラ。
 - 読み取り専用モードでの書き込みツール非露出・実行拒否、編集トークンの読み取り専用/書込み可能な接続での扱い。
 - `displays[]` の content 写像、`structuredContent`、`_meta`、エラー JSON、403 の文脈分離、`interpreter_mismatch` 時の再取得、`invocation_id` によるキャンセル。
 - `ToolCallOutcome` による JSON-RPC エラーとツール結果の分離、`McpService` の呼び出し表。
@@ -187,5 +190,9 @@ A-3 Step 3 で実装済み（配布）:
 - systemd user service [deploy/systemd/harmion-mcp@.service](../../../deploy/systemd/harmion-mcp@.service)。`EnvironmentFile` で 0600 のトークンファイルを必須にし、既定 bind `127.0.0.1:8787`、Bearer 認証必須のまま起動する。運用手順は [Linux user service](../../ops/linux-service.md#mcp-serverharmion-mcp)。
 - `harmion-mcp` のサードパーティライセンス通知（`scripts/generate-third-party-notices.sh` と `licenses/harmion-mcp/THIRD-PARTY-NOTICES.txt`）を同梱。
 - `harmion-update` のバイナリ symlink、`--systemd` の unit 配置、`--restart` の対象（active / enabled な `harmion-mcp@<instance>.service` インスタンスのみ。未設定ホストではスキップ）に追加。
+
+追加実装（2027-01-01）:
+
+- 標準読み取りツール `harmion_get_many` の追加（最大32件、最大4並列、8 MiB ビュー予算、60秒期限、item 単位の部分失敗と `omitted_ids`）。
 
 A-3 は完了。残りは A-4 で、`agent` kind 外のユーザー資産への書き込みを、R2 相当の承認を伴う別経路として追加する。
