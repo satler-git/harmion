@@ -4120,6 +4120,9 @@ MIT License (MIT)
 Used by:
   - aho-corasick 1.1.5 <https://github.com/BurntSushi/aho-corasick>
   - byteorder-lite 0.1.0 <https://github.com/image-rs/byteorder-lite>
+  - jiff-core 0.1.8 <https://github.com/BurntSushi/jiff>
+  - jiff-tzdb 0.1.10 <https://github.com/BurntSushi/jiff>
+  - jiff 0.2.46 <https://github.com/BurntSushi/jiff>
   - memchr 2.8.4 <https://github.com/BurntSushi/memchr>
 
 The MIT License (MIT)
