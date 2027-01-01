@@ -285,6 +285,90 @@ fn node_settings_use_standalone_kind_and_resolve_key_wise() {
 }
 
 #[test]
+fn node_settings_use_top_level_timestamps_for_override_and_unset() {
+    let root = temp_root("settings-top-level");
+    let node_dir = root.join("node");
+    let fake = FakeNode::start("node-settings-top-level");
+    let settings_kind = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("harmion-settings");
+    write_node_credentials_with_scope(
+        &node_dir,
+        &fake.socket,
+        &format!("read:all write:kind:{settings_kind}"),
+    );
+    let old_id = "11".repeat(32);
+    let new_id = "22".repeat(32);
+    {
+        let mut state = fake.state.lock().unwrap();
+        // An older Folio-created settings Content carries wiki.updated_at.
+        state.contents.insert(
+            old_id.clone(),
+            json!({
+                "id": old_id,
+                "body": "",
+                "kinds": ["harmion-settings"],
+                "attributes": [
+                    {"namespace": "wiki", "key": "updated_at", "value": "100"},
+                    {"namespace": "harmion", "key": "timezone", "value": "UTC"}
+                ]
+            }),
+        );
+        // A newer CLI/Android-created settings Content has no wiki attributes;
+        // only the App API view's top-level timestamp orders it.
+        state.contents.insert(
+            new_id.clone(),
+            json!({
+                "id": new_id,
+                "body": "",
+                "kinds": ["harmion-settings"],
+                "attributes": [
+                    {"namespace": "harmion", "key": "timezone", "value": "Asia/Tokyo"},
+                    {"namespace": "harmion", "key": "day-start", "value": "04:00"}
+                ]
+            }),
+        );
+        state
+            .timestamps
+            .insert(old_id.clone(), ("100".to_owned(), "100".to_owned()));
+        state
+            .timestamps
+            .insert(new_id.clone(), ("200".to_owned(), "200".to_owned()));
+    }
+    let server = start_server(&root, &node_dir);
+    let socket = server.socket.clone();
+
+    let initial = ok(&socket, "settings_get", json!({}));
+    assert_eq!(initial["settings"]["timezone"], json!("Asia/Tokyo"));
+    assert_eq!(initial["settings"]["day_start"], json!("04:00"));
+
+    let updated = ok(
+        &socket,
+        "settings_update",
+        json!({ "changes": { "harmion.timezone": "Europe/Paris" } }),
+    );
+    assert_eq!(
+        updated["content"]["id"],
+        json!(new_id),
+        "the newer top-level timestamp chooses the write target"
+    );
+    let resolved = ok(&socket, "settings_get", json!({}));
+    assert_eq!(resolved["settings"]["timezone"], json!("Europe/Paris"));
+    assert_eq!(resolved["settings"]["day_start"], json!("04:00"));
+
+    let cleared = ok(
+        &socket,
+        "settings_update",
+        json!({ "changes": { "harmion.day-start": null } }),
+    );
+    assert_eq!(cleared["content"]["id"], json!(new_id));
+    let resolved = ok(&socket, "settings_get", json!({}));
+    assert_eq!(resolved["settings"]["timezone"], json!("Europe/Paris"));
+    assert_eq!(resolved["settings"]["day_start"], Json::Null);
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn node_attachment_put_rejects_bad_descriptors_and_views_and_recovers_committed_saves() {
     let root = temp_root("recovery");
     let node_dir = root.join("node");

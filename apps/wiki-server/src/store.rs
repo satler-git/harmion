@@ -308,15 +308,25 @@ impl State {
     fn load_settings_contents(&mut self) -> RpcResult<Vec<Content>> {
         if let Some(node) = self.node_handle() {
             let loaded = node.lock().expect("node lock").load_settings()?;
-            self.settings = loaded
-                .into_iter()
-                .filter(|content| {
-                    content.kinds.len() == 1 && content.kinds[0] == HARMION_SETTINGS_KIND
-                })
-                .map(|content| (content.id.clone(), content))
-                .collect();
+            self.replace_settings_contents(loaded);
         }
         Ok(self.settings.values().cloned().collect())
+    }
+
+    fn replace_settings_contents(&mut self, loaded: Vec<Content>) {
+        self.settings = loaded
+            .into_iter()
+            .filter(|content| content.kinds.len() == 1 && content.kinds[0] == HARMION_SETTINGS_KIND)
+            .map(|content| (content.id.clone(), content))
+            .collect();
+    }
+
+    /// Installs settings Contents that the caller already read from the node
+    /// outside the store mutex and resolves them against the current map.
+    pub(crate) fn install_node_settings(&mut self, loaded: Vec<Content>) -> ResolvedSettings {
+        self.replace_settings_contents(loaded);
+        let contents: Vec<Content> = self.settings.values().cloned().collect();
+        resolved_settings_from_contents(&contents)
     }
 
     /// Applies only the requested keys to the first settings candidate, creating

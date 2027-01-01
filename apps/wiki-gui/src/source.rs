@@ -3024,7 +3024,12 @@ impl WikiSource for LocalSource {
     }
 
     fn settings(&self) -> Result<ResolvedSettings, String> {
-        let value = match rpc_detailed_at(&self.socket, "settings_get", json!({})) {
+        let value = match rpc_detailed_at_timeout(
+            &self.socket,
+            "settings_get",
+            json!({}),
+            Duration::from_secs(10),
+        ) {
             Ok(value) => value,
             Err(failure) => return Err(self.note_rpc_failure(&failure, "設定を取得できません")),
         };
@@ -3046,10 +3051,11 @@ impl WikiSource for LocalSource {
                     .unwrap_or(Value::Null),
             );
         }
-        let value = match rpc_detailed_at(
+        let value = match rpc_detailed_at_timeout(
             &self.socket,
             "settings_update",
             json!({ "changes": Value::Object(map) }),
+            Duration::from_secs(30),
         ) {
             Ok(value) => value,
             Err(failure) => return Err(self.note_rpc_failure(&failure, "設定を保存できません")),

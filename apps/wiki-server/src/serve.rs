@@ -355,19 +355,30 @@ pub(super) fn handle_client(
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Request>(line) {
-            Ok(request) => dispatch(&state, request, &stop),
-            Err(error) => json!({
-                "id": null,
-                "error": { "code": 400, "message": format!("invalid request: {error}") }
-            }),
+        let (response, context) = match serde_json::from_str::<Request>(line) {
+            Ok(request) => {
+                let context = format!("{} id={}", request.method, request.id);
+                (dispatch(&state, request, &stop), Some(context))
+            }
+            Err(error) => (
+                json!({
+                    "id": null,
+                    "error": { "code": 400, "message": format!("invalid request: {error}") }
+                }),
+                None,
+            ),
         };
         // The socket is already shut down during a stop request; writing would
         // only report a broken pipe.
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        write_response(&mut stream, &response)?;
+        if let Err(error) = write_response(&mut stream, &response) {
+            return Err(match context {
+                Some(context) => std::io::Error::new(error.kind(), format!("{context}: {error}")),
+                None => error,
+            });
+        }
     }
     Ok(())
 }
@@ -595,8 +606,21 @@ pub(super) fn dispatch_result(
             Ok(state.status())
         }
         "settings_get" => {
+            let gate = state.lock().expect("state lock").node_gate();
+            let _gate = gate.lock().expect("node gate");
+            let node = {
+                let state = state.lock().expect("state lock");
+                state.node_handle()
+            };
+            let loaded = match node {
+                Some(node) => Some(node.lock().expect("node lock").load_settings()?),
+                None => None,
+            };
             let mut state = state.lock().expect("state lock");
-            let resolved = state.resolved_settings()?;
+            let resolved = match loaded {
+                Some(loaded) => state.install_node_settings(loaded),
+                None => state.resolved_settings()?,
+            };
             Ok(json!({ "settings": settings_wire(&resolved) }))
         }
         "settings_update" => {

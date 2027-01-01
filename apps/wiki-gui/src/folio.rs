@@ -6576,7 +6576,7 @@ impl FolioState {
     /// a template Content. Missing settings, a missing template or a failed
     /// read falls back to the default daily body.
     fn daily_template(&self) -> Option<(String, harmion_wiki_core::TemplateContent)> {
-        let template_id = self.settings_value(FOLIO_DAILY_TEMPLATE)?;
+        let template_id = self.settings_value_untracked(FOLIO_DAILY_TEMPLATE)?;
         let summaries = self.summaries.get_untracked();
         if template_id.is_empty() || !summaries.iter().any(|summary| summary.id == template_id) {
             return None;
@@ -6591,7 +6591,7 @@ impl FolioState {
     /// The configured new-page default template (`folio.new-page-template`).
     /// A missing setting, missing target or failed read yields `None`.
     fn new_page_template(&self) -> Option<harmion_wiki_core::TemplateContent> {
-        let template_id = self.settings_value(FOLIO_NEW_PAGE_TEMPLATE)?;
+        let template_id = self.settings_value_untracked(FOLIO_NEW_PAGE_TEMPLATE)?;
         if template_id.is_empty() {
             return None;
         }
@@ -6742,7 +6742,7 @@ impl FolioState {
     /// The home's default order from `folio.home-sort`; unknown or missing
     /// values fall back to the newest-write order (design §4.3).
     fn default_home_sort(&self) -> HomeSort {
-        home_sort_from_value(self.settings_value(FOLIO_HOME_SORT).as_deref())
+        home_sort_from_value(self.settings_value_untracked(FOLIO_HOME_SORT).as_deref())
     }
 
     /// The resolved value for one settings attribute key.
@@ -6750,15 +6750,26 @@ impl FolioState {
         self.resolved_settings.get_untracked()
     }
 
-    /// The resolved value for one settings attribute key.
+    /// The resolved value for one settings attribute key. This tracked read
+    /// subscribes a view or style effect to `resolved_settings` changes.
     pub(crate) fn settings_value(&self, key: &str) -> Option<String> {
+        let resolved = self.resolved_settings.get();
+        Self::resolved_setting_value(&resolved, key)
+    }
+
+    /// The resolved value for event handlers and other non-reactive paths.
+    pub(crate) fn settings_value_untracked(&self, key: &str) -> Option<String> {
         let resolved = self.resolved_settings.get_untracked();
+        Self::resolved_setting_value(&resolved, key)
+    }
+
+    fn resolved_setting_value(resolved: &ResolvedSettings, key: &str) -> Option<String> {
         match key {
-            HARMION_TIMEZONE => resolved.timezone,
+            HARMION_TIMEZONE => resolved.timezone.clone(),
             HARMION_DAY_START => resolved.day_start.map(|day_start| day_start.format()),
-            FOLIO_DAILY_TEMPLATE => resolved.folio_daily_template,
-            FOLIO_NEW_PAGE_TEMPLATE => resolved.folio_new_page_template,
-            FOLIO_HOME_SORT => resolved.folio_home_sort,
+            FOLIO_DAILY_TEMPLATE => resolved.folio_daily_template.clone(),
+            FOLIO_NEW_PAGE_TEMPLATE => resolved.folio_new_page_template.clone(),
+            FOLIO_HOME_SORT => resolved.folio_home_sort.clone(),
             _ => None,
         }
     }
@@ -6779,7 +6790,7 @@ impl FolioState {
     }
 
     pub(crate) fn settings_home_sort_value(&self) -> &'static str {
-        self.default_home_sort().key()
+        home_sort_from_value(self.settings_value(FOLIO_HOME_SORT).as_deref()).key()
     }
 
     pub(crate) fn open_settings(&self) {
@@ -6810,7 +6821,7 @@ impl FolioState {
         }
         for key in [FOLIO_DAILY_TEMPLATE, FOLIO_NEW_PAGE_TEMPLATE] {
             let summaries = self.summaries.get_untracked();
-            let Some(template_id) = self.settings_value(key) else {
+            let Some(template_id) = self.settings_value_untracked(key) else {
                 continue;
             };
             let known = summaries.iter().any(|summary| {
@@ -6829,6 +6840,9 @@ impl FolioState {
 
     pub(crate) fn close_settings(&self) {
         self.settings.close_picker();
+        if crate::folio_settings::commit_text_drafts(self).is_err() {
+            return;
+        }
         self.settings.error.set(None);
         self.settings.open.set(false);
         self.focus_active_editor();
@@ -6876,14 +6890,13 @@ impl FolioState {
             }
             _ => return Err("設定を保存できません".to_owned()),
         };
-        if self.settings_value(key).as_deref() == normalized.as_deref() {
+        if self.settings_value_untracked(key).as_deref() == normalized.as_deref() {
             return Ok(());
         }
         let resolved = self
             .source
             .update_settings(&[(key.to_owned(), normalized)])?;
         self.apply_resolved_settings(resolved.clone(), true);
-        self.settings.sync_drafts(&resolved);
         Ok(())
     }
 
@@ -15187,10 +15200,7 @@ fn handle_key(state: &FolioState, event: &KeyboardEvent) {
     }
     if state.settings.open.get_untracked() {
         if focused_text_input() {
-            if event.key == Key::Named(NamedKey::Tab) {
-                event.prevent_default();
-                event.stop_propagation();
-            } else if !event.repeat && is_settings_toggle_key(event) {
+            if !event.repeat && is_settings_toggle_key(event) {
                 event.prevent_default();
                 event.stop_propagation();
                 state.close_settings();

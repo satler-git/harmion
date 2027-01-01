@@ -9,7 +9,7 @@ use crate::folio::{FolioState, focused_editor_in_preedit, focused_text_input};
 use crate::folio_theme::*;
 use harmion_wiki_core::harmion_settings::{
     FOLIO_DAILY_TEMPLATE, FOLIO_HOME_SORT, FOLIO_NEW_PAGE_TEMPLATE, HARMION_DAY_START,
-    HARMION_TIMEZONE, ResolvedSettings,
+    HARMION_TIMEZONE, ResolvedSettings, parse_day_start, validate_timezone,
 };
 
 const PANEL_WIDTH: f32 = 640.0;
@@ -83,6 +83,20 @@ impl SettingsTextField {
             Self::DayStart => "00:00",
         }
     }
+
+    fn sync_draft(self, ui: &SettingsUi, resolved: &ResolvedSettings) {
+        match self {
+            Self::Timezone => ui
+                .timezone_draft
+                .set(resolved.timezone.clone().unwrap_or_default()),
+            Self::DayStart => ui.day_start_draft.set(
+                resolved
+                    .day_start
+                    .map(|day_start| day_start.format())
+                    .unwrap_or_default(),
+            ),
+        }
+    }
 }
 
 /// Transient UI state of the settings modal for one window.
@@ -122,14 +136,8 @@ impl SettingsUi {
     }
 
     pub(crate) fn sync_drafts(&self, resolved: &ResolvedSettings) {
-        self.timezone_draft
-            .set(resolved.timezone.clone().unwrap_or_default());
-        self.day_start_draft.set(
-            resolved
-                .day_start
-                .map(|day_start| day_start.format())
-                .unwrap_or_default(),
-        );
+        SettingsTextField::Timezone.sync_draft(self, resolved);
+        SettingsTextField::DayStart.sync_draft(self, resolved);
     }
 
     pub(crate) fn close_picker(&self) {
@@ -153,21 +161,21 @@ fn open_picker(state: &FolioState, field: TemplateField) {
             )
         })
         .unwrap_or((0.0, 0.0));
-    state.settings.error.set(None);
+    clear_error_if_drafts_valid(state);
     state.settings.menu_anchor.set(Some(anchor));
     state.settings.picker.set(Some(field));
 }
 
 fn select_template(state: &FolioState, field: TemplateField, value: Option<&str>) {
     let key = field.setting_key();
-    let result = if state.settings_value(key).as_deref() == value {
+    let result = if state.settings_value_untracked(key).as_deref() == value {
         Ok(())
     } else {
         state.update_setting(key, value)
     };
     state.settings.close_picker();
     match result {
-        Ok(()) => state.settings.error.set(None),
+        Ok(()) => clear_error_if_drafts_valid(state),
         Err(message) => state.settings.error.set(Some(message)),
     }
 }
@@ -190,7 +198,7 @@ fn current_template_label(state: &FolioState, field: TemplateField) -> (Option<S
     (current, label)
 }
 
-fn commit_text_setting(state: &FolioState, field: SettingsTextField) {
+fn commit_text_setting(state: &FolioState, field: SettingsTextField) -> Result<(), String> {
     let draft = match field {
         SettingsTextField::Timezone => state.settings.timezone_draft.get_untracked(),
         SettingsTextField::DayStart => state.settings.day_start_draft.get_untracked(),
@@ -199,10 +207,64 @@ fn commit_text_setting(state: &FolioState, field: SettingsTextField) {
     let value = (!trimmed.is_empty()).then_some(trimmed);
     match state.update_setting(field.key(), value) {
         Ok(()) => {
-            state.settings.sync_drafts(&state.resolved_settings());
-            state.settings.error.set(None);
+            let resolved = state.resolved_settings();
+            field.sync_draft(&state.settings, &resolved);
+            Ok(())
         }
+        Err(message) => Err(message),
+    }
+}
+
+fn commit_text_field(state: &FolioState, field: SettingsTextField) {
+    match commit_text_setting(state, field) {
+        Ok(()) => clear_error_if_drafts_valid(state),
         Err(message) => state.settings.error.set(Some(message)),
+    }
+}
+
+fn text_draft_error(state: &FolioState, field: SettingsTextField) -> Option<&'static str> {
+    let draft = match field {
+        SettingsTextField::Timezone => state.settings.timezone_draft.get_untracked(),
+        SettingsTextField::DayStart => state.settings.day_start_draft.get_untracked(),
+    };
+    let draft = draft.trim();
+    if draft.is_empty() {
+        return None;
+    }
+    match field {
+        SettingsTextField::Timezone => {
+            (!validate_timezone(draft)).then_some("IANA タイムゾーン名を入力してください")
+        }
+        SettingsTextField::DayStart => parse_day_start(draft)
+            .is_none()
+            .then_some("00:00〜11:59 の HH:MM で入力してください"),
+    }
+}
+
+fn clear_error_if_drafts_valid(state: &FolioState) {
+    if [SettingsTextField::Timezone, SettingsTextField::DayStart]
+        .into_iter()
+        .all(|field| text_draft_error(state, field).is_none())
+    {
+        state.settings.error.set(None);
+    }
+}
+
+/// Saves both text settings before the modal closes. A failed validation or
+/// save keeps the error and the modal visible so the draft is not lost.
+pub(crate) fn commit_text_drafts(state: &FolioState) -> Result<(), String> {
+    let mut failure = None;
+    for field in [SettingsTextField::Timezone, SettingsTextField::DayStart] {
+        if let Err(message) = commit_text_setting(state, field) {
+            failure.get_or_insert(message);
+        }
+    }
+    if let Some(message) = failure {
+        state.settings.error.set(Some(message.clone()));
+        Err(message)
+    } else {
+        state.settings.error.set(None);
+        Ok(())
     }
 }
 
@@ -217,6 +279,7 @@ fn setting_text_input(state: &FolioState, field: SettingsTextField) -> View {
     };
     let input_state = state.clone();
     let key_state = state.clone();
+    let focus_state = state.clone();
     text_input()
         .value(draft)
         .node_ref(node)
@@ -244,6 +307,11 @@ fn setting_text_input(state: &FolioState, field: SettingsTextField) -> View {
                 }
             };
         })
+        .on_focus_change(move |focused| {
+            if !focused {
+                commit_text_field(&focus_state, field);
+            }
+        })
         .on_key_down(move |event| {
             if focused_editor_in_preedit() {
                 return;
@@ -251,7 +319,7 @@ fn setting_text_input(state: &FolioState, field: SettingsTextField) -> View {
             if event.key == Key::Named(NamedKey::Enter) {
                 event.prevent_default();
                 event.stop_propagation();
-                commit_text_setting(&key_state, field);
+                commit_text_field(&key_state, field);
             } else if event.key == Key::Named(NamedKey::Escape) {
                 event.prevent_default();
                 event.stop_propagation();
@@ -495,7 +563,9 @@ fn home_sort_control(state: &FolioState) -> Div {
             .on_click(move |event| {
                 event.stop_propagation();
                 click_state.settings.close_picker();
-                let result = if click_state.settings_value(FOLIO_HOME_SORT).as_deref()
+                let result = if click_state
+                    .settings_value_untracked(FOLIO_HOME_SORT)
+                    .as_deref()
                     == Some(click_value)
                 {
                     Ok(())
@@ -503,7 +573,7 @@ fn home_sort_control(state: &FolioState) -> Div {
                     click_state.update_setting(FOLIO_HOME_SORT, Some(click_value))
                 };
                 match result {
-                    Ok(()) => click_state.settings.error.set(None),
+                    Ok(()) => clear_error_if_drafts_valid(&click_state),
                     Err(message) => click_state.settings.error.set(Some(message)),
                 }
             })
@@ -517,7 +587,9 @@ fn home_sort_control(state: &FolioState) -> Div {
                     event.prevent_default();
                     event.stop_propagation();
                     key_state.settings.close_picker();
-                    let result = if key_state.settings_value(FOLIO_HOME_SORT).as_deref()
+                    let result = if key_state
+                        .settings_value_untracked(FOLIO_HOME_SORT)
+                        .as_deref()
                         == Some(key_value)
                     {
                         Ok(())
@@ -525,7 +597,7 @@ fn home_sort_control(state: &FolioState) -> Div {
                         key_state.update_setting(FOLIO_HOME_SORT, Some(key_value))
                     };
                     match result {
-                        Ok(()) => key_state.settings.error.set(None),
+                        Ok(()) => clear_error_if_drafts_valid(&key_state),
                         Err(message) => key_state.settings.error.set(Some(message)),
                     }
                 }
@@ -757,10 +829,6 @@ pub(crate) fn settings_view(
                 return;
             }
             if focused_text_input() {
-                if event.key == Key::Named(NamedKey::Tab) {
-                    event.prevent_default();
-                    event.stop_propagation();
-                }
                 return;
             }
             event.prevent_default();

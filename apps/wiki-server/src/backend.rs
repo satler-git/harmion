@@ -952,61 +952,67 @@ fn create_fields(content: &Content) -> RpcResult<BTreeMap<Field, Value>> {
     for kind in &content.kinds {
         fields.insert(Field::Kind(kind.clone()), Value::Kind(true));
     }
-    let mut attribute = |key: &str, value: AttributeValue| {
-        fields.insert(
-            Field::Attribute {
-                namespace: "wiki".to_owned(),
-                key: key.to_owned(),
-            },
-            Value::Attribute(value),
+    let settings_only = content.kinds.len() == 1 && content.kinds[0] == HARMION_SETTINGS_KIND;
+    // Settings Contents are standalone and carry only their own attributes.
+    // Wiki display metadata would masquerade as page metadata (and make an
+    // older `wiki.updated_at` decide the settings priority).
+    if !settings_only {
+        let mut attribute = |key: &str, value: AttributeValue| {
+            fields.insert(
+                Field::Attribute {
+                    namespace: "wiki".to_owned(),
+                    key: key.to_owned(),
+                },
+                Value::Attribute(value),
+            );
+        };
+        attribute("type", AttributeValue::String(content.content_type.clone()));
+        attribute("title", AttributeValue::String(content.title.clone()));
+        if let Some(format) = &content.format {
+            attribute("format", AttributeValue::String(format.clone()));
+        }
+        if let Some(language) = &content.language {
+            attribute("language", AttributeValue::String(language.clone()));
+        }
+        attribute(
+            "tags",
+            AttributeValue::Array(
+                content
+                    .tags
+                    .iter()
+                    .cloned()
+                    .map(AttributeValue::String)
+                    .collect(),
+            ),
         );
-    };
-    attribute("type", AttributeValue::String(content.content_type.clone()));
-    attribute("title", AttributeValue::String(content.title.clone()));
-    if let Some(format) = &content.format {
-        attribute("format", AttributeValue::String(format.clone()));
+        attribute(
+            "aliases",
+            AttributeValue::Array(
+                content
+                    .aliases
+                    .iter()
+                    .cloned()
+                    .map(AttributeValue::String)
+                    .collect(),
+            ),
+        );
+        attribute(
+            "created_at",
+            AttributeValue::String(if content.created_at > 0 {
+                content.created_at.to_string()
+            } else {
+                content.created.clone()
+            }),
+        );
+        attribute(
+            "updated_at",
+            AttributeValue::Number(Number::from(content.updated_at)),
+        );
+        attribute(
+            "updated_label",
+            AttributeValue::String(content.updated_label.clone()),
+        );
     }
-    if let Some(language) = &content.language {
-        attribute("language", AttributeValue::String(language.clone()));
-    }
-    attribute(
-        "tags",
-        AttributeValue::Array(
-            content
-                .tags
-                .iter()
-                .cloned()
-                .map(AttributeValue::String)
-                .collect(),
-        ),
-    );
-    attribute(
-        "aliases",
-        AttributeValue::Array(
-            content
-                .aliases
-                .iter()
-                .cloned()
-                .map(AttributeValue::String)
-                .collect(),
-        ),
-    );
-    attribute(
-        "created_at",
-        AttributeValue::String(if content.created_at > 0 {
-            content.created_at.to_string()
-        } else {
-            content.created.clone()
-        }),
-    );
-    attribute(
-        "updated_at",
-        AttributeValue::Number(Number::from(content.updated_at)),
-    );
-    attribute(
-        "updated_label",
-        AttributeValue::String(content.updated_label.clone()),
-    );
     // Carry every stored attribute, including non-wiki namespaces such as
     // `attachment.*` and future namespaces. Fields already mapped above win.
     for stored in &content.attributes {
@@ -2007,6 +2013,14 @@ fn saved_operation(value: &Json) -> RpcResult<NodeSavedOperation> {
     })
 }
 
+fn view_timestamp(value: Option<&Json>) -> Option<i64> {
+    match value? {
+        Json::Number(number) => number.as_i64(),
+        Json::String(text) => text.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 fn content_from_view(view: &Json) -> Option<Content> {
     let content = view.get("content")?;
     let id = content.get("id")?.as_str()?.to_owned();
@@ -2127,22 +2141,15 @@ fn content_from_view(view: &Json) -> Option<Content> {
         // only, so every loaded Content starts at revision 1.
         rev: 1,
         created: attr_string("created_at").unwrap_or_default(),
-        created_at: attr("created_at")
-            .and_then(|value| match value {
-                Json::Number(number) => number.as_i64(),
-                Json::String(text) => text.parse::<i64>().ok(),
-                _ => None,
-            })
+        // The App API view carries the authoritative timestamps at the top
+        // level as decimal strings (see docs/core/app-api.md). Older payloads
+        // only had wiki.created_at / wiki.updated_at attributes; keep those as
+        // the fallback. Number values are accepted as well.
+        created_at: view_timestamp(view.get("created_at"))
+            .or_else(|| view_timestamp(attr("created_at")))
             .unwrap_or(0),
-        // The App API sends timestamps as decimal strings (see
-        // docs/core/app-api.md); older local payloads may use a number. Accept
-        // both so node-backed `list` can actually order by last write.
-        updated_at: attr("updated_at")
-            .and_then(|value| match value {
-                Json::Number(number) => number.as_i64(),
-                Json::String(text) => text.parse::<i64>().ok(),
-                _ => None,
-            })
+        updated_at: view_timestamp(view.get("updated_at"))
+            .or_else(|| view_timestamp(attr("updated_at")))
             .unwrap_or(0),
         updated_label: attr_string("updated_label").unwrap_or_default(),
         edit_token: view
@@ -2397,6 +2404,51 @@ mod tests {
     }
 
     #[test]
+    fn top_level_view_timestamps_win_over_wiki_attributes() {
+        let view = json!({
+            "content": {
+                "id": "4a22c8873b9f3168df0506494be1ad61b4ea0bc8e146921bd3f8334b67e7963d",
+                "body": "",
+                "kinds": ["harmion-settings"],
+                "attributes": [
+                    {"namespace": "wiki", "key": "created_at", "value": "100"},
+                    {"namespace": "wiki", "key": "updated_at", "value": "100"}
+                ]
+            },
+            "created_at": "200",
+            "updated_at": "300",
+            "edit_token": "00",
+            "conflicts": [],
+            "deletion_conflict": false
+        });
+        let content = content_from_view(&view).expect("the view maps");
+        assert_eq!(content.created_at, 200);
+        assert_eq!(content.updated_at, 300);
+    }
+
+    #[test]
+    fn a_cli_created_settings_view_takes_its_top_level_timestamps() {
+        let view = json!({
+            "content": {
+                "id": "4a22c8873b9f3168df0506494be1ad61b4ea0bc8e146921bd3f8334b67e7963d",
+                "body": "",
+                "kinds": ["harmion-settings"],
+                "attributes": [
+                    {"namespace": "harmion", "key": "timezone", "value": "Asia/Tokyo"}
+                ]
+            },
+            "created_at": "500",
+            "updated_at": "600",
+            "edit_token": "00",
+            "conflicts": [],
+            "deletion_conflict": false
+        });
+        let content = content_from_view(&view).expect("the view maps");
+        assert_eq!(content.created_at, 500);
+        assert_eq!(content.updated_at, 600);
+    }
+
+    #[test]
     fn maps_an_imported_attachment_without_wiki_type_or_title() {
         // notes-import writes image Contents with kind=attachment/wiki and only
         // attachment.* attributes; the node view has no wiki.type or wiki.title.
@@ -2544,6 +2596,38 @@ mod tests {
             attribute("user", "status"),
             Value::Attribute(AttributeValue::String("active".into()))
         );
+    }
+
+    #[test]
+    fn create_fields_omit_wiki_metadata_for_standalone_settings() {
+        let mut content = Content::fixture(
+            "4a22c8873b9f3168df0506494be1ad61b4ea0bc8e146921bd3f8334b67e7963d",
+            "page",
+            "Harmion Settings",
+            "\n".to_owned(),
+        );
+        content.kinds = vec![HARMION_SETTINGS_KIND.to_owned()];
+        content.attributes = vec![Attribute::new("harmion", "timezone", json!("Asia/Tokyo"))];
+        let fields = create_fields(&content).unwrap();
+        assert!(
+            !fields.keys().any(|field| matches!(
+                field,
+                Field::Attribute { namespace, .. } if namespace == "wiki"
+            )),
+            "settings Contents carry no wiki.* metadata: {fields:?}"
+        );
+        assert_eq!(
+            fields[&Field::Kind(HARMION_SETTINGS_KIND.to_owned())],
+            Value::Kind(true)
+        );
+        assert_eq!(
+            fields[&Field::Attribute {
+                namespace: "harmion".to_owned(),
+                key: "timezone".to_owned(),
+            }],
+            Value::Attribute(AttributeValue::String("Asia/Tokyo".into()))
+        );
+        assert_eq!(fields[&Field::Body], Value::Body("\n".into()));
     }
 
     #[test]

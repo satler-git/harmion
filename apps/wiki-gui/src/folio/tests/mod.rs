@@ -21587,6 +21587,22 @@ fn click_text_inside(ui: &mut Ui, root: NodeId, label: &str) {
     ui.update();
 }
 
+fn background_of_text_under(root: NodeId, label: &str) -> Color {
+    with_doc(|document| {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if let NodeKind::Text(text) = &document.nodes[id].kind
+                && text.text == label
+            {
+                let parent = document.nodes[id].parent.expect("button parent");
+                return document.nodes[parent].computed.background;
+            }
+            stack.extend(document.nodes[id].children.iter().copied());
+        }
+        panic!("no text {label:?} under root");
+    })
+}
+
 fn seed_template(
     source: &FakeSource,
     id: &str,
@@ -21962,6 +21978,173 @@ fn settings_timezone_and_day_start_inputs_validate_and_save() {
             hour: 4,
             minute: 30
         })
+    );
+}
+
+#[test]
+fn settings_text_fields_save_on_focus_out_and_modal_close() {
+    let source = FakeSource::new(&[("p1", "One", "body")]);
+    source.seed_settings(&[(HARMION_TIMEZONE, "UTC"), (HARMION_DAY_START, "04:30")]);
+    let state = FolioState::new(source.clone(), true);
+    let mut ui = mount(state.clone());
+    shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+    ui.update();
+
+    let timezone_input = state.settings.timezone_input.get().expect("timezone input");
+    click_node(&mut ui, timezone_input);
+    ui.update();
+    shortcut(&mut ui, "a");
+    type_text(&mut ui, "Europe/Paris");
+    // Moving focus to another field commits the timezone draft without Enter.
+    let day_start_input = state
+        .settings
+        .day_start_input
+        .get()
+        .expect("day-start input");
+    click_node(&mut ui, day_start_input);
+    ui.update();
+    assert_eq!(
+        source.settings.borrow().timezone.as_deref(),
+        Some("Europe/Paris")
+    );
+    assert_eq!(
+        source.settings_updates().last().cloned(),
+        Some(vec![(
+            HARMION_TIMEZONE.to_owned(),
+            Some("Europe/Paris".to_owned())
+        )])
+    );
+
+    // Esc on the remaining draft commits it before the modal closes.
+    shortcut(&mut ui, "a");
+    type_text(&mut ui, "05:00");
+    press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+    ui.update();
+    assert_eq!(
+        source.settings.borrow().day_start,
+        Some(harmion_wiki_core::harmion_settings::DayStart { hour: 5, minute: 0 })
+    );
+    assert_eq!(
+        source.settings_updates().last().cloned(),
+        Some(vec![(
+            HARMION_DAY_START.to_owned(),
+            Some("05:00".to_owned())
+        )])
+    );
+    assert!(!state.settings.open.get_untracked());
+}
+
+#[test]
+fn settings_text_enter_then_focus_out_and_close_do_not_resend() {
+    let source = FakeSource::new(&[("p1", "One", "body")]);
+    source.seed_settings(&[(HARMION_TIMEZONE, "UTC"), (HARMION_DAY_START, "04:30")]);
+    let state = FolioState::new(source.clone(), true);
+    let mut ui = mount(state.clone());
+    shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+    ui.update();
+    let timezone_input = state.settings.timezone_input.get().expect("timezone input");
+    click_node(&mut ui, timezone_input);
+    ui.update();
+    shortcut(&mut ui, "a");
+    type_text(&mut ui, "Europe/Paris");
+    press_named(&mut ui, NamedKey::Enter, Modifiers::default());
+    ui.update();
+    assert_eq!(source.settings_updates().len(), 1);
+
+    let day_start_input = state
+        .settings
+        .day_start_input
+        .get()
+        .expect("day-start input");
+    click_node(&mut ui, day_start_input);
+    ui.update();
+    press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+    ui.update();
+    assert_eq!(
+        source.settings_updates().len(),
+        1,
+        "focus-out and close skip the value Enter already saved"
+    );
+    assert!(!state.settings.open.get_untracked());
+}
+
+#[test]
+fn settings_close_keeps_an_invalid_text_draft_and_error_visible() {
+    let source = FakeSource::new(&[("p1", "One", "body")]);
+    source.seed_settings(&[(HARMION_TIMEZONE, "UTC")]);
+    let state = FolioState::new(source.clone(), true);
+    let mut ui = mount(state.clone());
+    shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+    ui.update();
+    let timezone_input = state.settings.timezone_input.get().expect("timezone input");
+    click_node(&mut ui, timezone_input);
+    ui.update();
+    shortcut(&mut ui, "a");
+    type_text(&mut ui, "Not/AZone");
+    press_named(&mut ui, NamedKey::Escape, Modifiers::default());
+    ui.update();
+    assert!(state.settings.open.get_untracked(), "the modal stays open");
+    let error = state.settings.error.get_untracked().unwrap_or_default();
+    assert!(error.contains("タイムゾーン"), "{error}");
+    assert!(visible_text().contains(&error));
+    assert!(source.settings_updates().is_empty());
+    assert_eq!(source.settings.borrow().timezone.as_deref(), Some("UTC"));
+
+    // A later successful save of a different setting does not hide the
+    // still-invalid timezone draft.
+    let overlay = state.settings.overlay.get().expect("settings overlay");
+    click_text_inside(&mut ui, overlay, "リンクが多い順");
+    assert_eq!(
+        source.settings.borrow().folio_home_sort.as_deref(),
+        Some("linked")
+    );
+    let error = state.settings.error.get_untracked().unwrap_or_default();
+    assert!(error.contains("タイムゾーン"), "{error}");
+    assert!(visible_text().contains(&error));
+}
+
+#[test]
+fn settings_template_label_and_home_sort_update_without_closing_modal() {
+    let source = FakeSource::new(&[("p1", "One", "body")]);
+    seed_template(&source, "tpl-old", "Old Tpl", "{title}", &[]);
+    seed_template(&source, "tpl-new", "New Tpl", "{title}", &[]);
+    source.seed_settings(&[
+        (FOLIO_DAILY_TEMPLATE, "tpl-old"),
+        (FOLIO_HOME_SORT, "updated"),
+    ]);
+    let state = FolioState::new(source.clone(), true);
+    let mut ui = mount(state.clone());
+    shortcut_with(&mut ui, ",", Modifiers::PRIMARY);
+    ui.update();
+    let overlay = state.settings.overlay.get().expect("settings overlay");
+    assert!(visible_text().contains("Old Tpl"));
+
+    let daily_select = state.settings.daily_select.get().expect("daily select");
+    click_node(&mut ui, daily_select);
+    ui.update();
+    click_text_inside(&mut ui, overlay, "New Tpl");
+    assert!(state.settings.open.get_untracked());
+    let text = visible_text();
+    assert!(text.contains("New Tpl"), "template label updates: {text}");
+    assert!(
+        !text.contains("Old Tpl"),
+        "the previous label is gone: {text}"
+    );
+
+    assert_eq!(
+        background_of_text_under(overlay, "更新の新しい順"),
+        SURFACE_HOVER
+    );
+    click_text_inside(&mut ui, overlay, "リンクが多い順");
+    assert_eq!(state.home_sort.get_untracked(), HomeSort::Linked);
+    assert!(state.settings.open.get_untracked());
+    assert_eq!(
+        background_of_text_under(overlay, "リンクが多い順"),
+        SURFACE_HOVER
+    );
+    assert_ne!(
+        background_of_text_under(overlay, "更新の新しい順"),
+        SURFACE_HOVER
     );
 }
 

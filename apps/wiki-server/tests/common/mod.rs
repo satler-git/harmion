@@ -164,6 +164,19 @@ fn view(content: &Json, edit_token: &str) -> Json {
     })
 }
 
+fn view_with_timestamps(
+    content: &Json,
+    edit_token: &str,
+    timestamps: Option<&(String, String)>,
+) -> Json {
+    let mut view = view(content, edit_token);
+    if let Some((created_at, updated_at)) = timestamps {
+        view["created_at"] = json!(created_at);
+        view["updated_at"] = json!(updated_at);
+    }
+    view
+}
+
 pub struct FakeNode {
     root: PathBuf,
     pub socket: PathBuf,
@@ -175,6 +188,8 @@ pub struct FakeNode {
 #[derive(Default)]
 pub struct FakeNodeState {
     pub contents: BTreeMap<String, Json>,
+    /// Top-level `created_at` / `updated_at` strings returned by query/get.
+    pub timestamps: BTreeMap<String, (String, String)>,
     pub originals: BTreeMap<String, Vec<u8>>,
     pub prepare_calls: usize,
     pub save_calls: usize,
@@ -359,21 +374,35 @@ fn handle_request(mut stream: UnixStream, state: &Arc<Mutex<FakeNodeState>>) -> 
     let (operation, body) = read_http_request(&mut stream)?;
     match operation.as_str() {
         "query" => {
-            let items = state
-                .lock()
-                .unwrap()
-                .contents
-                .values()
-                .map(|content| view(content, &hex(&[0x55; 32])))
-                .collect::<Vec<_>>();
+            let items = {
+                let state = state.lock().unwrap();
+                state
+                    .contents
+                    .values()
+                    .map(|content| {
+                        let id = content.get("id").and_then(Json::as_str).unwrap_or_default();
+                        view_with_timestamps(content, &hex(&[0x55; 32]), state.timestamps.get(id))
+                    })
+                    .collect::<Vec<_>>()
+            };
             write_json(&mut stream, 200, &json!({ "items": items, "next": null }));
         }
         "get" => {
             let id = hex(&body);
-            let content = state.lock().unwrap().contents.get(&id).cloned();
+            let (content, timestamps) = {
+                let state = state.lock().unwrap();
+                (
+                    state.contents.get(&id).cloned(),
+                    state.timestamps.get(&id).cloned(),
+                )
+            };
             match content {
                 Some(content) => {
-                    write_json(&mut stream, 200, &view(&content, &hex(&[0x55; 32])));
+                    write_json(
+                        &mut stream,
+                        200,
+                        &view_with_timestamps(&content, &hex(&[0x55; 32]), timestamps.as_ref()),
+                    );
                 }
                 None => write_json(&mut stream, 404, &json!({ "error": "not_found" })),
             }
